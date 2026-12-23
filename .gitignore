@@ -1,5 +1,7 @@
 # Build artifacts
 /target/
+/target-*/
+/dist/
 
 # Editor/IDE
 .vscode/
@@ -21,3 +23,6 @@ tests/results/
 
 # Local runtime binary injection dir
 /bin/
+
+# Claude Code (settings, worktrees)
+.claude/
