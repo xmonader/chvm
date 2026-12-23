@@ -1,5 +1,6 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -9,11 +10,37 @@ use crate::storage::image::{create_empty_ext4_image, inject_binary, inject_guest
 use crate::storage::publish::{publish_new, staging_path};
 use crate::storage::traits::*;
 
-/// Virtio-FS storage backend using virtiofsd.
+/// Virtio-FS storage backend using virtiofsd from its default locations.
 pub struct VirtioFsStorage;
 
 #[async_trait::async_trait]
 impl StorageBackend for VirtioFsStorage {
+    fn name(&self) -> &str {
+        "virtiofs"
+    }
+
+    async fn prepare(&self, config: &PrepareConfig) -> anyhow::Result<StorageResult> {
+        VirtioFsBackend::new(None).prepare(config).await
+    }
+
+    async fn cleanup(&self, vm_id: &str) -> anyhow::Result<()> {
+        VirtioFsBackend::new(None).cleanup(vm_id).await
+    }
+}
+
+/// Virtio-FS storage backend honouring the configured `virtiofsd_bin`.
+pub struct VirtioFsBackend {
+    virtiofsd_bin: Option<String>,
+}
+
+impl VirtioFsBackend {
+    pub fn new(virtiofsd_bin: Option<String>) -> Self {
+        Self { virtiofsd_bin }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for VirtioFsBackend {
     fn name(&self) -> &str {
         "virtiofs"
     }
@@ -89,45 +116,18 @@ impl StorageBackend for VirtioFsStorage {
 
         // Start virtiofsd
         let socket_path = storage_dir.join("virtiofsd.sock");
-        let virtiofsd_bin = find_virtiofsd_path(None)?;
-        let mut child = Command::new(&virtiofsd_bin)
-            .args([
-                &format!("--socket-path={}", socket_path.display()),
-                &format!("--shared-dir={}", merged_dir.display()),
-                "--cache=auto",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let virtiofsd_bin = find_virtiofsd_path(self.virtiofsd_bin.as_deref())?;
+        let pid = launch_virtiofsd(&virtiofsd_bin, &merged_dir, &socket_path).await?;
 
-        let pid = child.id() as i32;
-
-        // Wait for socket (use tokio::time::sleep to avoid blocking the async runtime)
-        for _ in 0..50 {
-            if socket_path.exists() {
-                info!(pid = pid, socket = %socket_path.display(), "virtiofsd started");
-                mounts.keep();
-                return Ok(StorageResult {
-                    block_device: None,
-                    block_format: None,
-                    socket_path: Some(socket_path.to_string_lossy().to_string()),
-                    virtiofs_pid: Some(pid),
-                    overlay_dir: Some(overlay_dir.to_string_lossy().to_string()),
-                    overlay_backing_dir,
-                });
-            }
-            if let Some(status) = child.try_wait()? {
-                anyhow::bail!("virtiofsd exited before socket became ready: {status}");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-
-        let _ = child.kill();
-        let _ = child.wait();
-        anyhow::bail!(
-            "virtiofsd socket did not become ready: {}",
-            socket_path.display()
-        )
+        mounts.keep();
+        Ok(StorageResult {
+            block_device: None,
+            block_format: None,
+            socket_path: Some(socket_path.to_string_lossy().to_string()),
+            virtiofs_pid: Some(pid),
+            overlay_dir: Some(overlay_dir.to_string_lossy().to_string()),
+            overlay_backing_dir,
+        })
     }
 
     async fn cleanup(&self, _vm_id: &str) -> anyhow::Result<()> {
@@ -153,6 +153,104 @@ pub fn find_virtiofsd_path(configured: Option<&str>) -> anyhow::Result<String> {
         ],
     )
     .ok_or_else(|| anyhow::anyhow!("virtiofsd not found. Install virtiofsd."))
+}
+
+fn virtiofsd_args(shared_dir: &Path, socket_path: &Path) -> Vec<OsString> {
+    let option = |name: &str, path: &Path| {
+        let mut arg = OsString::from(name);
+        arg.push(path);
+        arg
+    };
+    vec![
+        option("--socket-path=", socket_path),
+        option("--shared-dir=", shared_dir),
+        "--cache=auto".into(),
+    ]
+}
+
+/// Start virtiofsd and wait until its socket is ready, returning its PID.
+///
+/// It leads its own session, so terminal signals aimed at the CLI do not reach
+/// it and `killpg(pid)` stops it with its sandbox child. Its stderr is appended
+/// to `virtiofsd.log` (the socket path with a `.log` extension).
+async fn launch_virtiofsd(
+    virtiofsd_bin: &str,
+    shared_dir: &Path,
+    socket_path: &Path,
+) -> anyhow::Result<i32> {
+    // SIGKILL leaves the socket behind, and a stale one looks ready.
+    match std::fs::remove_file(socket_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            anyhow::bail!("cannot remove stale socket {}: {e}", socket_path.display())
+        }
+        _ => {}
+    }
+
+    let log_path = socket_path.with_extension("log");
+    let log = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let log_start = log.metadata()?.len();
+
+    let mut command = Command::new(virtiofsd_bin);
+    command
+        .args(virtiofsd_args(shared_dir, socket_path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log);
+    // SAFETY: setsid(2) is async-signal-safe and touches no shared state.
+    unsafe {
+        command.pre_exec(|| {
+            nix::unistd::setsid()?;
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("failed to start {virtiofsd_bin}: {e}"))?;
+    let pid = child.id() as i32;
+
+    // Readiness is the socket file, never a connection: vhost-user accepts a
+    // single session. Look at the process after the socket so that one which
+    // died after binding is not reported ready.
+    for _ in 0..50 {
+        let socket_ready = socket_path.exists();
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!(
+                "virtiofsd exited before it became ready ({status}): {}",
+                log_since(&log_path, log_start)
+            );
+        }
+        if socket_ready {
+            info!(pid, socket = %socket_path.display(), "virtiofsd started");
+            return Ok(pid);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let _ = child.wait();
+    anyhow::bail!(
+        "virtiofsd socket {} did not become ready: {}",
+        socket_path.display(),
+        log_since(&log_path, log_start)
+    )
+}
+
+/// The end of what was logged after byte `start`, for error messages.
+fn log_since(log_path: &Path, start: u64) -> String {
+    const MAX_TAIL: usize = 2048;
+    let log = std::fs::read(log_path).unwrap_or_default();
+    let new = log.get(start as usize..).unwrap_or_default();
+    let tail = String::from_utf8_lossy(&new[new.len().saturating_sub(MAX_TAIL)..]);
+    match tail.trim() {
+        "" => format!("no output, see {}", log_path.display()),
+        text => text.to_string(),
+    }
 }
 
 /// Mounts made while preparing storage; unmounted in reverse order on drop so
@@ -394,5 +492,67 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    /// Write an executable stand-in for virtiofsd. `$sock` is its socket path.
+    fn fake_virtiofsd(dir: &Path, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("fake-virtiofsd");
+        let script = format!("#!/bin/sh\nsock=${{1#--socket-path=}}\n{body}\n");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A concurrently forked test child may briefly hold the script open
+        // for writing, which makes exec fail with ETXTBSY.
+        for _ in 0..100 {
+            match Command::new(&bin).arg("--help").output() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        bin.to_string_lossy().into_owned()
+    }
+
+    fn kill_session(pid: i32) {
+        nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_socket_does_not_hide_a_dead_virtiofsd() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("virtiofsd.sock");
+        std::fs::write(&socket, b"stale").unwrap();
+        std::fs::write(dir.path().join("virtiofsd.log"), b"previous run\n").unwrap();
+        let bin = fake_virtiofsd(dir.path(), "echo 'bad shared dir' >&2; exit 3");
+
+        let err = launch_virtiofsd(&bin, dir.path(), &socket)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("bad shared dir"), "{err}");
+        assert!(!err.contains("previous run"), "{err}");
+        assert!(!socket.exists());
+    }
+
+    #[tokio::test]
+    async fn virtiofsd_is_launched_in_its_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("virtiofsd.sock");
+        let bin = fake_virtiofsd(
+            dir.path(),
+            r#"[ "$1" = --help ] && exit; : > "$sock"; sleep 60"#,
+        );
+
+        let pid = launch_virtiofsd(&bin, dir.path(), &socket).await.unwrap();
+        let session = nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid)));
+        kill_session(pid);
+
+        assert_eq!(session.unwrap().as_raw(), pid);
     }
 }
