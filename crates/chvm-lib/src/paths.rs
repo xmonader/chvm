@@ -230,6 +230,9 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Serializes the tests that read or change CHVM_HOME.
+    static CHVM_HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_paths_new() {
         let base = PathBuf::from("/test/chvm");
@@ -276,6 +279,7 @@ mod tests {
 
     #[test]
     fn test_resolve_with_chvm_home() {
+        let _env = CHVM_HOME.lock().unwrap();
         let temp_dir = TempDir::new().unwrap();
         let custom_home = temp_dir.path().join("custom_chvm");
 
@@ -288,6 +292,7 @@ mod tests {
 
     #[test]
     fn test_paths_resolve_creates_valid_structure() {
+        let _env = CHVM_HOME.lock().unwrap();
         let paths = Paths::resolve();
 
         assert!(paths.base.to_string_lossy().contains(".chvm"));
