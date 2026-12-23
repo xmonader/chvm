@@ -57,12 +57,8 @@ impl StorageBackend for VirtioFsStorage {
         std::fs::create_dir_all(&work_dir)?;
 
         // Mount overlay
-        let overlay_opts = format!(
-            "lowerdir={},upperdir={},workdir={}",
-            config.rootfs_path,
-            upper_dir.display(),
-            work_dir.display()
-        );
+        let overlay_opts =
+            overlay_mount_options(Path::new(&config.rootfs_path), &upper_dir, &work_dir)?;
         mounts.mount(
             &[
                 "-t".as_ref(),
@@ -191,6 +187,32 @@ impl Drop for MountStack {
             let _ = Command::new("umount").arg(target).output();
         }
     }
+}
+
+/// Build the overlayfs option string. `,` separates mount options and `:`
+/// separates lower layers, and mount(8) offers no dependable escaping for
+/// both, so paths containing them (or an escape/quote) are rejected.
+fn overlay_mount_options(lower: &Path, upper: &Path, work: &Path) -> anyhow::Result<String> {
+    for path in [lower, upper, work] {
+        let text = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("path is not valid UTF-8: {}", path.display()))?;
+        if let Some(c) = text
+            .chars()
+            .find(|c| matches!(c, ',' | ':' | '\\' | '"') || c.is_control())
+        {
+            anyhow::bail!(
+                "path {text:?} contains {c:?}, which cannot be used in overlay mount options; \
+                 use a path without it"
+            );
+        }
+    }
+    Ok(format!(
+        "lowerdir={},upperdir={},workdir={}",
+        lower.display(),
+        upper.display(),
+        work.display()
+    ))
 }
 
 /// What to do about a VM's writable-quota image when it starts.
@@ -351,5 +373,26 @@ mod tests {
         assert!(is_mount_point(info, Path::new("/vms/c")));
         assert!(!is_mount_point(info, Path::new("/vms")));
         assert!(!is_mount_point(info, Path::new("/vms/c/d")));
+    }
+
+    #[test]
+    fn overlay_options_reject_separator_characters() {
+        let ok = overlay_mount_options(
+            Path::new("/img/root fs"),
+            Path::new("/vm/upper"),
+            Path::new("/vm/work"),
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            "lowerdir=/img/root fs,upperdir=/vm/upper,workdir=/vm/work"
+        );
+
+        for bad in ["/a,upperdir=/etc", "/a:/b", "/a\\b", "/a\"b", "/a\nb"] {
+            assert!(
+                overlay_mount_options(Path::new(bad), Path::new("/u"), Path::new("/w")).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 }
