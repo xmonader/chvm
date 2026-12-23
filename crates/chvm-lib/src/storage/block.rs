@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,8 @@ const BASE_PREFIX: &str = "rootfs";
 const BASE_SUFFIX: &str = ".ext4.img";
 /// OCI image cache, relative to the data dir.
 const IMAGES_DIR: &str = "images";
+/// Per-VM directories, relative to the data dir.
+const VMS_DIR: &str = "vms";
 /// Bases of user-supplied rootfs directories, relative to the data dir.
 const LOCAL_BASES_DIR: &str = "base-images";
 
@@ -199,6 +202,81 @@ fn ensure_base_image(config: &PrepareConfig) -> anyhow::Result<(PathBuf, FileLoc
         Ok(())
     })?;
     Ok((base, lock))
+}
+
+/// Shared base images under `data_dir` that no VM disk refers to, for garbage
+/// collection. Delete them with [`remove_unreferenced_base_image`], which
+/// checks again under the base's lock.
+///
+/// Fails if any VM's disk cannot be inspected, since its base would then look
+/// unused.
+pub fn unreferenced_base_images(data_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut referenced = HashSet::new();
+    for vm_dir in subdirs(&data_dir.join(VMS_DIR))? {
+        let overlay = vm_dir.join(OVERLAY_DISK_NAME);
+        if !overlay.try_exists()? {
+            continue;
+        }
+        if let Some(base) = super::overlay::backing_file(&overlay)? {
+            referenced.insert(std::fs::canonicalize(&base).unwrap_or(base));
+        }
+    }
+
+    let mut unreferenced = Vec::new();
+    for parent in [IMAGES_DIR, LOCAL_BASES_DIR] {
+        for dir in subdirs(&data_dir.join(parent))? {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file()
+                    && is_base_image_name(&entry.file_name().to_string_lossy())
+                    && !referenced.contains(&std::fs::canonicalize(entry.path())?)
+                {
+                    unreferenced.push(entry.path());
+                }
+            }
+        }
+    }
+    unreferenced.sort();
+    Ok(unreferenced)
+}
+
+/// Delete `base` if it is (still) an unreferenced base image of `data_dir`.
+/// Returns whether it was deleted. Waits for a VM that is being prepared from
+/// this base, so its new disk is taken into account.
+pub fn remove_unreferenced_base_image(data_dir: &Path, base: &Path) -> anyhow::Result<bool> {
+    let _lock = FileLock::exclusive(base)?;
+    if !unreferenced_base_images(data_dir)?
+        .iter()
+        .any(|unreferenced| unreferenced == base)
+    {
+        return Ok(false);
+    }
+    std::fs::remove_file(base)?;
+    info!(base = %base.display(), "Removed unreferenced base image");
+    Ok(true)
+}
+
+/// `rootfs-<key>.ext4.img`, or `rootfs.ext4.img` from before the key existed.
+fn is_base_image_name(name: &str) -> bool {
+    name.strip_prefix(BASE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(BASE_SUFFIX))
+        .is_some_and(|key| key.is_empty() || key.starts_with('-'))
+}
+
+fn subdirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
 }
 
 /// Run `build` for `base` unless it exists. Concurrent callers serialize on
@@ -424,6 +502,51 @@ mod tests {
             std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
             0o644
         );
+    }
+
+    #[test]
+    fn only_bases_without_an_overlay_are_collectable() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let image = data.join("images/abc");
+        let local = data.join("base-images/def");
+        let vm = data.join("vms/vm1");
+        for d in [&image, &local, &vm] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let used = image.join("rootfs-1.ext4.img");
+        let old = image.join("rootfs.ext4.img");
+        let unused = local.join("rootfs-2.ext4.img");
+        for base in [&used, &old, &unused] {
+            std::fs::write(base, b"base").unwrap();
+        }
+        std::fs::write(image.join("layer-0.tar.gz"), b"").unwrap();
+        std::fs::write(staging_path(&used), b"").unwrap();
+
+        // A qcow2 header naming `used` as the backing file, right after it.
+        let name = used.to_str().unwrap().as_bytes();
+        let mut disk = b"QFI\xfb\0\0\0\x03".to_vec();
+        disk.extend(32u64.to_be_bytes());
+        disk.extend((name.len() as u32).to_be_bytes());
+        disk.extend(16u32.to_be_bytes());
+        disk.extend(4096u64.to_be_bytes());
+        disk.extend(name);
+        let overlay = vm.join(OVERLAY_DISK_NAME);
+        std::fs::write(&overlay, disk).unwrap();
+
+        assert_eq!(
+            unreferenced_base_images(data).unwrap(),
+            [unused.clone(), old.clone()]
+        );
+        assert!(!remove_unreferenced_base_image(data, &used).unwrap());
+        assert!(remove_unreferenced_base_image(data, &unused).unwrap());
+        assert!(used.exists() && !unused.exists());
+
+        // An unreadable disk must not make its base look unused.
+        std::fs::write(&overlay, b"damaged").unwrap();
+        assert!(unreferenced_base_images(data).is_err());
+        assert!(remove_unreferenced_base_image(data, &old).is_err());
+        assert!(old.exists());
     }
 
     /// Env-gated integration test against the real qemu-img binary:
