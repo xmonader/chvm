@@ -233,6 +233,7 @@ async fn scenario() {
     let owned_a = start(&A, &[(8080, 80)], true).await;
     let owned_b = start(&B, &[], true).await;
     assert_eq!(sh("cat /proc/sys/net/ipv4/conf/all/route_localnet"), "0\n");
+    assert_eq!(sh("cat /proc/sys/net/ipv6/conf/chvm0/accept_ra"), "0\n");
     serve("lan", "0.0.0.0:8080", "lan");
     serve("aaaaaaaa", "0.0.0.0:80", "A");
     serve("bbbbbbbb", "0.0.0.0:80", "B");

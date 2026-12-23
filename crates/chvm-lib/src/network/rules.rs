@@ -19,9 +19,14 @@ pub fn vm_tag(vm_id: &str) -> String {
     format!("{VM_TAG_PREFIX}{vm_id}")
 }
 
-/// TAP device name of a VM.
+/// TAP device name of a VM: at most 12 bytes for any id, of the 15 an
+/// interface name may have.
 pub fn tap_device_name(vm_id: &str) -> String {
-    let prefix: String = vm_id.chars().take(8).collect();
+    let prefix: String = vm_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(8)
+        .collect();
     format!("tap-{prefix}")
 }
 
@@ -841,5 +846,8 @@ mod tests {
     fn tap_names() {
         assert_eq!(tap_device_name(VM), "tap-01234567");
         assert_eq!(tap_device_name("short"), "tap-short");
+        for id in ["", "ééééééééééé", "a/b c\u{1F600}defghijklmnop"] {
+            assert!(tap_device_name(id).len() <= 15, "{id}");
+        }
     }
 }

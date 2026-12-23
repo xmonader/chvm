@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use tracing::{info, warn};
 
 use crate::network::exec::{self, Removal};
@@ -19,6 +21,7 @@ pub const GATEWAY: &str = "192.168.200.1";
 /// repairs whatever a firewall reload, a sysctl reset or an interrupted
 /// earlier setup has undone.
 pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
+    validate_bridge_name(name)?;
     if !exec::device_exists(name) {
         check_subnet_is_free(name)?;
         info!(bridge = name, "Creating bridge");
@@ -34,6 +37,13 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
     {
         check_subnet_is_free(name)?;
         run_cmd("ip", &["addr", "add", DEFAULT_BRIDGE_IP, "dev", name])?;
+    }
+
+    // Before the link comes up: a guest must not be able to become the host's
+    // IPv6 router. The key is missing if IPv6 is disabled.
+    let accept_ra = format!("net/ipv6/conf/{name}/accept_ra");
+    if Path::new("/proc/sys").join(&accept_ra).exists() {
+        exec::write_sysctl(&accept_ra, "0")?;
     }
     run_cmd("ip", &["link", "set", name, "up"])?;
 
@@ -57,6 +67,22 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// The bridge name comes from the configuration file and ends up in interface
+/// names (15 bytes at most), firewall rules (where a trailing `+` would be a
+/// wildcard) and `/proc/sys` paths.
+fn validate_bridge_name(name: &str) -> anyhow::Result<()> {
+    let valid = (1..=15).contains(&name.len())
+        && !name.starts_with(['-', '.'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    anyhow::ensure!(
+        valid,
+        "invalid bridge name {name:?}: use 1-15 letters, digits, '-', '_' or '.'"
+    );
     Ok(())
 }
 
@@ -136,6 +162,16 @@ mod tests {
         assert_eq!(DEFAULT_SUBNET, "192.168.200.0/24");
         assert_eq!(SUBNET_PREFIX, "192.168.200");
         assert_eq!(GATEWAY, "192.168.200.1");
+    }
+
+    #[test]
+    fn bridge_names_are_validated() {
+        for name in ["chvm0", "br-lan.10", "123456789012345"] {
+            assert!(validate_bridge_name(name).is_ok(), "{name}");
+        }
+        for name in ["", "1234567890123456", "../x", "-x", "br+", "a b", "a/b"] {
+            assert!(validate_bridge_name(name).is_err(), "{name}");
+        }
     }
 
     #[test]
