@@ -73,6 +73,7 @@ pub mod mycelium;
 #[cfg(test)]
 mod netns_tests;
 pub mod ownership;
+pub mod ports;
 pub mod rules;
 pub mod tap;
 pub mod traits;
@@ -80,4 +81,5 @@ pub mod traits;
 pub use ownership::{
     remove_tagged_rules, teardown_owned, NetworkOwnership, RemovalFailure, TeardownOutcome,
 };
+pub use ports::{find_port_conflicts, validate_port_forwards, PortConflict};
 pub use traits::*;

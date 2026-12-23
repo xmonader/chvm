@@ -5,6 +5,7 @@ use tracing::{info, warn};
 
 use crate::error::Result;
 use crate::network::ownership::{remove_tagged_rules, teardown_owned, NetworkOwnership};
+use crate::network::ports::validate_port_forwards;
 use crate::network::rules::{
     anti_spoof_rules, bare_ip, legacy_port_forward_rules, peer_access_rules, port_forward_rules,
     tap_device_name,
@@ -29,6 +30,8 @@ impl NetworkBackend for TapNetwork {
         config: &SetupConfig,
         options: &SetupOptions,
     ) -> anyhow::Result<NetworkResult> {
+        validate_port_forwards(&config.port_forwards)?;
+
         // Leftovers of an interrupted start of this same VM.
         remove_tagged_rules(&config.vm_id)?.into_result()?;
 
