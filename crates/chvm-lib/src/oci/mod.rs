@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod cache;
+pub(crate) mod digest;
 pub mod docker_import;
 pub mod image_config;
 pub mod layer;
