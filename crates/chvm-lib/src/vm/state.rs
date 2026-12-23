@@ -664,6 +664,7 @@ pub(super) mod tests {
             status_since: None,
             transitions: vec![],
             vmm_pid: 42,
+            start_in_progress: false,
             exit_code: None,
             network_state: None,
             storage_state: None,
@@ -862,6 +863,11 @@ pub struct RuntimeState {
     pub transitions: Vec<TransitionRecord>,
     #[serde(default)]
     pub vmm_pid: i32,
+    /// A start has begun to take resources and has not finished. If nobody
+    /// holds the VM's operation lock, it was interrupted. `vmm_pid` may already
+    /// be set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_in_progress: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

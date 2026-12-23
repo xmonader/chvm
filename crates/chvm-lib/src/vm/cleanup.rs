@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use nix::errno::Errno;
 use nix::mount::{umount2, MntFlags};
 use nix::sys::signal::{kill, killpg, Signal};
-use nix::unistd::{getpgid, Pid};
+use nix::unistd::getpgid;
 use tracing::warn;
+
+use crate::utils::processes_where;
 
 /// Socket of the virtiofsd serving the VM's volume number `index`.
 pub(super) fn volume_socket(vm_dir: &Path, index: usize) -> PathBuf {
@@ -61,23 +63,6 @@ fn stop_virtiofsd(socket: &Path) {
             Err(e) => warn!(pid = %pid, error = %e, "Failed to kill virtiofsd"),
         }
     }
-}
-
-/// PIDs of all processes whose arguments satisfy `matches`. Zombies have none.
-pub(crate) fn processes_where(matches: impl Fn(&[&[u8]]) -> bool) -> Vec<Pid> {
-    let own = std::process::id() as i32;
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|pid| *pid != own)
-        .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .is_ok_and(|raw| matches(&raw.split(|b| *b == 0).collect::<Vec<_>>()))
-        })
-        .map(Pid::from_raw)
-        .collect()
 }
 
 #[cfg(test)]

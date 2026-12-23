@@ -189,7 +189,8 @@ impl VmBuilder {
         let mut cmdline_builder = crate::hypervisor::cmdline::KernelCmdlineBuilder::new()
             .console("hvc0")
             .rw(true)
-            .init("/chvm-init");
+            .init("/chvm-init")
+            .raw("panic=1");
 
         match self.rootfs_type {
             RootfsType::VirtioFs => {

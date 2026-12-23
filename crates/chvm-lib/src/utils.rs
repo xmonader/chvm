@@ -123,6 +123,27 @@ pub fn find_command(name: &str, extra_paths: &[&str]) -> Option<String> {
     None
 }
 
+/// PIDs of all other processes whose arguments satisfy `matches`. Zombies have none.
+pub(crate) fn processes_where(matches: impl Fn(&[&[u8]]) -> bool) -> Vec<nix::unistd::Pid> {
+    let own = std::process::id() as i32;
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| *pid != own)
+        .filter(|pid| process_matches(*pid, &matches))
+        .map(nix::unistd::Pid::from_raw)
+        .collect()
+}
+
+/// Whether the process `pid` exists and its arguments satisfy `matches`.
+pub(crate) fn process_matches(pid: i32, matches: impl Fn(&[&[u8]]) -> bool) -> bool {
+    pid > 0
+        && std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|raw| matches(&raw.split(|b| *b == 0).collect::<Vec<_>>()))
+}
+
 /// Resolve the invoking user's home directory when running under sudo/doas.
 /// Falls back to the current user's home via `dirs::home_dir()`.
 pub fn invoking_user_home() -> Option<std::path::PathBuf> {
@@ -192,6 +213,25 @@ fn is_unusable_nameserver(server: &str) -> bool {
         Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unspecified(),
         Err(_) => false,
     }
+}
+
+/// Write an executable shell script. It must exit when given `--help`.
+#[cfg(test)]
+pub(crate) fn test_script(path: &Path, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let text = format!("#!/bin/sh\n[ \"$1\" = --help ] && exit\n{body}\n");
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A concurrently forked test child may briefly hold the script open
+    // for writing, which makes exec fail with ETXTBSY.
+    while std::process::Command::new(path)
+        .arg("--help")
+        .status()
+        .is_err()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    path.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
