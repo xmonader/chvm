@@ -1,5 +1,7 @@
 use nix::mount::{mount, MsFlags};
 
+use crate::cmdline_parser::VolumeMount;
+
 /// Mount the pseudo filesystems. Fails if one of /proc, /sys and /dev, without
 /// which nothing else works, cannot be mounted; the others only get a warning.
 pub fn mount_essential() -> Result<(), Box<dyn std::error::Error>> {
@@ -45,36 +47,21 @@ pub fn mount_essential() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub fn mount_volumes() -> Result<(), Box<dyn std::error::Error>> {
-    let cmdline = match std::fs::read_to_string("/proc/cmdline") {
-        Ok(c) => c,
-        Err(_) => return Ok(()),
-    };
-
-    for part in cmdline.split_whitespace() {
-        if let Some(mounts_str) = part.strip_prefix("chvm.mounts=") {
-            for m in mounts_str.split(',') {
-                if let Some((tag, target)) = m.split_once('=') {
-                    println!("[init] Mounting volume {tag} at {target}");
-                    if let Err(e) = std::fs::create_dir_all(target) {
-                        eprintln!("[init] Warning: Failed to create mount target {target}: {e}");
-                    }
-                    match mount(
-                        Some(tag),
-                        target,
-                        Some("virtiofs"),
-                        MsFlags::empty(),
-                        None::<&str>,
-                    ) {
-                        Ok(()) => {}
-                        Err(e) => eprintln!(
-                            "[init] Warning: Failed to mount volume {tag} at {target}: {e}"
-                        ),
-                    }
-                }
-            }
+/// Mount the virtiofs volumes. One that fails is only warned about.
+pub fn mount_volumes(volumes: &[VolumeMount]) {
+    for VolumeMount { tag, target } in volumes {
+        println!("[init] Mounting volume {tag} at {target}");
+        if let Err(e) = std::fs::create_dir_all(target) {
+            eprintln!("[init] Warning: Failed to create mount target {target}: {e}");
+        }
+        if let Err(e) = mount(
+            Some(tag.as_str()),
+            target.as_str(),
+            Some("virtiofs"),
+            MsFlags::empty(),
+            None::<&str>,
+        ) {
+            eprintln!("[init] Warning: Failed to mount volume {tag} at {target}: {e}");
         }
     }
-
-    Ok(())
 }

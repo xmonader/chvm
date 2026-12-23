@@ -53,6 +53,14 @@ fn main() {
         println!("[init] Rootfs already mounted (block device boot)");
     }
 
+    let config = match cmdline_parser::load_config() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("[init] Fatal: {e}");
+            signal::poweroff(signal::EXIT_INIT_FAILED);
+        }
+    };
+
     root_resize::grow_root();
 
     // Load kernel modules needed for vsock and virtiofs. This must run before
@@ -91,9 +99,7 @@ fn main() {
     }
 
     // Mount additional volumes (needs virtiofs module loaded)
-    if let Err(e) = mounts::mount_volumes() {
-        eprintln!("[init] Warning: Failed to mount volumes: {e}");
-    }
+    mounts::mount_volumes(&config.mounts);
 
     // Setup and spawn mycelium if configured
     match mycelium::setup_mycelium() {
@@ -103,9 +109,6 @@ fn main() {
         Ok(None) => {}
         Err(e) => eprintln!("[init] Warning: Failed to setup mycelium: {e}"),
     }
-
-    // Load configuration from kernel cmdline
-    let config = cmdline_parser::load_config();
 
     // Set hostname
     unsafe {
