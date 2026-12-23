@@ -237,6 +237,36 @@ async fn capture_output(mut guest: impl AsyncRead + Unpin) -> Result<(i32, Strin
     }
 }
 
+/// Ask the guest to shut down gracefully.
+///
+/// Returns `Ok` as soon as the guest has acknowledged the request. It then
+/// sends SIGTERM to the workload, SIGKILL after 10 seconds, ends all other
+/// processes (up to 4 more seconds), syncs its filesystems and powers off. The
+/// caller waits for the VMM to exit, and should allow at least 15 seconds
+/// before resorting to force.
+///
+/// Everything here, including waiting for a guest that is still booting, is
+/// bounded by `timeout`. Fails if the guest cannot be reached or does not
+/// answer in that time, or if its init is too old to know the request.
+/// Repeating the request is harmless.
+pub async fn request_guest_shutdown(vsock_socket: &Path, timeout: Duration) -> Result<()> {
+    let exchange = async {
+        let mut stream = connect_vsock(vsock_socket, VSOCK_PORT_EXEC, timeout).await?;
+        send_request(&mut stream, &ShutdownRequest { shutdown: true }).await?;
+        read_frame(&mut stream).await
+    };
+    let (kind, payload) = tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| ChvmError::VsockError("guest did not answer the shutdown request".into()))??;
+    if kind == FRAME_SHUTDOWN_ACK {
+        return Ok(());
+    }
+    Err(ChvmError::VsockError(format!(
+        "guest does not support graceful shutdown: {}",
+        String::from_utf8_lossy(&payload)
+    )))
+}
+
 /// RAII guard that restores terminal settings on drop.
 struct RawModeGuard {
     original: libc::termios,
@@ -525,5 +555,40 @@ mod tests {
 
         let big = frame(FRAME_STDOUT, &vec![b'x'; MAX_CAPTURE + 1]);
         assert!(capture_output(&big[..]).await.is_err());
+    }
+
+    /// Answer one shutdown request with `reply`, or never if it is `None`.
+    async fn shutdown_against(reply: Option<Vec<u8>>) -> Result<()> {
+        let (vmm, listener) = FakeVmm::new();
+        tokio::spawn(async move {
+            let mut conn = accept_connect(&listener).await;
+            conn.write_all(b"OK 1\n").await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                match conn.read_u8().await.unwrap() {
+                    b'\n' => break,
+                    byte => request.push(byte),
+                }
+            }
+            assert_eq!(request, br#"{"shutdown":true}"#);
+            match reply {
+                Some(bytes) => conn.write_all(&bytes).await.unwrap(),
+                None => std::future::pending().await,
+            }
+        });
+        request_guest_shutdown(&vmm.socket, Duration::from_millis(500)).await
+    }
+
+    #[tokio::test]
+    async fn shutdown_request_outcomes() {
+        assert!(shutdown_against(Some(frame(FRAME_SHUTDOWN_ACK, b"")))
+            .await
+            .is_ok());
+        let old_guest = frame(FRAME_ERROR, b"invalid request: missing field `cmd`");
+        let err = shutdown_against(Some(old_guest)).await.unwrap_err();
+        assert!(err.to_string().contains("does not support"), "{err}");
+        assert!(shutdown_against(Some(vec![])).await.is_err());
+        let err = shutdown_against(None).await.unwrap_err();
+        assert!(err.to_string().contains("did not answer"), "{err}");
     }
 }

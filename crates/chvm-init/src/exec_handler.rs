@@ -9,10 +9,17 @@ use serde::Deserialize;
 
 use crate::process::{self, Kind, PumpEnd, Stream};
 
-/// NOTE: Keep in sync with ExecRequest in chvm-lib/src/vsock/protocol.rs
+/// One line of JSON from the host: either a command to run, or
+/// `{"shutdown":true}`. An init that predates the shutdown request rejects it
+/// for lacking `cmd`, which the host reports as an error.
+///
+/// NOTE: Keep in sync with ExecRequest and ShutdownRequest in
+/// chvm-lib/src/vsock/protocol.rs
 /// (chvm-init is a separate guest binary and can't depend on chvm-lib).
 #[derive(Deserialize)]
 struct Request {
+    #[serde(default)]
+    shutdown: bool,
     cmd: Option<Vec<String>>,
     #[serde(default)]
     env: Vec<String>,
@@ -27,6 +34,7 @@ const FRAME_STDOUT: u8 = 1;
 const FRAME_STDERR: u8 = 2;
 const FRAME_EXIT: u8 = 3;
 const FRAME_ERROR: u8 = 4;
+const FRAME_SHUTDOWN_ACK: u8 = 5;
 
 /// Bounds the request, so a client that never sends '\n' can't OOM PID 1.
 const MAX_REQUEST_BYTES: u64 = 1 << 20;
@@ -69,7 +77,8 @@ fn read_request(conn: &File) -> std::io::Result<Request> {
     Ok(serde_json::from_str(&line)?)
 }
 
-/// Serve one connection, or turn it away with an error when `overloaded`.
+/// Serve one connection. When `overloaded`, only a shutdown request is
+/// honoured, so that a VM full of exec sessions can still be stopped.
 pub fn handle_exec(conn: OwnedFd, overloaded: bool) {
     let mut conn = File::from(conn);
     let req = match read_request(&conn) {
@@ -77,6 +86,13 @@ pub fn handle_exec(conn: OwnedFd, overloaded: bool) {
         Err(e) => return send_failure(&mut conn, &format!("invalid request: {e}"), -1),
     };
 
+    if req.shutdown {
+        println!("[init] Shutdown requested by the host");
+        let _ = send_frame(&mut conn, FRAME_SHUTDOWN_ACK, &[]);
+        drop(conn);
+        crate::signal::shutdown_workload();
+        return;
+    }
     if overloaded {
         return send_failure(&mut conn, "too many exec/attach sessions in this VM", -1);
     }
@@ -219,5 +235,22 @@ mod tests {
     fn overloaded_server_refuses_commands() {
         let (mut host, _) = request(r#"{"cmd":["true"]}"#, true);
         assert_eq!(read_frames(&mut host)[0].0, FRAME_ERROR);
+    }
+
+    /// The only test that may touch the global workload state.
+    #[test]
+    fn shutdown_is_acknowledged_and_terminates_the_workload() {
+        crate::process::tests::start_reaper();
+        let workload = std::thread::spawn(|| {
+            crate::signal::run_workload(Command::new("/bin/sleep").arg("30")).unwrap()
+        });
+        while !crate::signal::workload_started() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Honoured even when the server is overloaded.
+        let (mut host, handler) = request(r#"{"shutdown":true}"#, true);
+        assert_eq!(read_frames(&mut host), [(FRAME_SHUTDOWN_ACK, vec![])]);
+        assert_eq!(workload.join().unwrap(), 128 + libc::SIGTERM);
+        handler.join().unwrap();
     }
 }

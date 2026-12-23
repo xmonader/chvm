@@ -141,9 +141,8 @@ fn main() {
     cmd.stdout(std::process::Stdio::inherit());
     cmd.stderr(std::process::Stdio::inherit());
 
-    match process::spawn(&mut cmd, process::Kind::Normal) {
-        Ok(child) => {
-            let exit_code = child.wait();
+    match signal::run_workload(&mut cmd) {
+        Ok(exit_code) => {
             println!("[init] Main process exited with code {exit_code}");
             signal::poweroff(exit_code);
         }

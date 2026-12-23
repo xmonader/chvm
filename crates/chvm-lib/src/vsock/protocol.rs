@@ -21,6 +21,16 @@ pub struct ExecRequest {
     pub working_dir: Option<String>,
 }
 
+/// Asks the guest to shut down, sent on [`VSOCK_PORT_EXEC`] in place of an
+/// [`ExecRequest`]. The guest answers with a [`FRAME_SHUTDOWN_ACK`] frame. A
+/// guest init that predates this request rejects it for lacking `cmd` and
+/// answers with [`FRAME_ERROR`].
+/// NOTE: Keep in sync with Request in chvm-init/src/exec_handler.rs
+#[derive(Debug, Serialize)]
+pub struct ShutdownRequest {
+    pub shutdown: bool,
+}
+
 /// Exec response framing (guest -> host).
 ///
 /// Each frame is `[1 byte type][4 bytes big-endian u32 length][payload]`. This
@@ -37,6 +47,8 @@ pub const FRAME_STDERR: u8 = 2;
 pub const FRAME_EXIT: u8 = 3;
 /// Out-of-band error (e.g. failed to spawn); payload is a UTF-8 message.
 pub const FRAME_ERROR: u8 = 4;
+/// The guest has started to shut down; empty payload, no further frames.
+pub const FRAME_SHUTDOWN_ACK: u8 = 5;
 pub const FRAME_HEADER_LEN: usize = 5;
 /// Largest single-frame payload the host will accept, to bound allocation.
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024 * 1024;

@@ -1,4 +1,6 @@
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
@@ -11,6 +13,82 @@ static SHUTDOWN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SIGTERM_TIMEOUT: Duration = Duration::from_secs(3);
 const SIGKILL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long the workload may take to exit after a shutdown request. The host's
+/// own deadline for the VM to disappear must be longer than this plus
+/// SIGTERM_TIMEOUT and SIGKILL_TIMEOUT.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// The main workload, as seen by a shutdown request.
+struct Workload {
+    pid: Option<i32>,
+    shutdown_requested: bool,
+}
+
+fn workload() -> MutexGuard<'static, Workload> {
+    static WORKLOAD: Mutex<Workload> = Mutex::new(Workload {
+        pid: None,
+        shutdown_requested: false,
+    });
+    WORKLOAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run the main workload to completion and return its exit code.
+pub fn run_workload(cmd: &mut Command) -> std::io::Result<i32> {
+    let child = {
+        let mut workload = workload();
+        if workload.shutdown_requested {
+            drop(workload);
+            // The thread that took the request is powering off.
+            park();
+        }
+        let child = process::spawn(cmd, process::Kind::Normal)?;
+        workload.pid = Some(child.pid());
+        child
+    };
+    Ok(child.wait())
+}
+
+#[cfg(test)]
+pub fn workload_started() -> bool {
+    workload().pid.is_some()
+}
+
+/// Shut the VM down on behalf of the host: SIGTERM the workload, SIGKILL it if
+/// it outlives the grace period. The main thread then sees it exit and powers
+/// off as it always does, so the workload's real status is what gets recorded.
+pub fn shutdown_workload() {
+    let pid = {
+        let mut workload = workload();
+        if std::mem::replace(&mut workload.shutdown_requested, true) {
+            return;
+        }
+        workload.pid
+    };
+    let Some(pid) = pid else {
+        // Still booting; the workload never ran.
+        poweroff(128 + libc::SIGTERM);
+    };
+
+    process::signal_child(pid, libc::SIGTERM, false);
+    // A stopped process only acts on SIGTERM once it is continued.
+    process::signal_child(pid, libc::SIGCONT, false);
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    while process::is_running(pid) {
+        if Instant::now() >= deadline {
+            println!("[init] Workload ignored SIGTERM, killing it");
+            process::signal_child(pid, libc::SIGKILL, false);
+            return;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn park() -> ! {
+    loop {
+        unsafe { libc::pause() };
+    }
+}
 
 /// Block SIGCHLD on the calling thread. Must be called on the main thread
 /// before spawning any children so that SIGCHLD is inherited as blocked by
@@ -82,11 +160,7 @@ pub fn poweroff(exit_code: i32) -> ! {
     // Prevent multiple concurrent shutdowns
     // if another thread has already initiated shutdown, just wait indefinitely
     if SHUTDOWN_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-        loop {
-            unsafe {
-                libc::pause();
-            }
-        }
+        park();
     }
 
     println!("[init] Powering off (exit code: {exit_code})...");
