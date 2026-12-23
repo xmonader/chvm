@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -57,6 +57,11 @@ fn send_failure(w: &mut impl Write, msg: &str, code: i32) {
     let _ = send_frame(w, FRAME_EXIT, &code.to_be_bytes());
 }
 
+fn send_start_failure(w: &mut impl Write, e: &std::io::Error) {
+    let code = crate::helpers::spawn_failure_code(e);
+    send_failure(w, &format!("failed to start: {e}"), code);
+}
+
 fn read_request(conn: &File) -> std::io::Result<Request> {
     let timeout = libc::timeval {
         tv_sec: REQUEST_TIMEOUT.as_secs() as _,
@@ -96,21 +101,16 @@ pub fn handle_exec(conn: OwnedFd, overloaded: bool) {
     if overloaded {
         return send_failure(&mut conn, "too many exec/attach sessions in this VM", -1);
     }
-    let Some((program, args)) = req.cmd.as_deref().and_then(|c| c.split_first()) else {
+    let argv = req.cmd.unwrap_or_default();
+    if argv.is_empty() {
         return send_failure(&mut conn, "no command specified", -1);
+    }
+    let env = crate::helpers::build_env("/root", &req.env);
+    let working_dir = req.working_dir.as_deref().unwrap_or_default();
+    let mut cmd = match crate::helpers::user_command(&argv, &env, working_dir) {
+        Ok(cmd) => cmd,
+        Err(e) => return send_start_failure(&mut conn, &e),
     };
-
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    for env_var in &req.env {
-        if let Some((key, value)) = env_var.split_once('=') {
-            cmd.env(key, value);
-        }
-    }
-    crate::helpers::setup_standard_env(&mut cmd);
-    if let Some(ref dir) = req.working_dir {
-        cmd.current_dir(dir);
-    }
     // Without this the command would inherit init's console and hang on read.
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
@@ -120,10 +120,7 @@ pub fn handle_exec(conn: OwnedFd, overloaded: bool) {
 
     let mut child = match process::spawn(&mut cmd, Kind::Normal) {
         Ok(child) => child,
-        Err(e) => {
-            let code = crate::helpers::spawn_failure_code(&e);
-            return send_failure(&mut conn, &format!("failed to start: {e}"), code);
-        }
+        Err(e) => return send_start_failure(&mut conn, &e),
     };
 
     let mut streams = Vec::new();
@@ -148,6 +145,7 @@ pub fn handle_exec(conn: OwnedFd, overloaded: bool) {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+    use std::process::Command;
     use std::thread::JoinHandle;
     use std::time::Instant;
 
@@ -191,6 +189,16 @@ mod tests {
         assert!(frames.contains(&(FRAME_STDERR, b"err\n".to_vec())));
         assert_eq!(exit_code(&frames), 9);
         handler.join().unwrap();
+    }
+
+    #[test]
+    fn environment_of_the_request_wins() {
+        let (mut host, _) = request(
+            r#"{"cmd":["sh","-c","echo $PATH $HOME $TERM"],"env":["PATH=/bin:/x","HOME=/h"]}"#,
+            false,
+        );
+        let frames = read_frames(&mut host);
+        assert_eq!(frames[0], (FRAME_STDOUT, b"/bin:/x /h xterm\n".to_vec()));
     }
 
     #[test]

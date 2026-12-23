@@ -13,8 +13,6 @@ mod shell_handler;
 mod signal;
 mod vsock_server;
 
-use std::process::Command;
-
 fn main() {
     if version_requested() {
         println!("chvm-init {}", env!("CHVM_FULL_VERSION"));
@@ -115,34 +113,15 @@ fn main() {
     }
 
     // Execute the main process
-    let cmd_path = &config.cmd[0];
-    let cmd_args = &config.cmd[1..];
-
-    // Look up command in PATH if not absolute
-    let resolved = if !cmd_path.starts_with('/') {
-        helpers::find_binary(cmd_path, &[]).unwrap_or_else(|| cmd_path.clone())
-    } else {
-        cmd_path.clone()
-    };
-
     println!("[init] Executing: {:?}", config.cmd);
-
-    let mut cmd = Command::new(&resolved);
-    cmd.args(cmd_args);
-
-    // Set environment
-    for env_var in &config.env {
-        if let Some((key, value)) = env_var.split_once('=') {
-            cmd.env(key, value);
+    let env = helpers::build_env("/root", &config.env);
+    let mut cmd = match helpers::user_command(&config.cmd, &env, &config.working_dir) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            eprintln!("[init] Failed to start process: {e}");
+            signal::poweroff(helpers::spawn_failure_code(&e));
         }
-    }
-    helpers::setup_standard_env(&mut cmd);
-
-    // Set working directory
-    if !config.working_dir.is_empty() {
-        cmd.current_dir(&config.working_dir);
-    }
-
+    };
     cmd.stdin(std::process::Stdio::inherit());
     cmd.stdout(std::process::Stdio::inherit());
     cmd.stderr(std::process::Stdio::inherit());

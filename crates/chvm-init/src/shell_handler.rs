@@ -154,7 +154,7 @@ fn spawn_shell(slave: File) -> std::io::Result<Tracked> {
 
     let mut cmd = Command::new(shell);
     cmd.arg("-i");
-    crate::helpers::setup_standard_env(&mut cmd);
+    cmd.envs(crate::helpers::build_env("/root", &[]));
     cmd.env("PS1", "# ");
     cmd.stdin(slave.try_clone()?);
     cmd.stdout(slave.try_clone()?);
