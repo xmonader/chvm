@@ -1,9 +1,12 @@
-use std::path::Path;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tracing::info;
 
 use crate::storage::image::{create_empty_ext4_image, inject_binary, inject_guest_bootstrap};
+use crate::storage::publish::{publish_new, staging_path};
 use crate::storage::traits::*;
 
 /// Virtio-FS storage backend using virtiofsd.
@@ -26,39 +29,32 @@ impl StorageBackend for VirtioFsStorage {
         let merged_dir = overlay_dir.join("merged");
         std::fs::create_dir_all(&merged_dir)?;
 
+        // Unmounts everything mounted so far unless preparation completes.
+        let mut mounts = MountStack::default();
+
         let (upper_dir, work_dir, overlay_backing_dir) =
             if let Some(quota_bytes) = config.writable_quota_bytes {
                 std::fs::create_dir_all(&quota_backing_dir)?;
-                create_empty_ext4_image(&quota_backing_img, quota_bytes, "chvm-upper")?;
-
-                let output = Command::new("mount")
-                    .args(["-o", "loop"])
-                    .arg(&quota_backing_img)
-                    .arg(&quota_backing_dir)
-                    .output()?;
-                if !output.status.success() {
-                    anyhow::bail!(
-                        "quota backing mount failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-
-                let upper_dir = quota_backing_dir.join("upper");
-                let work_dir = quota_backing_dir.join("work");
-                std::fs::create_dir_all(&upper_dir)?;
-                std::fs::create_dir_all(&work_dir)?;
+                ensure_quota_image(&quota_backing_img, &quota_backing_dir, quota_bytes).await?;
+                mounts.mount(
+                    &[
+                        "-o".as_ref(),
+                        "loop".as_ref(),
+                        quota_backing_img.as_os_str(),
+                    ],
+                    &quota_backing_dir,
+                    "quota backing mount",
+                )?;
                 (
-                    upper_dir,
-                    work_dir,
+                    quota_backing_dir.join("upper"),
+                    quota_backing_dir.join("work"),
                     Some(quota_backing_dir.to_string_lossy().to_string()),
                 )
             } else {
-                let upper_dir = overlay_dir.join("upper");
-                let work_dir = overlay_dir.join("work");
-                std::fs::create_dir_all(&upper_dir)?;
-                std::fs::create_dir_all(&work_dir)?;
-                (upper_dir, work_dir, None)
+                (overlay_dir.join("upper"), overlay_dir.join("work"), None)
             };
+        std::fs::create_dir_all(&upper_dir)?;
+        std::fs::create_dir_all(&work_dir)?;
 
         // Mount overlay
         let overlay_opts = format!(
@@ -67,21 +63,17 @@ impl StorageBackend for VirtioFsStorage {
             upper_dir.display(),
             work_dir.display()
         );
-
-        let output = Command::new("mount")
-            .args(["-t", "overlay", "overlay", "-o", &overlay_opts])
-            .arg(&merged_dir)
-            .output()?;
-
-        if !output.status.success() {
-            if overlay_backing_dir.is_some() {
-                let _ = Command::new("umount").arg(&quota_backing_dir).output();
-            }
-            anyhow::bail!(
-                "overlay mount failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        mounts.mount(
+            &[
+                "-t".as_ref(),
+                "overlay".as_ref(),
+                "overlay".as_ref(),
+                "-o".as_ref(),
+                overlay_opts.as_ref(),
+            ],
+            &merged_dir,
+            "overlay mount",
+        )?;
 
         if config.inject_runtime_binaries {
             inject_guest_bootstrap(Path::new(&merged_dir), config.inject_mycelium);
@@ -101,19 +93,8 @@ impl StorageBackend for VirtioFsStorage {
 
         // Start virtiofsd
         let socket_path = storage_dir.join("virtiofsd.sock");
-        let virtiofsd_bin = match find_virtiofsd_path(None) {
-            Ok(bin) => bin,
-            Err(e) => {
-                // Unmount overlay before returning error
-                let _ = Command::new("umount").arg(&merged_dir).output();
-                if overlay_backing_dir.is_some() {
-                    let _ = Command::new("umount").arg(&quota_backing_dir).output();
-                }
-                return Err(e);
-            }
-        };
-
-        let mut child = match Command::new(&virtiofsd_bin)
+        let virtiofsd_bin = find_virtiofsd_path(None)?;
+        let mut child = Command::new(&virtiofsd_bin)
             .args([
                 &format!("--socket-path={}", socket_path.display()),
                 &format!("--shared-dir={}", merged_dir.display()),
@@ -121,18 +102,7 @@ impl StorageBackend for VirtioFsStorage {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(e) => {
-                // Unmount overlay before returning error
-                let _ = Command::new("umount").arg(&merged_dir).output();
-                if overlay_backing_dir.is_some() {
-                    let _ = Command::new("umount").arg(&quota_backing_dir).output();
-                }
-                return Err(e.into());
-            }
-        };
+            .spawn()?;
 
         let pid = child.id() as i32;
 
@@ -140,6 +110,7 @@ impl StorageBackend for VirtioFsStorage {
         for _ in 0..50 {
             if socket_path.exists() {
                 info!(pid = pid, socket = %socket_path.display(), "virtiofsd started");
+                mounts.keep();
                 return Ok(StorageResult {
                     block_device: None,
                     block_format: None,
@@ -150,10 +121,6 @@ impl StorageBackend for VirtioFsStorage {
                 });
             }
             if let Some(status) = child.try_wait()? {
-                let _ = Command::new("umount").arg(&merged_dir).output();
-                if overlay_backing_dir.is_some() {
-                    let _ = Command::new("umount").arg(&quota_backing_dir).output();
-                }
                 anyhow::bail!("virtiofsd exited before socket became ready: {status}");
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -161,10 +128,6 @@ impl StorageBackend for VirtioFsStorage {
 
         let _ = child.kill();
         let _ = child.wait();
-        let _ = Command::new("umount").arg(&merged_dir).output();
-        if overlay_backing_dir.is_some() {
-            let _ = Command::new("umount").arg(&quota_backing_dir).output();
-        }
         anyhow::bail!(
             "virtiofsd socket did not become ready: {}",
             socket_path.display()
@@ -194,4 +157,199 @@ pub fn find_virtiofsd_path(configured: Option<&str>) -> anyhow::Result<String> {
         ],
     )
     .ok_or_else(|| anyhow::anyhow!("virtiofsd not found. Install virtiofsd."))
+}
+
+/// Mounts made while preparing storage; unmounted in reverse order on drop so
+/// every early return leaves the host clean.
+#[derive(Default)]
+struct MountStack {
+    mounted: Vec<PathBuf>,
+}
+
+impl MountStack {
+    fn mount(&mut self, args: &[&OsStr], target: &Path, what: &str) -> anyhow::Result<()> {
+        let output = Command::new("mount").args(args).arg(target).output()?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "{what} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        self.mounted.push(target.to_path_buf());
+        Ok(())
+    }
+
+    /// Preparation succeeded: the mounts now belong to the VM.
+    fn keep(mut self) {
+        self.mounted.clear();
+    }
+}
+
+impl Drop for MountStack {
+    fn drop(&mut self) {
+        for target in self.mounted.iter().rev() {
+            let _ = Command::new("umount").arg(target).output();
+        }
+    }
+}
+
+/// What to do about a VM's writable-quota image when it starts.
+#[derive(Debug, PartialEq, Eq)]
+enum QuotaImageAction {
+    Create,
+    Reuse,
+}
+
+/// The image holds the VM's data, so an existing one is only ever reused, and
+/// never while something still has it mounted: two mounts of one ext4 image
+/// corrupt it.
+fn quota_image_action(
+    image_exists: bool,
+    in_use_by: Option<&str>,
+) -> anyhow::Result<QuotaImageAction> {
+    match (in_use_by, image_exists) {
+        (Some(user), _) => anyhow::bail!(
+            "the VM's storage-quota image is still in use by {user}; \
+             unmount it before starting the VM"
+        ),
+        (None, true) => Ok(QuotaImageAction::Reuse),
+        (None, false) => Ok(QuotaImageAction::Create),
+    }
+}
+
+async fn ensure_quota_image(image: &Path, mount_dir: &Path, size: u64) -> anyhow::Result<()> {
+    // A lazy unmount from a stop just before may still be releasing the loop
+    // device; give it a moment.
+    let mut in_use = quota_image_user(image, mount_dir)?;
+    for _ in 0..20 {
+        if in_use.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        in_use = quota_image_user(image, mount_dir)?;
+    }
+
+    if quota_image_action(image.try_exists()?, in_use.as_deref())? == QuotaImageAction::Create {
+        let staged = staging_path(image);
+        if let Err(e) = create_empty_ext4_image(&staged, size, "chvm-upper") {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
+        publish_new(&staged, image)?;
+        info!(image = %image.display(), size, "Created writable-quota image");
+    }
+    Ok(())
+}
+
+/// Describe what still uses the quota image: a mount on `mount_dir`, or a loop
+/// device backed by `image` (e.g. a lazily detached mount held by a process).
+fn quota_image_user(image: &Path, mount_dir: &Path) -> anyhow::Result<Option<String>> {
+    let mount_dir = std::fs::canonicalize(mount_dir)?;
+    let mountinfo = std::fs::read("/proc/self/mountinfo")?;
+    if is_mount_point(&mountinfo, &mount_dir) {
+        return Ok(Some(format!("the mount at {}", mount_dir.display())));
+    }
+
+    let Ok(image) = std::fs::canonicalize(image) else {
+        return Ok(None);
+    };
+    let Ok(devices) = std::fs::read_dir("/sys/block") else {
+        return Ok(None);
+    };
+    for device in devices.flatten() {
+        if let Ok(backing) = std::fs::read(device.path().join("loop/backing_file")) {
+            if backing.trim_ascii_end() == image.as_os_str().as_bytes() {
+                return Ok(Some(format!(
+                    "/dev/{}",
+                    device.file_name().to_string_lossy()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `/proc/<pid>/mountinfo` content lists `target` as a mount point.
+fn is_mount_point(mountinfo: &[u8], target: &Path) -> bool {
+    // Field 5 is the mount point, with space, tab, newline and backslash
+    // written as octal escapes.
+    let mut escaped = Vec::new();
+    for &b in target.as_os_str().as_bytes() {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\\' => escaped.extend(format!("\\{b:03o}").into_bytes()),
+            _ => escaped.push(b),
+        }
+    }
+    mountinfo
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
+        .any(|mount_point| mount_point == escaped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_image_is_created_only_when_missing() {
+        assert_eq!(
+            quota_image_action(false, None).unwrap(),
+            QuotaImageAction::Create
+        );
+        assert_eq!(
+            quota_image_action(true, None).unwrap(),
+            QuotaImageAction::Reuse
+        );
+    }
+
+    #[test]
+    fn quota_image_in_use_is_refused() {
+        for exists in [false, true] {
+            let err = quota_image_action(exists, Some("/dev/loop7")).unwrap_err();
+            assert!(err.to_string().contains("/dev/loop7"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_quota_image_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("quota-backing.img");
+        std::fs::write(&image, b"vm data").unwrap();
+
+        ensure_quota_image(&image, dir.path(), 64 * 1024 * 1024)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&image).unwrap(), b"vm data");
+    }
+
+    #[tokio::test]
+    async fn quota_image_survives_a_second_start() {
+        if which::which("mkfs.ext4").is_err() {
+            eprintln!("mkfs.ext4 not available, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("quota-backing.img");
+        let size = 16 * 1024 * 1024;
+
+        ensure_quota_image(&image, dir.path(), size).await.unwrap();
+        assert_eq!(std::fs::metadata(&image).unwrap().len(), size);
+        assert!(!staging_path(&image).exists());
+        // Every mkfs run generates a new filesystem UUID.
+        let first = std::fs::read(&image).unwrap();
+
+        ensure_quota_image(&image, dir.path(), size).await.unwrap();
+        assert!(first == std::fs::read(&image).unwrap());
+    }
+
+    #[test]
+    fn mount_points_are_matched_exactly_and_unescaped() {
+        let info = b"36 35 98:0 / /vms/a\\040b/quota-backing rw - ext4 /dev/loop0 rw\n\
+                     37 35 98:0 / /vms/c rw - ext4 /dev/loop1 rw\n";
+        assert!(is_mount_point(info, Path::new("/vms/a b/quota-backing")));
+        assert!(is_mount_point(info, Path::new("/vms/c")));
+        assert!(!is_mount_point(info, Path::new("/vms")));
+        assert!(!is_mount_point(info, Path::new("/vms/c/d")));
+    }
 }
