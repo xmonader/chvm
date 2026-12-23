@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -9,12 +12,14 @@ use tracing::info;
 use crate::error::{ChvmError, Result};
 use crate::oci::image_config::ImageConfig;
 use crate::oci::layer;
-use crate::oci::pull::PullResult;
+use crate::oci::pull::{verify_layer_blob, PullResult};
 use crate::oci::registry::sanitize_digest;
-use crate::storage::image::inject_guest_bootstrap;
+use crate::storage::image::try_inject_guest_bootstrap;
 use crate::utils::{atomic_write, FileLock};
 
-const PREPARED_ROOTFS_VERSION: &str = "v2";
+/// Bump to rebuild prepared rootfs trees. v3: injection became strict, so v2
+/// trees may lack chvm-init or hold one from an untrusted location.
+const PREPARED_ROOTFS_VERSION: &str = "v3";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheIndex {
@@ -93,6 +98,12 @@ impl ImageCache {
 
         if let Some(existing) = self.index.images.get_mut(&digest) {
             existing.last_used_at = Utc::now();
+            // The new pull was verified; the recorded one may predate that.
+            existing.layer_paths = result.layer_paths.clone();
+            if let Some(config) = &result.config {
+                existing.labels = config.labels.clone();
+                existing.config = Some(config.clone());
+            }
             if !existing.refs.contains(&result.reference) {
                 existing.refs.push(result.reference.clone());
             }
@@ -215,20 +226,36 @@ impl ImageCache {
     }
 
     /// Ensure rootfs is extracted, returning the path.
+    ///
+    /// The rootfs is built in a temporary directory and renamed into place, so
+    /// a recorded rootfs is always a complete one.
     pub fn ensure_rootfs(&mut self, cached: &CachedImage) -> Result<String> {
-        if let Some(ref rootfs) = cached.rootfs_path {
-            if Path::new(rootfs).exists() {
-                return Ok(rootfs.clone());
-            }
+        if let Some(rootfs) = existing_dir(cached.rootfs_path.as_ref()) {
+            return Ok(rootfs);
         }
 
         let digest = sanitize_digest(&cached.digest);
-        let rootfs_dir = self.cache_dir.join(&digest).join("rootfs");
+        let digest_dir = self.cache_dir.join(&digest);
+        std::fs::create_dir_all(&digest_dir)?;
+        let _extract_lock = FileLock::exclusive(&digest_dir.join("rootfs"))?;
 
+        // Another process may have finished while this one waited.
+        self.reload_index()?;
+        let recorded = self.index.images.get(&digest);
+        if let Some(rootfs) = existing_dir(recorded.and_then(|img| img.rootfs_path.as_ref())) {
+            return Ok(rootfs);
+        }
+
+        let rootfs_dir = digest_dir.join("rootfs");
         info!(digest = %cached.digest, dest = %rootfs_dir.display(), "Extracting rootfs");
 
-        layer::extract_layers(&cached.layer_paths, &rootfs_dir)
-            .map_err(|e| ChvmError::OciError(format!("failed to extract layers: {e}")))?;
+        build_dir(&rootfs_dir, |temp_dir| {
+            for path in &cached.layer_paths {
+                verify_layer_blob(Path::new(path))?;
+            }
+            layer::extract_layers(&cached.layer_paths, temp_dir)
+        })
+        .map_err(|e| ChvmError::OciError(format!("failed to extract layers: {e:#}")))?;
 
         let _lock = FileLock::exclusive(&self.index_path())?;
         self.reload_index()?;
@@ -248,11 +275,20 @@ impl ImageCache {
         cached: &CachedImage,
         inject_mycelium: bool,
     ) -> Result<String> {
+        self.ensure_prepared_rootfs_with(cached, inject_mycelium, |rootfs| {
+            try_inject_guest_bootstrap(rootfs, inject_mycelium)
+        })
+    }
+
+    fn ensure_prepared_rootfs_with(
+        &mut self,
+        cached: &CachedImage,
+        inject_mycelium: bool,
+        inject: impl FnOnce(&Path) -> anyhow::Result<()>,
+    ) -> Result<String> {
         let variant = prepared_rootfs_variant(inject_mycelium);
-        if let Some(path) = cached.prepared_rootfs_paths.get(&variant) {
-            if Path::new(path).exists() {
-                return Ok(path.clone());
-            }
+        if let Some(path) = existing_dir(cached.prepared_rootfs_paths.get(&variant)) {
+            return Ok(path);
         }
 
         let digest = sanitize_digest(&cached.digest);
@@ -260,30 +296,18 @@ impl ImageCache {
         let digest_dir = self.cache_dir.join(&digest);
         std::fs::create_dir_all(&digest_dir)?;
         let prepared_dir = digest_dir.join(&variant);
-        let prepare_lock_path = digest_dir.join(format!("{variant}.lock"));
-        let _prepare_lock = FileLock::exclusive(&prepare_lock_path)?;
+        let _prepare_lock = FileLock::exclusive(&prepared_dir)?;
 
-        if prepared_dir.exists() {
-            self.record_prepared_rootfs_path(&digest, &variant, &prepared_dir)?;
-            return Ok(prepared_dir.to_string_lossy().to_string());
+        // Only ever renamed into place, so if it exists it is complete.
+        if !prepared_dir.exists() {
+            build_dir(&prepared_dir, |temp_dir| {
+                copy_dir_contents(Path::new(&rootfs), temp_dir).context("failed to copy rootfs")?;
+                inject(temp_dir)
+            })
+            .map_err(|e| {
+                ChvmError::OciError(format!("failed to prepare rootfs {variant}: {e:#}"))
+            })?;
         }
-
-        let temp_dir = self
-            .cache_dir
-            .join(&digest)
-            .join(format!(".{variant}.tmp-{}", std::process::id()));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir)?;
-
-        copy_dir_contents(Path::new(&rootfs), &temp_dir).map_err(|e| {
-            ChvmError::OciError(format!(
-                "failed to copy rootfs into prepared cache {variant}: {e}"
-            ))
-        })?;
-        inject_guest_bootstrap(&temp_dir, inject_mycelium);
-
-        std::fs::rename(&temp_dir, &prepared_dir)?;
         self.record_prepared_rootfs_path(&digest, &variant, &prepared_dir)?;
 
         Ok(prepared_dir.to_string_lossy().to_string())
@@ -352,6 +376,57 @@ fn prepared_rootfs_variant(inject_mycelium: bool) -> String {
     format!("prepared-rootfs-{flavor}-{PREPARED_ROOTFS_VERSION}")
 }
 
+fn existing_dir(path: Option<&String>) -> Option<String> {
+    path.filter(|path| Path::new(path).is_dir()).cloned()
+}
+
+/// Create `dest` atomically: `build` fills a temporary sibling, which is
+/// flushed to disk and renamed. On failure nothing is left behind.
+///
+/// The caller holds the lock for `dest`, so leftovers belong to processes that
+/// died, and an existing `dest` is a partial one from before builds were atomic.
+fn build_dir(dest: &Path, build: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let parent = dest.parent().context("destination has no parent")?;
+    let name = dest.file_name().context("destination has no name")?;
+    let prefix = format!(".{}.tmp-", name.to_string_lossy());
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+
+    let temp_dir = parent.join(format!("{prefix}{}", std::process::id()));
+    let result = (|| {
+        std::fs::create_dir(&temp_dir)?;
+        // This becomes "/" in the guest: readable for all, whatever the umask.
+        std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o755))?;
+        build(&temp_dir)?;
+        sync_filesystem(&temp_dir)?;
+        if dest.exists() {
+            std::fs::remove_dir_all(dest)?;
+        }
+        std::fs::rename(&temp_dir, dest)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+    result
+}
+
+/// Flush the filesystem holding `dir`. Cheaper than fsync on every file of an
+/// image, and it reports write errors such as a full disk.
+fn sync_filesystem(dir: &Path) -> std::io::Result<()> {
+    let dir = std::fs::File::open(dir)?;
+    // SAFETY: the descriptor is open for the duration of the call.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn copy_dir_contents(src: &Path, dest: &Path) -> std::io::Result<()> {
     let output = Command::new("cp")
         .arg("-a")
@@ -403,8 +478,13 @@ mod tests {
         cache.index.images.insert(digest, cached.clone());
         cache.save_index().unwrap();
 
-        let prepared = cache.ensure_prepared_rootfs(&cached, false).unwrap();
-        assert!(Path::new(&prepared).exists());
+        let prepared = cache
+            .ensure_prepared_rootfs_with(&cached, false, |rootfs| {
+                Ok(std::fs::write(rootfs.join("chvm-init"), b"init")?)
+            })
+            .unwrap();
+        assert!(Path::new(&prepared).join("chvm-init").exists());
+        assert!(Path::new(&prepared).join("bin/sh").exists());
 
         let reloaded = cache
             .get(&cached.digest)
@@ -413,6 +493,127 @@ mod tests {
             .get(&prepared_rootfs_variant(false))
             .cloned();
         assert_eq!(reloaded.as_deref(), Some(prepared.as_str()));
+    }
+
+    #[test]
+    fn failed_injection_is_not_cached() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cache = ImageCache::new(temp.path()).unwrap();
+        let cached = make_cached_image(temp.path());
+        let digest = sanitize_digest(&cached.digest);
+        cache.index.images.insert(digest.clone(), cached.clone());
+        cache.save_index().unwrap();
+
+        let err = cache
+            .ensure_prepared_rootfs_with(&cached, false, |_| anyhow::bail!("no chvm-init"))
+            .unwrap_err();
+        assert!(err.to_string().contains("no chvm-init"));
+        let variant = prepared_rootfs_variant(false);
+        assert!(!temp.path().join(&digest).join(&variant).exists());
+        assert!(cache
+            .get(&cached.digest)
+            .unwrap()
+            .prepared_rootfs_paths
+            .is_empty());
+        assert!(leftovers(&temp.path().join(digest)).is_empty());
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect()
+    }
+
+    /// Add an image with one real layer holding a file `a`.
+    fn add_layered_image(cache: &mut ImageCache) -> (CachedImage, PathBuf) {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(2000);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "a", [b'x'; 2000].as_slice())
+            .unwrap();
+        let data = tar.into_inner().unwrap();
+
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let image_dir = cache.cache_dir.join(sanitize_digest(&digest));
+        std::fs::create_dir_all(&image_dir).unwrap();
+        let layer_digest = crate::oci::digest::sha256_digest(&data);
+        let layer = crate::oci::pull::layer_blob_path(&image_dir, 0, &layer_digest).unwrap();
+        std::fs::write(&layer, data).unwrap();
+        let cached = cache
+            .add(&PullResult {
+                reference: "docker.io/library/app:latest".into(),
+                digest,
+                config: None,
+                layer_paths: vec![layer.to_string_lossy().into_owned()],
+                cache_dir: image_dir,
+            })
+            .unwrap();
+        (cached, layer)
+    }
+
+    #[test]
+    fn ensure_rootfs_replaces_unrecorded_leftovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cache = ImageCache::new(temp.path()).unwrap();
+        let (cached, layer) = add_layered_image(&mut cache);
+        let image_dir = layer.parent().unwrap();
+        // What an interrupted extraction leaves, before and after this version.
+        std::fs::create_dir_all(image_dir.join("rootfs/partial")).unwrap();
+        std::fs::create_dir_all(image_dir.join(".rootfs.tmp-1/partial")).unwrap();
+
+        let rootfs = PathBuf::from(cache.ensure_rootfs(&cached).unwrap());
+        assert!(rootfs.join("a").exists() && !rootfs.join("partial").exists());
+        let mode = std::fs::metadata(&rootfs).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o755);
+        assert!(leftovers(image_dir).is_empty());
+
+        // A stale handle sees what is recorded instead of extracting again.
+        std::fs::write(rootfs.join("marker"), b"").unwrap();
+        cache.ensure_rootfs(&cached).unwrap();
+        assert!(rootfs.join("marker").exists());
+    }
+
+    #[test]
+    fn ensure_rootfs_does_not_record_a_failed_extraction() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cache = ImageCache::new(temp.path()).unwrap();
+        let (cached, layer) = add_layered_image(&mut cache);
+        let good = std::fs::read(&layer).unwrap();
+
+        std::fs::write(&layer, &good[..1000]).unwrap();
+        let err = cache.ensure_rootfs(&cached).unwrap_err().to_string();
+        assert!(err.contains("is damaged"), "{err}");
+        assert!(!layer.with_file_name("rootfs").exists());
+        assert!(leftovers(layer.parent().unwrap()).is_empty());
+        assert!(cache.get(&cached.digest).unwrap().rootfs_path.is_none());
+
+        std::fs::write(&layer, &good).unwrap();
+        cache.ensure_rootfs(&cached).unwrap();
+        assert!(cache.get(&cached.digest).unwrap().rootfs_path.is_some());
+    }
+
+    #[test]
+    fn concurrent_extractions_share_one_rootfs() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cache = ImageCache::new(temp.path()).unwrap();
+        let (cached, _) = add_layered_image(&mut cache);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut cache = ImageCache::new(temp.path()).unwrap();
+                    let rootfs = cache.ensure_rootfs(&cached).unwrap();
+                    assert_eq!(
+                        std::fs::metadata(Path::new(&rootfs).join("a"))
+                            .unwrap()
+                            .len(),
+                        2000
+                    );
+                });
+            }
+        });
     }
 
     fn add_image(
