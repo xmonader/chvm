@@ -12,6 +12,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::process;
+
 const SERIAL_DEVICE: &str = "/dev/ttyS0";
 const RESCUE_SHELL: &str = "/bin/sh";
 const RESPAWN_DELAY: Duration = Duration::from_secs(1);
@@ -41,20 +43,10 @@ pub fn run_rescue_shell() {
 
     loop {
         match spawn_shell(&tty) {
-            Ok(status) => {
-                if let Some(code) = status.code() {
-                    eprintln!("[init] Serial rescue shell exited ({code}), respawning");
-                } else {
-                    // Killed by a signal (e.g. shutdown): do not respawn, the
-                    // init is going down and a fresh shell would fight it.
-                    eprintln!("[init] Serial rescue shell terminated by signal");
-                    return;
-                }
+            Ok(code) => {
+                eprintln!("[init] Serial rescue shell exited ({code}), respawning");
             }
             Err(e) => {
-                // Covers both spawn failures and a lost reap race with the
-                // PID-1 reaper (ECHILD): the shell ended either way, so try
-                // to give the next console connection a fresh one.
                 eprintln!("[init] Warning: serial rescue shell failed: {e}");
             }
         }
@@ -62,8 +54,9 @@ pub fn run_rescue_shell() {
     }
 }
 
-/// Spawn `/bin/sh` as a session leader with stdio on the serial port.
-fn spawn_shell(tty: &std::fs::File) -> std::io::Result<std::process::ExitStatus> {
+/// Run `/bin/sh` as a session leader with stdio on the serial port until it
+/// exits. Spawning fails once the VM is shutting down.
+fn spawn_shell(tty: &std::fs::File) -> std::io::Result<i32> {
     let stdin = tty.try_clone()?;
     let stdout = tty.try_clone()?;
     let stderr = tty.try_clone()?;
@@ -84,6 +77,5 @@ fn spawn_shell(tty: &std::fs::File) -> std::io::Result<std::process::ExitStatus>
         });
     }
 
-    let mut child = cmd.spawn()?;
-    child.wait()
+    Ok(process::spawn(&mut cmd, process::Kind::Interactive)?.wait())
 }

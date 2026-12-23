@@ -5,6 +5,7 @@ pub(crate) mod helpers;
 mod mounts;
 mod mycelium;
 mod network;
+mod process;
 mod rootfs;
 mod serial_console;
 mod shell_handler;
@@ -17,6 +18,13 @@ fn main() {
     if version_requested() {
         println!("chvm-init {}", env!("CHVM_FULL_VERSION"));
         return;
+    }
+
+    // Shutting down signals every process there is, which must never happen on
+    // a host where someone runs this binary by hand.
+    if std::process::id() != 1 {
+        eprintln!("chvm-init must run as PID 1 inside a chvm guest");
+        std::process::exit(1);
     }
 
     println!("[init] CHVM guest init starting...");
@@ -56,6 +64,10 @@ fn main() {
     // via sigtimedwait.
     signal::block_sigchld();
 
+    // The reaper must run before the first child exists: exit codes are only
+    // ever delivered through it.
+    std::thread::spawn(signal::run_reaper);
+
     // Start vsock servers in background threads BEFORE configuring the
     // network. The exec/shell servers only depend on the vsock module (loaded
     // above), not on eth0. Binding them first guarantees chvm exec/attach can
@@ -80,16 +92,13 @@ fn main() {
     }
 
     // Setup and spawn mycelium if configured
-    let mycelium_state = match mycelium::setup_mycelium() {
+    match mycelium::setup_mycelium() {
         Ok(Some(config)) => {
-            mycelium::spawn_mycelium(&config).map(|(pid, child)| (pid, child, config))
+            std::thread::spawn(move || mycelium::supervise(&config));
         }
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("[init] Warning: Failed to setup mycelium: {e}");
-            None
-        }
-    };
+        Ok(None) => {}
+        Err(e) => eprintln!("[init] Warning: Failed to setup mycelium: {e}"),
+    }
 
     // Load configuration from kernel cmdline
     let config = cmdline_parser::load_config();
@@ -132,17 +141,9 @@ fn main() {
     cmd.stdout(std::process::Stdio::inherit());
     cmd.stderr(std::process::Stdio::inherit());
 
-    // Setup signal forwarding
-    let child = cmd.spawn();
-
-    match child {
+    match process::spawn(&mut cmd, process::Kind::Normal) {
         Ok(child) => {
-            let child_pid = child.id() as i32;
-
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || signal::reap_zombies(child_pid, tx, mycelium_state));
-
-            let exit_code = rx.recv().unwrap_or(1);
+            let exit_code = child.wait();
             println!("[init] Main process exited with code {exit_code}");
             signal::poweroff(exit_code);
         }

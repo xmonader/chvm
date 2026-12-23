@@ -2,6 +2,8 @@ use std::ffi::CString;
 use std::net::Ipv4Addr;
 use std::process::Command;
 
+use crate::process;
+
 pub fn setup_network() -> Result<(), Box<dyn std::error::Error>> {
     let ip_cmd = crate::helpers::find_binary("ip", &["/sbin/ip", "/chvm-bin/ip"]);
 
@@ -84,14 +86,11 @@ pub fn setup_network() -> Result<(), Box<dyn std::error::Error>> {
                 // Bound the DHCP attempt so a leaseless bridge degrades to a
                 // no-IP warning instead of blocking boot forever: busybox
                 // udhcpc retries indefinitely and ISC dhclient backs off
-                // indefinitely, and `.output()` above would hang init.
+                // indefinitely, and waiting for it would hang init.
                 let args = dhcp_client_args(d);
-                match Command::new(d).args(&args).output() {
-                    Ok(output) if !output.status.success() => {
-                        eprintln!(
-                            "[init] Warning: DHCP client {d} failed: {}",
-                            String::from_utf8_lossy(&output.stderr)
-                        );
+                match process::run_captured(Command::new(d).args(&args)) {
+                    Ok((code, stderr)) if code != 0 => {
+                        eprintln!("[init] Warning: DHCP client {d} failed: {stderr}");
                     }
                     Err(e) => {
                         eprintln!("[init] Warning: Failed to run DHCP client {d}: {e}");
@@ -142,13 +141,9 @@ fn dhcp_client_args(client_path: &str) -> Vec<String> {
 /// Run an `ip` command best-effort. Returns true if the command succeeded.
 fn run_ip(ip_cmd: &Option<String>, args: &[&str]) -> bool {
     if let Some(ref ip) = ip_cmd {
-        match Command::new(ip).args(args).output() {
-            Ok(output) if !output.status.success() => {
-                eprintln!(
-                    "[init] Warning: ip {} failed: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&output.stderr)
-                );
+        match process::run_captured(Command::new(ip).args(args)) {
+            Ok((code, stderr)) if code != 0 => {
+                eprintln!("[init] Warning: ip {} failed: {stderr}", args.join(" "));
                 false
             }
             Err(e) => {

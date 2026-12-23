@@ -3,6 +3,8 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
+use crate::process;
+
 /// In-band resize escape: \x01RSZ (SOH + "RSZ").
 /// NOTE: Keep in sync with RESIZE_MAGIC in chvm-lib/src/vsock/protocol.rs
 /// NOTE: see protocol.rs for known limitation with binary stdin data.
@@ -137,7 +139,7 @@ pub fn handle_shell(fd: i32) {
         });
     }
 
-    let _child = match cmd.spawn() {
+    let _child = match process::spawn(&mut cmd, process::Kind::Interactive) {
         Ok(child) => child,
         Err(e) => {
             let mut w = &file;

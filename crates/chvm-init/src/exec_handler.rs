@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 
+use crate::process;
+
 // NOTE: Keep in sync with ExecRequest in chvm-lib/src/vsock/protocol.rs
 // (chvm-init is a separate guest binary and can't depend on chvm-lib).
 #[derive(Deserialize)]
@@ -106,13 +108,9 @@ pub fn handle_exec(fd: i32) {
 
     let writer = Arc::new(Mutex::new(file));
 
-    match cmd.spawn() {
-        Ok(mut child) => {
-            // PID 1's reaper owns waitpid(-1), so we can't reliably wait() on the
-            // child ourselves — it would race the reaper and get ECHILD. Instead
-            // read the real exit code the reaper publishes for this pid.
-            let pid = child.id() as i32;
-
+    match process::spawn(&mut cmd, process::Kind::Normal) {
+        Ok(mut tracked) => {
+            let child = &mut tracked.child;
             // Drain stdout and stderr concurrently to avoid a pipe-buffer
             // deadlock; both share the vsock fd via the mutex so frames never
             // interleave.
@@ -132,10 +130,7 @@ pub fn handle_exec(fd: i32) {
                 }
             }
 
-            // Output pipes are closed, so the process has exited or is about to;
-            // wait for the reaper to publish its exit code.
-            let exit_code =
-                crate::signal::wait_exec_exit(pid, std::time::Duration::from_secs(10)).unwrap_or(1);
+            let exit_code = tracked.wait();
             let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
             send_exit(&mut *w, exit_code);
         }
