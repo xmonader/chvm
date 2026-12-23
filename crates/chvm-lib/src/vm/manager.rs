@@ -935,10 +935,9 @@ impl VmManager {
 
     fn resolve_kernel_path(&self, preferred: Option<&str>, network_mode: &str) -> Result<String> {
         if let Some(path) = preferred {
-            if Path::new(path).exists() {
-                return Ok(path.to_string());
-            }
-            return Err(ChvmError::KernelNotFound(path.to_string()));
+            // Absolute, as the VM may be started from another directory.
+            let kernel = crate::kernel::validate_bootable_kernel(Path::new(path))?;
+            return Ok(kernel.to_string_lossy().into_owned());
         }
 
         // Use kernel manager to select
@@ -2040,7 +2039,7 @@ mod tests {
         let vm_dir = tmp.path().join("vm");
         let kernel_path = tmp.path().join("vmlinux-chvm-test");
         std::fs::create_dir_all(&vm_dir).unwrap();
-        std::fs::write(&kernel_path, b"kernel").unwrap();
+        write_elf(&kernel_path, 62);
 
         let opts = CreateOptions {
             name: Some("vm".into()),
@@ -2104,7 +2103,7 @@ mod tests {
         let vm_dir = tmp.path().join("vm");
         let kernel_path = tmp.path().join("vmlinux-chvm-test");
         std::fs::create_dir_all(&vm_dir).unwrap();
-        std::fs::write(&kernel_path, b"kernel").unwrap();
+        write_elf(&kernel_path, 62);
 
         let opts = CreateOptions {
             name: Some("vm".into()),
@@ -2152,7 +2151,7 @@ mod tests {
         let vm_dir = tmp.path().join("vm");
         let kernel_path = tmp.path().join("vmlinux-chvm-test");
         std::fs::create_dir_all(&vm_dir).unwrap();
-        std::fs::write(&kernel_path, b"kernel").unwrap();
+        write_elf(&kernel_path, 62);
 
         let opts = CreateOptions {
             name: Some("vm".into()),
@@ -3210,6 +3209,22 @@ mod tests {
         opts.name = Some("vm2".into());
         opts.vcpu = Some(0);
         assert!(manager.create(opts).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn create_stores_a_checked_absolute_kernel() {
+        let (tmp, mut manager, mut opts) = creatable();
+        let indirect = tmp.path().join("rootfs/../vmlinux");
+        opts.kernel_path = Some(indirect.to_string_lossy().into());
+        let state = manager.create(opts).await.unwrap();
+        let kernel = tmp.path().canonicalize().unwrap().join("vmlinux");
+        assert_eq!(state.vm_config.kernel.path, kernel.to_string_lossy());
+
+        std::fs::write(&kernel, b"not a kernel").unwrap();
+        let mut opts = create_options(&kernel, &tmp.path().join("rootfs"));
+        opts.name = Some("vm2".into());
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("not a bootable kernel"), "{err}");
     }
 
     #[test]
