@@ -389,6 +389,7 @@ pub fn pump(
                 continue;
             };
             match file.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 // A PTY master reports EIO once every slave is closed.
                 Ok(0) | Err(_) => stream.file = None,
                 Ok(n) => {
@@ -451,7 +452,11 @@ pub mod tests {
     fn sh(script: &str) -> Command {
         start_reaper();
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script]).stdin(Stdio::null());
+        // Not inherited, or a background process would hold on to the test
+        // run's own output.
+        cmd.args(["-c", script])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
         cmd
     }
 
