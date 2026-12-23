@@ -66,3 +66,11 @@ tempfile = "3"
 
 # Internal
 chvm-lib = { path = "crates/chvm-lib" }
+
+[profile.release]
+# Panics must keep unwinding (the default): in chvm-init a panicking handler
+# thread releases its resources and the guest carries on; with "abort" it would
+# take PID 1, and so the whole VM, down.
+strip = true
+lto = "fat"
+codegen-units = 1
