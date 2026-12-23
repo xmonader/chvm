@@ -862,7 +862,7 @@ impl VmManager {
     /// Uses a single-attempt probe (no retry loop) for fast results.
     /// Returns the health status and updates persisted state.
     pub async fn check_mycelium_health(&mut self, id_or_name: &str) -> Result<MyceliumHealth> {
-        let mut state = self.state_store.resolve_clone(id_or_name)?;
+        let state = self.state_store.resolve_clone(id_or_name)?;
 
         if state.status != VmState::Running {
             return Ok(MyceliumHealth::Unknown);
@@ -899,24 +899,41 @@ impl VmManager {
             .unwrap_or(MyceliumHealth::Unknown)
         };
 
-        // Update persisted state
-        let Some(ref mut ns) = state.network_state else {
-            return Ok(health);
-        };
-
-        if let Some(ref ip) = probed_ip {
-            if ns.mycelium_ip.as_deref() != Some(ip) {
-                info!(vm_id = %state.id, mycelium_ip = %ip, "Mycelium IP updated");
-                ns.mycelium_ip = Some(ip.clone());
+        if self.can_mutate {
+            if let Err(e) = self.record_mycelium_health(&state, probed_ip, health) {
+                warn!(vm_id = %state.id, error = %e, "Failed to persist mycelium health update");
             }
-        }
-        ns.mycelium_health = Some(health);
-
-        if let Err(e) = self.state_store.save(&state) {
-            warn!(vm_id = %state.id, error = %e, "Failed to persist mycelium health update");
         }
 
         Ok(health)
+    }
+
+    /// Persist a probe result. The probe took seconds, in which the VM may have
+    /// been stopped, restarted or removed: only the mycelium fields of the run
+    /// that was probed are updated.
+    fn record_mycelium_health(
+        &mut self,
+        probed: &RuntimeState,
+        ip: Option<String>,
+        health: MyceliumHealth,
+    ) -> Result<()> {
+        let _op = self.state_store.op_lock(&probed.id)?;
+        let Some(mut state) = self.state_store.reload_vm(&probed.id)? else {
+            return Ok(());
+        };
+        if state.status != VmState::Running || state.vmm_pid != probed.vmm_pid {
+            debug!(vm_id = %state.id, "VM changed during the health probe, discarding the result");
+            return Ok(());
+        }
+        let Some(ref mut ns) = state.network_state else {
+            return Ok(());
+        };
+        if ip.is_some() && ns.mycelium_ip != ip {
+            info!(vm_id = %probed.id, mycelium_ip = ?ip, "Mycelium IP updated");
+            ns.mycelium_ip = ip;
+        }
+        ns.mycelium_health = Some(health);
+        self.state_store.save(&state)
     }
 
     /// Prune stopped VMs.
@@ -2687,6 +2704,62 @@ mod tests {
         assert_eq!(state.status, VmState::Failed);
         let other = manager.state_store.load_state("vm-b").unwrap();
         assert_eq!(other.status, VmState::Running);
+    }
+
+    #[test]
+    fn health_probe_updates_only_the_run_it_probed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
+        let mut probed = dead_running_state(&tmp, "vm-b", "b");
+        probed.network_state = Some(NetworkState {
+            tap_device: None,
+            bridge: None,
+            mac_address: None,
+            ip_address: None,
+            gateway: None,
+            mycelium_enabled: true,
+            mycelium_peers: vec![],
+            mycelium_ip: None,
+            mycelium_health: None,
+        });
+        let healthy = MyceliumHealth::Healthy;
+        let ip = || Some("400::1".to_string());
+        let health = |state: &RuntimeState| state.network_state.as_ref().unwrap().mycelium_health;
+
+        // Unchanged run: other fields written meanwhile survive.
+        let mut current = probed.clone();
+        current.name = "renamed".into();
+        manager.state_store.save(&current).unwrap();
+        manager
+            .record_mycelium_health(&probed, ip(), healthy)
+            .unwrap();
+        let state = manager.state_store.load_state("vm-b").unwrap();
+        assert_eq!(health(&state), Some(healthy));
+        assert_eq!(state.name, "renamed");
+
+        // Stopped, or restarted with another pid.
+        for (status, pid) in [
+            (VmState::Stopped, probed.vmm_pid),
+            (VmState::Running, probed.vmm_pid + 1),
+        ] {
+            let mut current = probed.clone();
+            current.status = status;
+            current.vmm_pid = pid;
+            manager.state_store.save(&current).unwrap();
+            manager
+                .record_mycelium_health(&probed, ip(), healthy)
+                .unwrap();
+            let state = manager.state_store.load_state("vm-b").unwrap();
+            assert_eq!((state.status, health(&state)), (status, None));
+        }
+
+        manager.state_store.delete("vm-b").unwrap();
+        manager
+            .record_mycelium_health(&probed, ip(), healthy)
+            .unwrap();
+        assert!(!paths.vm_dir("vm-b").exists());
     }
 
     #[test]
