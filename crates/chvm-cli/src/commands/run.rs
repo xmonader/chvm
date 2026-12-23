@@ -21,7 +21,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Returns the exit code of the workload, or 0 with `--detach`.
 pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<i32> {
-    let opts = build_create_options(args, args.detach, args.rm)?;
+    let opts = build_create_options(&args.vm, args.detach, args.rm)?;
 
     // Create VM
     let state = manager.create(opts).await?;

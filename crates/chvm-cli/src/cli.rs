@@ -144,6 +144,27 @@ pub struct PullArgs {
 
 #[derive(clap::Args)]
 pub struct RunArgs {
+    /// Run in background
+    #[arg(short, long)]
+    pub detach: bool,
+
+    /// Remove container when it exits
+    #[arg(long)]
+    pub rm: bool,
+
+    #[command(flatten)]
+    pub vm: VmArgs,
+}
+
+#[derive(clap::Args)]
+pub struct CreateArgs {
+    #[command(flatten)]
+    pub vm: VmArgs,
+}
+
+/// What a new container is made of.
+#[derive(clap::Args)]
+pub struct VmArgs {
     /// Container name
     #[arg(long)]
     pub name: Option<String>,
@@ -188,14 +209,6 @@ pub struct RunArgs {
     #[arg(long)]
     pub kernel: Option<String>,
 
-    /// Run in background
-    #[arg(short, long)]
-    pub detach: bool,
-
-    /// Remove container when it exits
-    #[arg(long)]
-    pub rm: bool,
-
     /// Local rootfs directory
     #[arg(long)]
     pub rootfs: Option<String>,
@@ -208,56 +221,6 @@ pub struct RunArgs {
     pub image: String,
 
     /// Command to run
-    pub cmd: Vec<String>,
-}
-
-#[derive(clap::Args)]
-pub struct CreateArgs {
-    /// Container name
-    #[arg(long)]
-    pub name: Option<String>,
-
-    #[arg(long, default_value = "1")]
-    pub cpus: u32,
-
-    #[arg(long, default_value = "512")]
-    pub memory: u32,
-
-    /// Storage backend override (block, virtiofs)
-    #[arg(long)]
-    pub storage: Option<String>,
-
-    /// Rootfs size for the block backend (for example: 2G, 1536M)
-    #[arg(long)]
-    pub disk_size: Option<String>,
-
-    /// Writable-layer quota for the virtiofs backend (for example: 4G)
-    #[arg(long)]
-    pub storage_quota: Option<String>,
-
-    #[arg(long, default_value = "mycelium")]
-    pub network: String,
-
-    #[arg(short, long)]
-    pub publish: Vec<String>,
-
-    #[arg(short, long)]
-    pub env: Vec<String>,
-
-    #[arg(short = 'v', long)]
-    pub volume: Vec<String>,
-
-    #[arg(long)]
-    pub kernel: Option<String>,
-
-    #[arg(long)]
-    pub rootfs: Option<String>,
-
-    #[arg(long)]
-    pub mycelium_peers: Vec<String>,
-
-    pub image: String,
-
     pub cmd: Vec<String>,
 }
 

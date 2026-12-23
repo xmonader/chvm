@@ -22,124 +22,10 @@ pub mod stats;
 pub mod stop;
 pub mod version;
 
+use crate::cli::VmArgs;
 use chvm_lib::oci::{registry_from_image_ref, resolve_credentials};
 use chvm_lib::vm::manager::CreateOptions;
 use chvm_lib::vm::state::{MountConfig, NetworkMode, PortForward};
-
-/// Common fields shared between RunArgs and CreateArgs.
-pub trait CommonVmArgs {
-    fn name(&self) -> Option<String>;
-    fn image(&self) -> &str;
-    fn rootfs(&self) -> Option<String>;
-    fn cpus(&self) -> u32;
-    fn memory(&self) -> u32;
-    fn storage(&self) -> Option<&str>;
-    fn disk_size(&self) -> Option<&str>;
-    fn storage_quota(&self) -> Option<&str>;
-    fn network(&self) -> &str;
-    fn publish(&self) -> &[String];
-    fn env(&self) -> &[String];
-    fn volume(&self) -> &[String];
-    fn kernel(&self) -> Option<String>;
-    fn mycelium_peers(&self) -> &[String];
-    fn cmd(&self) -> &[String];
-}
-
-impl CommonVmArgs for crate::cli::RunArgs {
-    fn name(&self) -> Option<String> {
-        self.name.clone()
-    }
-    fn image(&self) -> &str {
-        &self.image
-    }
-    fn rootfs(&self) -> Option<String> {
-        self.rootfs.clone()
-    }
-    fn cpus(&self) -> u32 {
-        self.cpus
-    }
-    fn memory(&self) -> u32 {
-        self.memory
-    }
-    fn storage(&self) -> Option<&str> {
-        self.storage.as_deref()
-    }
-    fn disk_size(&self) -> Option<&str> {
-        self.disk_size.as_deref()
-    }
-    fn storage_quota(&self) -> Option<&str> {
-        self.storage_quota.as_deref()
-    }
-    fn network(&self) -> &str {
-        &self.network
-    }
-    fn publish(&self) -> &[String] {
-        &self.publish
-    }
-    fn env(&self) -> &[String] {
-        &self.env
-    }
-    fn volume(&self) -> &[String] {
-        &self.volume
-    }
-    fn kernel(&self) -> Option<String> {
-        self.kernel.clone()
-    }
-    fn mycelium_peers(&self) -> &[String] {
-        &self.mycelium_peers
-    }
-    fn cmd(&self) -> &[String] {
-        &self.cmd
-    }
-}
-
-impl CommonVmArgs for crate::cli::CreateArgs {
-    fn name(&self) -> Option<String> {
-        self.name.clone()
-    }
-    fn image(&self) -> &str {
-        &self.image
-    }
-    fn rootfs(&self) -> Option<String> {
-        self.rootfs.clone()
-    }
-    fn cpus(&self) -> u32 {
-        self.cpus
-    }
-    fn memory(&self) -> u32 {
-        self.memory
-    }
-    fn storage(&self) -> Option<&str> {
-        self.storage.as_deref()
-    }
-    fn disk_size(&self) -> Option<&str> {
-        self.disk_size.as_deref()
-    }
-    fn storage_quota(&self) -> Option<&str> {
-        self.storage_quota.as_deref()
-    }
-    fn network(&self) -> &str {
-        &self.network
-    }
-    fn publish(&self) -> &[String] {
-        &self.publish
-    }
-    fn env(&self) -> &[String] {
-        &self.env
-    }
-    fn volume(&self) -> &[String] {
-        &self.volume
-    }
-    fn kernel(&self) -> Option<String> {
-        self.kernel.clone()
-    }
-    fn mycelium_peers(&self) -> &[String] {
-        &self.mycelium_peers
-    }
-    fn cmd(&self) -> &[String] {
-        &self.cmd
-    }
-}
 
 /// Truncate a string to max length, adding "..." if truncated.
 /// Uses char boundaries to avoid splitting multi-byte UTF-8 characters.
@@ -160,45 +46,47 @@ pub fn truncate(s: &str, max: usize) -> String {
     format!("{}...", &s[..end])
 }
 
-/// Build CreateOptions from any args implementing CommonVmArgs.
+/// Build CreateOptions from the arguments of `run` or `create`.
 pub fn build_create_options(
-    args: &dyn CommonVmArgs,
+    args: &VmArgs,
     detach: bool,
     remove_after: bool,
 ) -> anyhow::Result<CreateOptions> {
     let block_disk_size_bytes = args
-        .disk_size()
+        .disk_size
+        .as_deref()
         .map(parse_size_bytes)
         .transpose()
         .map_err(|e| anyhow::anyhow!(e))?;
     let writable_quota_bytes = args
-        .storage_quota()
+        .storage_quota
+        .as_deref()
         .map(parse_size_bytes)
         .transpose()
         .map_err(|e| anyhow::anyhow!(e))?;
 
     let port_forwards: Vec<PortForward> = args
-        .publish()
+        .publish
         .iter()
         .map(|p| p.parse())
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e: String| anyhow::anyhow!(e))?;
 
     let mounts: Vec<MountConfig> = args
-        .volume()
+        .volume
         .iter()
         .map(|v| v.parse())
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e: String| anyhow::anyhow!(e))?;
 
-    let registry = registry_from_image_ref(args.image());
+    let registry = registry_from_image_ref(&args.image);
     let credentials = resolve_credentials(&registry);
     let network_mode = args
-        .network()
+        .network
         .parse::<NetworkMode>()
-        .map_err(|e| anyhow::anyhow!("invalid network mode '{}': {e}", args.network()))?;
-    let storage_backend = match args.storage() {
-        Some("block" | "virtiofs") => args.storage().map(str::to_string),
+        .map_err(|e| anyhow::anyhow!("invalid network mode '{}': {e}", args.network))?;
+    let storage_backend = match args.storage.as_deref() {
+        Some("block" | "virtiofs") => args.storage.as_deref().map(str::to_string),
         Some(other) => {
             return Err(anyhow::anyhow!(
                 "invalid storage backend '{}': expected block or virtiofs",
@@ -209,27 +97,27 @@ pub fn build_create_options(
     };
 
     Ok(CreateOptions {
-        name: args.name(),
-        image_ref: if args.rootfs().is_some() {
+        name: args.name.clone(),
+        image_ref: if args.rootfs.is_some() {
             None
         } else {
-            Some(args.image().to_string())
+            Some(args.image.clone())
         },
-        rootfs_path: args.rootfs(),
-        vcpu: Some(args.cpus()),
-        memory_mb: Some(args.memory()),
+        rootfs_path: args.rootfs.clone(),
+        vcpu: Some(args.cpus),
+        memory_mb: Some(args.memory),
         storage_backend,
         block_disk_size_bytes,
         writable_quota_bytes,
         network_mode: Some(network_mode),
         port_forwards,
-        env: args.env().to_vec(),
-        cmd: args.cmd().to_vec(),
+        env: args.env.clone(),
+        cmd: args.cmd.clone(),
         mounts,
-        kernel_path: args.kernel(),
+        kernel_path: args.kernel.clone(),
         detach,
         remove_after,
-        mycelium_peers: args.mycelium_peers().to_vec(),
+        mycelium_peers: args.mycelium_peers.clone(),
         credentials: Some(credentials),
     })
 }
@@ -268,68 +156,21 @@ fn parse_size_bytes(raw: &str) -> std::result::Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
 
-    struct FakeArgs {
-        storage: Option<String>,
-        disk_size: Option<String>,
-        storage_quota: Option<String>,
-    }
-
-    impl CommonVmArgs for FakeArgs {
-        fn name(&self) -> Option<String> {
-            Some("test-vm".to_string())
-        }
-        fn image(&self) -> &str {
-            "ubuntu:24.04"
-        }
-        fn rootfs(&self) -> Option<String> {
-            None
-        }
-        fn cpus(&self) -> u32 {
-            1
-        }
-        fn memory(&self) -> u32 {
-            512
-        }
-        fn storage(&self) -> Option<&str> {
-            self.storage.as_deref()
-        }
-        fn disk_size(&self) -> Option<&str> {
-            self.disk_size.as_deref()
-        }
-        fn storage_quota(&self) -> Option<&str> {
-            self.storage_quota.as_deref()
-        }
-        fn network(&self) -> &str {
-            "mycelium"
-        }
-        fn publish(&self) -> &[String] {
-            &[]
-        }
-        fn env(&self) -> &[String] {
-            &[]
-        }
-        fn volume(&self) -> &[String] {
-            &[]
-        }
-        fn kernel(&self) -> Option<String> {
-            None
-        }
-        fn mycelium_peers(&self) -> &[String] {
-            &[]
-        }
-        fn cmd(&self) -> &[String] {
-            &[]
+    fn create_args(args: &[&str]) -> VmArgs {
+        let line = ["chvm", "create"].iter().chain(args);
+        match Cli::try_parse_from(line).map(|cli| cli.command) {
+            Ok(Commands::Create(args)) => args.vm,
+            Ok(_) => unreachable!(),
+            Err(e) => panic!("{e}"),
         }
     }
 
     #[test]
     fn build_create_options_leaves_storage_unset_when_not_overridden() {
-        let args = FakeArgs {
-            storage: None,
-            disk_size: None,
-            storage_quota: None,
-        };
+        let args = create_args(&["ubuntu:24.04"]);
         let opts = build_create_options(&args, false, false).unwrap();
         assert_eq!(opts.storage_backend, None);
         assert_eq!(opts.block_disk_size_bytes, None);
@@ -338,22 +179,22 @@ mod tests {
 
     #[test]
     fn build_create_options_preserves_storage_override() {
-        let args = FakeArgs {
-            storage: Some("block".to_string()),
-            disk_size: None,
-            storage_quota: None,
-        };
+        let args = create_args(&["--storage", "block", "ubuntu:24.04"]);
         let opts = build_create_options(&args, false, false).unwrap();
         assert_eq!(opts.storage_backend.as_deref(), Some("block"));
     }
 
     #[test]
     fn build_create_options_parses_size_flags() {
-        let args = FakeArgs {
-            storage: Some("virtiofs".to_string()),
-            disk_size: Some("2G".to_string()),
-            storage_quota: Some("1536M".to_string()),
-        };
+        let args = create_args(&[
+            "--storage",
+            "virtiofs",
+            "--disk-size",
+            "2G",
+            "--storage-quota",
+            "1536M",
+            "ubuntu:24.04",
+        ]);
         let opts = build_create_options(&args, false, false).unwrap();
         assert_eq!(opts.block_disk_size_bytes, Some(2 * 1024 * 1024 * 1024));
         assert_eq!(opts.writable_quota_bytes, Some(1536 * 1024 * 1024));
