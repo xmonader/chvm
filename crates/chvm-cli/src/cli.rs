@@ -263,7 +263,8 @@ pub struct VmArgs {
     /// Image reference
     pub image: String,
 
-    /// Command to run
+    /// Command to run, with its arguments; options of chvm go before the image
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub cmd: Vec<String>,
 }
 
@@ -522,5 +523,34 @@ mod tests {
         assert!(parse_size_bytes("10P").is_err());
         assert!(parse_size_bytes("0G").is_err());
         assert!(parse_size_bytes("18446744073709551615K").is_err());
+    }
+
+    #[test]
+    fn the_command_keeps_its_own_options() {
+        let args = create(&[
+            "-e", "A=1", "alpine", "ls", "-la", "--name", "x", "--", "-e",
+        ]);
+        let args = args.unwrap();
+        assert_eq!(args.cmd, ["ls", "-la", "--name", "x", "--", "-e"]);
+        assert_eq!((args.name, args.env), (None, vec!["A=1".to_string()]));
+
+        let run = Cli::try_parse_from(["chvm", "run", "--rm", "alpine", "sh", "-c", "exit 3"]);
+        let Commands::Run(run) = run.unwrap().command else {
+            unreachable!()
+        };
+        assert!(run.rm);
+        assert_eq!(run.vm.cmd, ["sh", "-c", "exit 3"]);
+
+        let exec = Cli::try_parse_from(["chvm", "exec", "web", "ls", "-la"]);
+        let Commands::Exec(exec) = exec.unwrap().command else {
+            unreachable!()
+        };
+        assert_eq!(exec.cmd, ["ls", "-la"]);
+    }
+
+    #[test]
+    fn the_command_line_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 }
