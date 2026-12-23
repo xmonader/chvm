@@ -42,7 +42,7 @@ oci-distribution = { version = "0.11", default-features = false, features = ["ru
 oci-spec = "0.7"
 
 # Archive
-tar = "0.4"
+tar = "0.4.46"
 flate2 = "1.0"
 zstd = "0.13"
 
