@@ -114,7 +114,7 @@ pub enum Commands {
     /// Remove an image
     Rmi(ImageRmArgs),
 
-    /// Remove stopped containers
+    /// Remove stopped and failed containers
     Prune(PruneArgs),
 
     /// Check system requirements

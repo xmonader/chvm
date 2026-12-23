@@ -1,5 +1,6 @@
 pub mod attach;
 pub mod console;
+pub mod console_log;
 pub mod create;
 pub mod doctor;
 pub mod events;

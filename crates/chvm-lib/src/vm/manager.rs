@@ -613,23 +613,6 @@ impl VmManager {
         Ok(self.state_store.resolve(id_or_name)?.transitions.clone())
     }
 
-    /// Read VM logs.
-    pub fn logs(&self, id_or_name: &str) -> Result<String> {
-        let state = self.state_store.resolve(id_or_name)?;
-        let default_log = self.paths.vm_dir(&state.id).join("console.log");
-        let default_log_str = default_log.to_string_lossy();
-        let log_path = state
-            .vm_config
-            .log_path
-            .as_deref()
-            .unwrap_or(&default_log_str);
-        match std::fs::read_to_string(log_path) {
-            Ok(data) => Ok(data),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
     /// Execute a command in a running VM via vsock.
     pub async fn exec(&self, id_or_name: &str, opts: ExecOptions) -> Result<i32> {
         let state = self.state_store.resolve(id_or_name)?;
@@ -772,13 +755,13 @@ impl VmManager {
         self.state_store.save(&state)
     }
 
-    /// Prune stopped VMs.
+    /// Remove all VMs that have ended, whether cleanly or not.
     pub async fn prune(&mut self) -> Result<Vec<String>> {
         let stopped: Vec<String> = self
             .state_store
             .list()
             .iter()
-            .filter(|s| s.status == VmState::Stopped)
+            .filter(|s| s.status.has_ended())
             .map(|s| s.id.clone())
             .collect();
 
@@ -1366,16 +1349,36 @@ fn needs_reaping(state: &RuntimeState) -> bool {
     state.status == VmState::Running && !vmm_alive(state)
 }
 
-/// Apply the status of a VM whose VMM is gone to `state`, in memory only.
-fn project_exit(state: &mut RuntimeState) {
-    let (to, reason) = if state.stop_requested {
-        (VmState::Stopped, "stopped by request".to_string())
-    } else {
-        (
+/// How a VM whose VMM is gone ended: its status and the reason for it.
+/// `exit_code` is what the guest reported before it powered off.
+fn exit_outcome(state: &RuntimeState, exit_code: Option<i32>) -> (VmState, String) {
+    match exit_code {
+        _ if state.stop_requested => (VmState::Stopped, "stopped by request".into()),
+        Some(code) => (VmState::Stopped, format!("exited with code {code}")),
+        None => (
             VmState::Failed,
             format!("vmm process exited unexpectedly (pid {})", state.vmm_pid),
-        )
-    };
+        ),
+    }
+}
+
+/// The exit code in the console log of the run that just ended.
+fn read_exit_code(state: &RuntimeState) -> Option<i32> {
+    use std::io::{Read, Seek, SeekFrom};
+    // It is the last thing the guest writes, and the log can be huge.
+    const TAIL: u64 = 64 * 1024;
+    let mut log = std::fs::File::open(state.vm_config.log_path.as_deref()?).ok()?;
+    let len = log.metadata().ok()?.len();
+    log.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut tail = Vec::new();
+    log.read_to_end(&mut tail).ok()?;
+    crate::console::parse_exit_code(&tail)
+}
+
+/// Apply the status of a VM whose VMM is gone to `state`, in memory only.
+fn project_exit(state: &mut RuntimeState) {
+    state.exit_code = read_exit_code(state);
+    let (to, reason) = exit_outcome(state, state.exit_code);
     if fsm::transition_allowed(state.status, to) {
         state.record_transition(to, &reason);
     }
@@ -3041,6 +3044,38 @@ mod tests {
             manager.stop("b", Duration::ZERO).await,
             Err(ChvmError::VmNotRunning)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_finished_workload_is_not_a_crash() {
+        let (tmp, mut manager, _) = creatable();
+        for (id, log, status, code) in [
+            (
+                "ok",
+                &b"hi\xff\nCHVM_EXIT_CODE=0\n"[..],
+                VmState::Stopped,
+                Some(0),
+            ),
+            ("bad", b"CHVM_EXIT_CODE=3\r\n", VmState::Stopped, Some(3)),
+            ("crash", b"Kernel panic\n", VmState::Failed, None),
+        ] {
+            let mut state = dead_running_state(&tmp, id, id);
+            let log_path = manager.paths.vm_dir(id).join("console.log");
+            state.vm_config.log_path = Some(log_path.to_string_lossy().into());
+            manager.state_store.create(&state).unwrap();
+            std::fs::write(&log_path, log).unwrap();
+
+            let state = manager.refresh_vm(id).await.unwrap().unwrap();
+            assert_eq!((state.status, state.exit_code), (status, code), "{id}");
+        }
+        let ok = manager.state_store.load_state("ok").unwrap();
+        assert_eq!(ok.transitions[0].reason, "exited with code 0");
+
+        let mut created = make_state("new", "new");
+        created.status = VmState::Created;
+        manager.state_store.create(&created).unwrap();
+        assert_eq!(manager.prune().await.unwrap().len(), 3);
+        assert_eq!(manager.list().len(), 1);
     }
 
     #[test]

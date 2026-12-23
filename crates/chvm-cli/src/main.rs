@@ -73,7 +73,16 @@ async fn main() -> anyhow::Result<()> {
 
     match &cli.command {
         Commands::Pull(args) => commands::pull::execute(&mut manager, args).await,
-        Commands::Run(args) => commands::run::execute(&mut manager, args).await,
+        // Exits with the code of the workload, so chvm's own failures need one
+        // that workloads do not normally use (as with docker run).
+        Commands::Run(args) => match commands::run::execute(&mut manager, args).await {
+            Ok(0) => Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                std::process::exit(commands::run::EXIT_CHVM_FAILED);
+            }
+        },
         Commands::Create(args) => commands::create::execute(&mut manager, args).await,
         Commands::Start(args) => commands::start::execute(&mut manager, args).await,
         Commands::Stop(args) => commands::stop::execute(&mut manager, args).await,

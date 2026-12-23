@@ -10,6 +10,13 @@ pub enum VmState {
     Failed,
 }
 
+impl VmState {
+    /// It has run, or tried to, and no longer does.
+    pub fn has_ended(self) -> bool {
+        matches!(self, VmState::Stopped | VmState::Failed)
+    }
+}
+
 impl std::fmt::Display for VmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
