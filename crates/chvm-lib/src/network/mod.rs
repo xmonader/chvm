@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod exec;
+pub mod gc;
 pub mod mycelium;
 pub mod ownership;
 pub mod rules;

@@ -393,6 +393,10 @@ pub struct DoctorArgs {
     /// Clean up leaked TAP devices, iptables rules, and dead VM resources
     #[arg(long)]
     pub gc: bool,
+
+    /// With --gc: only print what would be removed
+    #[arg(long, requires = "gc")]
+    pub dry_run: bool,
 }
 
 #[derive(clap::Args)]
