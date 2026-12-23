@@ -5,6 +5,8 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::oci::registry::{split_registry, DEFAULT_REGISTRY};
+
 /// Credentials for authenticating with an OCI registry.
 /// Either anonymous or basic auth (username + password together).
 #[derive(Default, Debug, Clone)]
@@ -233,16 +235,12 @@ fn entry_to_credentials(entry: &AuthEntry) -> Result<RegistryCredentials, anyhow
 /// e.g., "docker.io/library/alpine:latest" -> "docker.io"
 /// e.g., "ghcr.io/user/repo:v1" -> "ghcr.io"
 /// e.g., "alpine:latest" -> "docker.io"
+/// e.g., "localhost/name" -> "localhost"
 pub fn registry_from_image_ref(image_ref: &str) -> String {
-    // If it contains a dot before the first slash, it has an explicit registry
-    if let Some(slash_pos) = image_ref.find('/') {
-        let potential_registry = &image_ref[..slash_pos];
-        if potential_registry.contains('.') || potential_registry.contains(':') {
-            return potential_registry.to_string();
-        }
-    }
-    // Default to Docker Hub
-    "docker.io".to_string()
+    split_registry(image_ref)
+        .0
+        .unwrap_or(DEFAULT_REGISTRY)
+        .to_string()
 }
 
 /// Get the default Docker config.json path.
@@ -290,6 +288,7 @@ mod tests {
             registry_from_image_ref("myregistry.com:5000/repo"),
             "myregistry.com:5000"
         );
+        assert_eq!(registry_from_image_ref("localhost/name"), "localhost");
     }
 
     #[test]
