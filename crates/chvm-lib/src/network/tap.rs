@@ -6,7 +6,7 @@ use tracing::{info, warn};
 use crate::error::Result;
 use crate::network::ownership::{remove_tagged_rules, teardown_owned, NetworkOwnership};
 use crate::network::rules::{
-    anti_spoof_rules, legacy_port_forward_rules, peer_access_rules, port_forward_rules,
+    anti_spoof_rules, bare_ip, legacy_port_forward_rules, peer_access_rules, port_forward_rules,
     tap_device_name,
 };
 use crate::network::traits::*;
@@ -98,6 +98,20 @@ fn install(
         .gateway
         .clone()
         .unwrap_or_else(|| bridge::GATEWAY.to_string());
+
+    // The address may have belonged to another VM until just now; without this
+    // the host keeps sending to that VM's MAC until the entry expires.
+    run_cmd(
+        "ip",
+        &[
+            "neigh",
+            "flush",
+            "to",
+            bare_ip(&ip_address),
+            "dev",
+            bridge_name,
+        ],
+    )?;
 
     let mut rules = Vec::new();
     if exec::ebtables_available() {

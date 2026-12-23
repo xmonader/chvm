@@ -298,9 +298,11 @@ async fn scenario() {
 
     // A failing setup leaves nothing behind.
     let before = firewall();
-    let mut broken = config(&OPEN, &[(1, 1), (2, 2)]);
-    broken.port_forwards[1].protocol = "bogus".into();
-    assert!(TapNetwork.setup(&broken).await.is_err());
+    // The MAC rule succeeds, the first rule with the address does not.
+    let mut broken = config(&OPEN, &[(1, 1)]);
+    broken.ip_address = Some("fd00::1/64".into());
+    let error = TapNetwork.setup(&broken).await.unwrap_err();
+    assert!(error.to_string().contains("--arp-ip-src"), "{error}");
     assert_eq!(firewall(), before);
     assert!(!exec::device_exists("tap-dddddddd"));
 
@@ -309,6 +311,11 @@ async fn scenario() {
     let outcome = teardown_owned(A.id, &owned_a);
     assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
     assert!(!firewall().contains(A.id) && !firewall().contains("tap-aaaaaaaa"));
+    // The host still remembers A's MAC for that address.
+    sh(&format!(
+        "ip neigh replace {} lladdr {} dev {BRIDGE} nud reachable",
+        A.ip, A.mac
+    ));
     let owned_c = start(&C, &[(8080, 80)], true).await;
     serve("cccccccc", "0.0.0.0:80", "C");
     teardown_owned(A.id, &owned_a).into_result().unwrap();
