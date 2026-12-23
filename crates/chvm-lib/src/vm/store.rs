@@ -269,6 +269,10 @@ impl StateStore {
     ///
     /// Resolution order: exact ID → exact name → unique ID prefix.
     pub fn resolve(&self, id_or_name: &str) -> Result<&RuntimeState> {
+        // Would be a prefix of every ID, and so select the only VM.
+        if id_or_name.is_empty() {
+            return Err(ChvmError::Other("VM ID or name is empty".into()));
+        }
         // 1. Exact ID match
         if let Ok(state) = self.get(id_or_name) {
             return Ok(state);
@@ -331,6 +335,31 @@ impl StateStore {
                 _ => {}
             }
         }
+    }
+
+    /// Fail unless a new VM with this ID and name, and all others, could be
+    /// told apart: a name must not also select a VM by its ID.
+    pub fn ensure_distinct(&self, vm_id: &str, name: &str) -> Result<()> {
+        if self.exists_by_name(name) {
+            return Err(ChvmError::VmAlreadyExists(name.to_string()));
+        }
+        if let Some(id) = self.states.keys().find(|id| id.starts_with(name)) {
+            return Err(ChvmError::Other(format!(
+                "the name {name} would also select the VM with ID {id}, choose another one"
+            )));
+        }
+        if self.is_id_taken(vm_id) {
+            return Err(ChvmError::VmAlreadyExists(vm_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Whether an ID is in use or would be selected by the name of a VM.
+    pub fn is_id_taken(&self, vm_id: &str) -> bool {
+        self.states.contains_key(vm_id)
+            || (self.states.values())
+                // Older versions accepted an empty name.
+                .any(|s| !s.name.is_empty() && vm_id.starts_with(&s.name))
     }
 
     pub fn exists_by_name(&self, name: &str) -> bool {
@@ -406,6 +435,28 @@ mod tests {
         assert!(err.contains("operation on web is in progress"), "{err}");
         drop(held);
         lock().unwrap();
+    }
+
+    #[test]
+    fn ids_and_names_stay_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        let mut vm = state("abc123");
+        vm.name = "de".into();
+        store.create(&vm).unwrap();
+
+        for (id, name) in [
+            ("ffffff", "de"),
+            ("ffffff", "abc123"),
+            ("ffffff", "abc"),
+            ("abc123", "web"),
+            ("def000", "web"),
+        ] {
+            assert!(store.ensure_distinct(id, name).is_err(), "{id} {name}");
+        }
+        store.ensure_distinct("ffffff", "abc1234").unwrap();
+        assert!(store.resolve("").is_err());
+        assert_eq!(store.resolve("abc").unwrap().id, "abc123");
     }
 
     #[test]

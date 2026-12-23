@@ -301,13 +301,12 @@ impl VmManager {
 
         network::validate_port_forwards(&opts.port_forwards)?;
 
-        let vm_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let vm_id = self.unused_vm_id();
         let name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
+        validate_name(&name)?;
 
         // Early best-effort check for a friendlier error before the (slow) pull.
-        if self.state_store.exists_by_name(&name) {
-            return Err(ChvmError::VmAlreadyExists(name));
-        }
+        self.state_store.ensure_distinct(&vm_id, &name)?;
 
         let credentials = opts.credentials.as_ref().cloned().unwrap_or_default();
         let (rootfs_path, image_ref, image_digest, image_config) =
@@ -322,12 +321,7 @@ impl VmManager {
         let _global = self.state_store.global_lock()?;
         self.state_store.reload()?;
         self.state_store.ensure_all_readable()?;
-        if self.state_store.exists_by_name(&name) {
-            return Err(ChvmError::VmAlreadyExists(name));
-        }
-        if self.state_store.get(&vm_id).is_ok() {
-            return Err(ChvmError::VmAlreadyExists(vm_id));
-        }
+        self.state_store.ensure_distinct(&vm_id, &name)?;
 
         let state = RuntimeState {
             id: vm_id,
@@ -354,6 +348,15 @@ impl VmManager {
         self.state_store.create(&state)?;
         info!(vm_id = %state.id, "VM created");
         Ok(state)
+    }
+
+    /// An ID that `ensure_distinct` accepts, unless names leave hardly any.
+    fn unused_vm_id(&self) -> String {
+        let random = || uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        (0..100)
+            .map(|_| random())
+            .find(|id| !self.state_store.is_id_taken(id))
+            .unwrap_or_else(random)
     }
 
     /// Start a created VM.
@@ -1671,6 +1674,21 @@ fn expected_cmdline(config: &VmConfig) -> String {
         cmdline.push_str(&param);
     }
     cmdline
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    let is_valid = name.len() <= 63
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if is_valid {
+        return Ok(());
+    }
+    Err(ChvmError::ConfigError(format!(
+        "invalid name {name:?}: use up to 63 letters, digits, '_', '.' and '-', \
+         starting with a letter or digit"
+    )))
 }
 
 /// A user goes into the kernel command line as it is.
@@ -3152,6 +3170,16 @@ mod tests {
             .contains(" chvm.user=1000:app"));
         for user in ["a b", "a:", ":b", "a:b:c", "a\nb"] {
             assert!(validate_user(user).is_err(), "{user:?}");
+        }
+    }
+
+    #[test]
+    fn names_are_restricted() {
+        for name in ["web", "0", "Web_1.a-b", &"a".repeat(63)] {
+            validate_name(name).unwrap();
+        }
+        for name in ["", "-f", ".x", "a b", "a/b", "ä", "a\n", &"a".repeat(64)] {
+            assert!(validate_name(name).is_err(), "{name:?}");
         }
     }
 
