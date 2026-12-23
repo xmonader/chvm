@@ -1,166 +1,240 @@
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use crate::error::{ChvmError, Result};
 use crate::vm::manager::ExecOptions;
 use crate::vsock::protocol::*;
 
-const VSOCK_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bounds one connection attempt.
+const VSOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait for a guest that is still booting to start listening.
+const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to wait for the hypervisor's socket. It appears within moments of
+/// the launch, so its continued absence means there is no VM.
+const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest accepted reply to CONNECT ("OK <port>").
+const MAX_HANDSHAKE_REPLY: usize = 64;
+/// Most output [`exec_capture`] will hold.
+const MAX_CAPTURE: usize = 1024 * 1024;
+/// Exit code for a client whose reader went away: what a shell reports for a
+/// process killed by SIGPIPE.
+const EXIT_SIGPIPE: i32 = 128 + libc::SIGPIPE;
 
-/// Connect to a VM's vsock via the CH UDS proxy.
-/// Sends "CONNECT <port>\n", expects "OK\n", then returns the stream.
-async fn connect_vsock(socket_path: &str, port: u32) -> Result<UnixStream> {
-    let mut stream =
-        tokio::time::timeout(VSOCK_HANDSHAKE_TIMEOUT, UnixStream::connect(socket_path))
-            .await
-            .map_err(|_| {
-                ChvmError::VsockError(format!(
-                    "timed out connecting to vsock proxy {}",
-                    socket_path
-                ))
-            })?
-            .map_err(|e| {
-                ChvmError::VsockError(format!("failed to connect to {}: {e}", socket_path))
-            })?;
+enum ConnectFailure {
+    /// The hypervisor's socket cannot be connected to (yet).
+    NoSocket(std::io::Error),
+    /// The hypervisor is there, but nothing listens in the guest (yet).
+    NotListening,
+    Fatal(ChvmError),
+}
 
-    // Send CONNECT command
-    let connect_cmd = format!("CONNECT {port}\n");
-    tokio::time::timeout(
-        VSOCK_HANDSHAKE_TIMEOUT,
-        stream.write_all(connect_cmd.as_bytes()),
-    )
-    .await
-    .map_err(|_| ChvmError::VsockError("timed out sending CONNECT to vsock proxy".into()))?
-    .map_err(|e| ChvmError::VsockError(format!("failed to send CONNECT: {e}")))?;
+/// Make one attempt to reach a guest port through Cloud Hypervisor's Unix
+/// socket: send "CONNECT <port>\n", expect "OK <port>\n".
+async fn try_connect(socket: &Path, port: u32) -> std::result::Result<UnixStream, ConnectFailure> {
+    use std::io::ErrorKind;
 
-    // Read OK response
-    let mut buf = vec![0u8; 256];
-    let n = tokio::time::timeout(VSOCK_HANDSHAKE_TIMEOUT, stream.read(&mut buf))
+    let mut stream = UnixStream::connect(socket)
         .await
-        .map_err(|_| {
-            ChvmError::VsockError(format!(
-                "timed out waiting for CONNECT response on {}",
-                socket_path
-            ))
-        })?
-        .map_err(|e| ChvmError::VsockError(format!("failed to read CONNECT response: {e}")))?;
+        .map_err(|e| match e.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => ConnectFailure::NoSocket(e),
+            ErrorKind::WouldBlock => ConnectFailure::NotListening,
+            _ => ConnectFailure::Fatal(connect_error(socket, &e)),
+        })?;
+    // The hypervisor answers for a port nobody listens on by closing the
+    // connection, so any I/O error from here on means "not listening".
+    stream
+        .write_all(format!("CONNECT {port}\n").as_bytes())
+        .await
+        .map_err(|_| ConnectFailure::NotListening)?;
 
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    if !resp.starts_with("OK") {
-        return Err(ChvmError::VsockError(format!(
-            "vsock CONNECT failed: {}",
-            resp.trim()
-        )));
+    // Byte by byte: whatever follows the newline belongs to the guest.
+    let mut reply = Vec::new();
+    loop {
+        match stream.read_u8().await {
+            Ok(b'\n') => break,
+            Ok(byte) if reply.len() < MAX_HANDSHAKE_REPLY => reply.push(byte),
+            Ok(_) => {
+                return Err(ConnectFailure::Fatal(ChvmError::VsockError(
+                    "malformed reply to vsock CONNECT".into(),
+                )))
+            }
+            Err(_) => return Err(ConnectFailure::NotListening),
+        }
     }
-
+    if !reply.starts_with(b"OK") {
+        return Err(ConnectFailure::Fatal(ChvmError::VsockError(format!(
+            "vsock CONNECT failed: {}",
+            String::from_utf8_lossy(&reply).trim()
+        ))));
+    }
     Ok(stream)
 }
 
-/// Whether to print output to stdout or capture it into a String.
-enum OutputMode {
-    Print,
-    Capture,
+fn connect_error(socket: &Path, e: &std::io::Error) -> ChvmError {
+    ChvmError::VsockError(format!("failed to connect to {}: {e}", socket.display()))
 }
 
-/// Shared exec implementation. Sends an ExecRequest over vsock and processes the response.
-async fn exec_inner(
-    vsock_path: &str,
-    opts: &ExecOptions,
-    mode: OutputMode,
-) -> Result<(i32, String)> {
-    let mut stream = connect_vsock(vsock_path, VSOCK_PORT_EXEC).await?;
+/// Connect to a guest port, retrying for up to `wait` while the guest is not
+/// listening yet. Only the connection is retried, never a request: once one
+/// has been sent, the guest may have acted on it.
+async fn connect_vsock(socket: &Path, port: u32, wait: Duration) -> Result<UnixStream> {
+    let start = Instant::now();
+    let mut backoff = Duration::from_millis(50);
+    loop {
+        let left = wait.saturating_sub(start.elapsed());
+        let attempt =
+            tokio::time::timeout(left.min(VSOCK_HANDSHAKE_TIMEOUT), try_connect(socket, port));
+        let failure = match attempt.await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(failure)) => failure,
+            Err(_) => ConnectFailure::NotListening,
+        };
+        let (limit, error) = match failure {
+            ConnectFailure::Fatal(e) => return Err(e),
+            ConnectFailure::NoSocket(e) => {
+                (wait.min(SOCKET_READY_TIMEOUT), connect_error(socket, &e))
+            }
+            ConnectFailure::NotListening => (wait, not_ready_error(socket)),
+        };
+        if start.elapsed() + backoff >= limit {
+            return Err(error);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_millis(500));
+    }
+}
 
-    let req = ExecRequest {
+fn not_ready_error(socket: &Path) -> ChvmError {
+    // The socket lives in the VM's state directory, which is named by its ID.
+    let vm = socket
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .map_or("<vm>".into(), |id| id.to_string_lossy());
+    ChvmError::VsockError(format!("guest agent not ready; see `chvm logs {vm}`"))
+}
+
+async fn send_request(stream: &mut UnixStream, request: &impl serde::Serialize) -> Result<()> {
+    let mut bytes = serde_json::to_vec(request)?;
+    bytes.push(b'\n');
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|e| ChvmError::VsockError(format!("failed to send request: {e}")))
+}
+
+/// Read one `[type][length][payload]` frame.
+async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<(u8, Vec<u8>)> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    // End of file here means the connection closed before the final frame.
+    reader.read_exact(&mut header).await.map_err(|_| {
+        ChvmError::VsockError(
+            "connection closed without receiving exit status (guest may have crashed)".into(),
+        )
+    })?;
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > MAX_FRAME_PAYLOAD {
+        return Err(ChvmError::VsockError(format!(
+            "exec frame too large ({len} bytes)"
+        )));
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|e| ChvmError::VsockError(format!("truncated exec frame: {e}")))?;
+    Ok((header[0], payload))
+}
+
+fn decode_exit(payload: &[u8]) -> i32 {
+    payload.try_into().map_or(1, i32::from_be_bytes)
+}
+
+async fn start_exec(vsock_path: &str, opts: &ExecOptions) -> Result<BufReader<UnixStream>> {
+    let mut stream =
+        connect_vsock(Path::new(vsock_path), VSOCK_PORT_EXEC, GUEST_READY_TIMEOUT).await?;
+    let request = ExecRequest {
         cmd: opts.cmd.clone(),
         env: opts.env.clone(),
         working_dir: opts.working_dir.clone(),
     };
+    send_request(&mut stream, &request).await?;
+    Ok(BufReader::new(stream))
+}
 
-    let mut req_bytes = serde_json::to_vec(&req)?;
-    req_bytes.push(b'\n');
-    stream
-        .write_all(&req_bytes)
-        .await
-        .map_err(|e| ChvmError::VsockError(format!("failed to send request: {e}")))?;
-
-    let mut reader = tokio::io::BufReader::new(stream);
-    let mut captured = String::new();
-    let mut stdout = tokio::io::stdout();
-    let mut stderr = tokio::io::stderr();
-    let mut header = [0u8; FRAME_HEADER_LEN];
-
+/// Copy a command's output to `stdout` and `stderr` until it exits.
+async fn relay_output(
+    mut guest: impl AsyncRead + Unpin,
+    stdout: &mut (impl AsyncWrite + Unpin),
+    stderr: &mut (impl AsyncWrite + Unpin),
+) -> Result<i32> {
     loop {
-        // Read the fixed-size frame header. Clean EOF here means the connection
-        // closed before an EXIT frame — treat as a crashed guest.
-        if reader.read_exact(&mut header).await.is_err() {
-            let _ = stdout.flush().await;
-            return Err(ChvmError::VsockError(
-                "connection closed without receiving exit status (guest may have crashed)".into(),
-            ));
-        }
-        let frame_type = header[0];
-        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-        if len > MAX_FRAME_PAYLOAD {
-            return Err(ChvmError::VsockError(format!(
-                "exec frame too large ({len} bytes)"
-            )));
-        }
-        let mut payload = vec![0u8; len];
-        reader
-            .read_exact(&mut payload)
-            .await
-            .map_err(|e| ChvmError::VsockError(format!("truncated exec frame: {e}")))?;
-
-        match frame_type {
-            FRAME_STDOUT => match mode {
-                OutputMode::Print => {
-                    stdout.write_all(&payload).await.ok();
-                    stdout.flush().await.ok();
-                }
-                OutputMode::Capture => captured.push_str(&String::from_utf8_lossy(&payload)),
-            },
-            FRAME_STDERR => match mode {
-                OutputMode::Print => {
-                    stderr.write_all(&payload).await.ok();
-                    stderr.flush().await.ok();
-                }
-                OutputMode::Capture => captured.push_str(&String::from_utf8_lossy(&payload)),
-            },
+        let (kind, payload) = read_frame(&mut guest).await?;
+        let written = match kind {
+            FRAME_STDOUT => write_flushed(stdout, &payload).await,
+            FRAME_STDERR => write_flushed(stderr, &payload).await,
             FRAME_ERROR => {
-                let msg = String::from_utf8_lossy(&payload);
-                if let OutputMode::Print = mode {
-                    eprintln!("{msg}");
-                }
+                let message = format!("{}\n", String::from_utf8_lossy(&payload));
+                write_flushed(stderr, message.as_bytes()).await
             }
-            FRAME_EXIT => {
-                let code = if payload.len() == 4 {
-                    i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
-                } else {
-                    1
-                };
-                let _ = stdout.flush().await;
-                let _ = stderr.flush().await;
-                return Ok((code, captured));
-            }
-            _ => { /* unknown frame type — ignore for forward compat */ }
+            FRAME_EXIT => return Ok(decode_exit(&payload)),
+            _ => Ok(()), // unknown frame type: ignore for forward compat
+        };
+        match written {
+            Ok(()) => {}
+            // Whoever read our output is gone. Returning closes the
+            // connection, on which the guest ends the command.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(EXIT_SIGPIPE),
+            Err(e) => return Err(e.into()),
         }
     }
 }
 
+async fn write_flushed(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> std::io::Result<()> {
+    writer.write_all(data).await?;
+    writer.flush().await
+}
+
 /// Execute a command in a running VM and print output.
+///
+/// Returns the command's exit code, or 141 if our own output was closed.
 pub async fn exec_command(vsock_path: &str, opts: &ExecOptions) -> Result<i32> {
-    let (code, _) = exec_inner(vsock_path, opts, OutputMode::Print).await?;
-    Ok(code)
+    let guest = start_exec(vsock_path, opts).await?;
+    relay_output(guest, &mut tokio::io::stdout(), &mut tokio::io::stderr()).await
 }
 
 /// Execute a command in a running VM and capture output as a string.
-/// Returns (exit_code, captured_output).
+/// Returns (exit_code, captured_output); more than 1 MiB of output is an error.
 pub async fn exec_capture(vsock_path: &str, opts: &ExecOptions) -> Result<(i32, String)> {
-    exec_inner(vsock_path, opts, OutputMode::Capture).await
+    capture_output(start_exec(vsock_path, opts).await?).await
+}
+
+async fn capture_output(mut guest: impl AsyncRead + Unpin) -> Result<(i32, String)> {
+    let mut captured = Vec::new();
+    loop {
+        let (kind, payload) = read_frame(&mut guest).await?;
+        match kind {
+            FRAME_STDOUT | FRAME_STDERR => {
+                if captured.len() + payload.len() > MAX_CAPTURE {
+                    return Err(ChvmError::VsockError(format!(
+                        "command produced more than {MAX_CAPTURE} bytes of output"
+                    )));
+                }
+                captured.extend_from_slice(&payload);
+            }
+            FRAME_EXIT => {
+                let output = String::from_utf8_lossy(&captured).into_owned();
+                return Ok((decode_exit(&payload), output));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// RAII guard that restores terminal settings on drop.
@@ -218,7 +292,8 @@ async fn send_resize(writer: &Arc<Mutex<OwnedWriteHalf>>) -> std::io::Result<()>
 /// Open an interactive shell session to a running VM.
 /// Detach with Ctrl+P, Ctrl+Q (same as Docker). Use a regular terminal, not IDE terminal.
 pub async fn interactive_session(vsock_path: &str) -> Result<i32> {
-    let stream = connect_vsock(vsock_path, VSOCK_PORT_SHELL).await?;
+    let stream =
+        connect_vsock(Path::new(vsock_path), VSOCK_PORT_SHELL, GUEST_READY_TIMEOUT).await?;
 
     eprintln!("Attached. Detach with Ctrl+P, Ctrl+Q (use regular terminal, not IDE).");
 
@@ -323,4 +398,132 @@ pub async fn interactive_session(vsock_path: &str) -> Result<i32> {
 
     // _raw_guard is dropped here, restoring terminal settings
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut f = vec![kind];
+        f.extend((payload.len() as u32).to_be_bytes());
+        f.extend(payload);
+        f
+    }
+
+    /// A stand-in for the hypervisor's socket in a directory named like a VM.
+    struct FakeVmm {
+        _root: tempfile::TempDir,
+        socket: std::path::PathBuf,
+    }
+
+    impl FakeVmm {
+        fn new() -> (Self, UnixListener) {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("abc123");
+            std::fs::create_dir(&dir).unwrap();
+            let socket = dir.join("vsock.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            (
+                Self {
+                    _root: root,
+                    socket,
+                },
+                listener,
+            )
+        }
+    }
+
+    async fn accept_connect(listener: &UnixListener) -> UnixStream {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        while conn.read_u8().await.unwrap() != b'\n' {}
+        conn
+    }
+
+    #[tokio::test]
+    async fn handshake_survives_split_replies_and_keeps_guest_bytes() {
+        let (vmm, listener) = FakeVmm::new();
+        tokio::spawn(async move {
+            let mut conn = accept_connect(&listener).await;
+            conn.write_all(b"OK 10").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            conn.write_all(b"73741824\nhello").await.unwrap();
+        });
+        let mut stream = connect_vsock(&vmm.socket, 1024, GUEST_READY_TIMEOUT)
+            .await
+            .unwrap();
+        let mut rest = String::new();
+        stream.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(rest, "hello");
+    }
+
+    #[tokio::test]
+    async fn connect_retries_until_the_guest_listens() {
+        let (vmm, listener) = FakeVmm::new();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                drop(accept_connect(&listener).await);
+            }
+            let mut conn = accept_connect(&listener).await;
+            conn.write_all(b"OK 1\n").await.unwrap();
+        });
+        assert!(connect_vsock(&vmm.socket, 1024, GUEST_READY_TIMEOUT)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn connect_gives_up_with_a_useful_message() {
+        let (vmm, listener) = FakeVmm::new();
+        tokio::spawn(async move {
+            loop {
+                drop(accept_connect(&listener).await);
+            }
+        });
+        let err = connect_vsock(&vmm.socket, 1024, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Vsock error: guest agent not ready; see `chvm logs abc123`"
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_stdout_ends_the_relay_with_141() {
+        let (mut guest, host) = tokio::io::duplex(1024);
+        let (mut out, reader) = tokio::net::unix::pipe::pipe().unwrap();
+        drop(reader);
+        guest.write_all(&frame(FRAME_STDOUT, b"y\n")).await.unwrap();
+        let code = relay_output(host, &mut out, &mut tokio::io::sink())
+            .await
+            .unwrap();
+        assert_eq!(code, 141);
+    }
+
+    #[tokio::test]
+    async fn relay_separates_streams_and_returns_exit_code() {
+        let mut input = frame(FRAME_STDOUT, b"out");
+        input.extend(frame(FRAME_STDERR, b"err"));
+        input.extend(frame(FRAME_ERROR, b"bad"));
+        input.extend(frame(FRAME_EXIT, &7i32.to_be_bytes()));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = relay_output(&input[..], &mut out, &mut err).await.unwrap();
+        assert_eq!(
+            (code, &out[..], &err[..]),
+            (7, &b"out"[..], &b"errbad\n"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_is_capped_and_joins_split_characters() {
+        let mut input = frame(FRAME_STDOUT, &[0xc3]);
+        input.extend(frame(FRAME_STDOUT, &[0xa9]));
+        input.extend(frame(FRAME_EXIT, &0i32.to_be_bytes()));
+        assert_eq!(capture_output(&input[..]).await.unwrap(), (0, "é".into()));
+
+        let big = frame(FRAME_STDOUT, &vec![b'x'; MAX_CAPTURE + 1]);
+        assert!(capture_output(&big[..]).await.is_err());
+    }
 }
