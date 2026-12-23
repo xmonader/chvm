@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
 
+const BYTES_PER_MB: u64 = 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -118,7 +120,36 @@ impl Config {
                 "invalid default_network_mode '{other}' (expected mycelium, tap, or none)"
             ),
         }
+        match self.default_storage_backend.as_str() {
+            "virtiofs" | "block" => {}
+            other => anyhow::bail!(
+                "invalid default_storage_backend '{other}' (expected virtiofs or block)"
+            ),
+        }
+        for (name, size) in [
+            (
+                "default_block_disk_size_mb",
+                self.default_block_disk_size_mb,
+            ),
+            ("default_virtiofs_quota_mb", self.default_virtiofs_quota_mb),
+        ] {
+            if size.is_some_and(|mb| mb == 0 || mb.checked_mul(BYTES_PER_MB).is_none()) {
+                anyhow::bail!("{name} is out of range");
+            }
+        }
         Ok(())
+    }
+
+    /// `default_block_disk_size_mb` in bytes.
+    pub fn default_block_disk_size(&self) -> Option<u64> {
+        self.default_block_disk_size_mb
+            .map(|mb| mb.saturating_mul(BYTES_PER_MB))
+    }
+
+    /// `default_virtiofs_quota_mb` in bytes.
+    pub fn default_virtiofs_quota(&self) -> Option<u64> {
+        self.default_virtiofs_quota_mb
+            .map(|mb| mb.saturating_mul(BYTES_PER_MB))
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -210,6 +241,28 @@ mod tests {
         assert_eq!(deserialized.default_vcpu, 2);
         assert_eq!(deserialized.default_memory_mb, 1024);
         assert_eq!(deserialized.default_network_mode, "mycelium");
+    }
+
+    #[test]
+    fn values_that_cannot_work_are_rejected() {
+        let load = |json: &str| {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("config.json");
+            std::fs::write(&path, json).unwrap();
+            Config::load(&path)
+        };
+        for json in [
+            r#"{"default_vcpu": 0}"#,
+            r#"{"default_memory_mb": 0}"#,
+            r#"{"default_network_mode": "bridge"}"#,
+            r#"{"default_storage_backend": "zfs"}"#,
+            r#"{"default_block_disk_size_mb": 0}"#,
+            r#"{"default_virtiofs_quota_mb": 17592186044416}"#,
+        ] {
+            assert!(load(json).is_err(), "{json}");
+        }
+        let config = load(r#"{"default_virtiofs_quota_mb": 2}"#).unwrap();
+        assert_eq!(config.default_virtiofs_quota(), Some(2 * 1024 * 1024));
     }
 
     #[test]

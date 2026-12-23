@@ -226,13 +226,13 @@ impl VmBuilder {
         let (block_disk_size_bytes, writable_quota_bytes) = match self.rootfs_type {
             RootfsType::VirtioBlock => (
                 self.block_disk_size_bytes
-                    .or(config.default_block_disk_size_mb.map(|mb| mb * 1024 * 1024)),
+                    .or(config.default_block_disk_size()),
                 None,
             ),
             RootfsType::VirtioFs => (
                 None,
                 self.writable_quota_bytes
-                    .or(config.default_virtiofs_quota_mb.map(|mb| mb * 1024 * 1024)),
+                    .or(config.default_virtiofs_quota()),
             ),
         };
 

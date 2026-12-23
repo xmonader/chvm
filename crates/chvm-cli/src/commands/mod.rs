@@ -25,7 +25,7 @@ pub mod version;
 use crate::cli::VmArgs;
 use chvm_lib::oci::{registry_from_image_ref, resolve_credentials};
 use chvm_lib::vm::manager::CreateOptions;
-use chvm_lib::vm::state::{MountConfig, NetworkMode, PortForward};
+use chvm_lib::vm::state::{MountConfig, PortForward};
 
 /// Truncate a string to max length, adding "..." if truncated.
 /// Uses char boundaries to avoid splitting multi-byte UTF-8 characters.
@@ -52,19 +52,6 @@ pub fn build_create_options(
     detach: bool,
     remove_after: bool,
 ) -> anyhow::Result<CreateOptions> {
-    let block_disk_size_bytes = args
-        .disk_size
-        .as_deref()
-        .map(parse_size_bytes)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!(e))?;
-    let writable_quota_bytes = args
-        .storage_quota
-        .as_deref()
-        .map(parse_size_bytes)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!(e))?;
-
     let port_forwards: Vec<PortForward> = args
         .publish
         .iter()
@@ -81,20 +68,6 @@ pub fn build_create_options(
 
     let registry = registry_from_image_ref(&args.image);
     let credentials = resolve_credentials(&registry);
-    let network_mode = args
-        .network
-        .parse::<NetworkMode>()
-        .map_err(|e| anyhow::anyhow!("invalid network mode '{}': {e}", args.network))?;
-    let storage_backend = match args.storage.as_deref() {
-        Some("block" | "virtiofs") => args.storage.as_deref().map(str::to_string),
-        Some(other) => {
-            return Err(anyhow::anyhow!(
-                "invalid storage backend '{}': expected block or virtiofs",
-                other
-            ));
-        }
-        None => None,
-    };
 
     Ok(CreateOptions {
         name: args.name.clone(),
@@ -104,12 +77,12 @@ pub fn build_create_options(
             Some(args.image.clone())
         },
         rootfs_path: args.rootfs.clone(),
-        vcpu: Some(args.cpus),
-        memory_mb: Some(args.memory),
-        storage_backend,
-        block_disk_size_bytes,
-        writable_quota_bytes,
-        network_mode: Some(network_mode),
+        vcpu: args.cpus,
+        memory_mb: args.memory,
+        storage_backend: args.storage.clone(),
+        block_disk_size_bytes: args.disk_size,
+        writable_quota_bytes: args.storage_quota,
+        network_mode: args.network,
         port_forwards,
         env: args.env.clone(),
         cmd: args.cmd.clone(),
@@ -121,37 +94,6 @@ pub fn build_create_options(
         mycelium_peers: args.mycelium_peers.clone(),
         credentials: Some(credentials),
     })
-}
-
-fn parse_size_bytes(raw: &str) -> std::result::Result<u64, String> {
-    let value = raw.trim();
-    if value.is_empty() {
-        return Err("size cannot be empty".into());
-    }
-
-    let split_at = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    let (number, suffix) = value.split_at(split_at);
-    if number.is_empty() {
-        return Err(format!("invalid size: {raw}"));
-    }
-
-    let base: u64 = number
-        .parse()
-        .map_err(|_| format!("invalid size number: {raw}"))?;
-
-    let multiplier = match suffix.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "ki" | "kib" => 1024,
-        "m" | "mb" | "mi" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gi" | "gib" => 1024 * 1024 * 1024,
-        "t" | "tb" | "ti" | "tib" => 1024_u64.pow(4),
-        _ => return Err(format!("unsupported size suffix in {raw}")),
-    };
-
-    base.checked_mul(multiplier)
-        .ok_or_else(|| format!("size is too large: {raw}"))
 }
 
 #[cfg(test)]
@@ -174,6 +116,8 @@ mod tests {
         let args = create_args(&["ubuntu:24.04"]);
         let opts = build_create_options(&args, false, false).unwrap();
         assert_eq!(opts.storage_backend, None);
+        assert_eq!((opts.vcpu, opts.memory_mb), (None, None));
+        assert!(opts.network_mode.is_none());
         assert_eq!(opts.block_disk_size_bytes, None);
         assert_eq!(opts.writable_quota_bytes, None);
     }
@@ -199,18 +143,5 @@ mod tests {
         let opts = build_create_options(&args, false, false).unwrap();
         assert_eq!(opts.block_disk_size_bytes, Some(2 * 1024 * 1024 * 1024));
         assert_eq!(opts.writable_quota_bytes, Some(1536 * 1024 * 1024));
-    }
-
-    #[test]
-    fn parse_size_bytes_accepts_common_suffixes() {
-        assert_eq!(parse_size_bytes("512").unwrap(), 512);
-        assert_eq!(parse_size_bytes("1K").unwrap(), 1024);
-        assert_eq!(parse_size_bytes("2MiB").unwrap(), 2 * 1024 * 1024);
-        assert_eq!(parse_size_bytes("3g").unwrap(), 3 * 1024 * 1024 * 1024);
-    }
-
-    #[test]
-    fn parse_size_bytes_rejects_unknown_suffix() {
-        assert!(parse_size_bytes("10P").is_err());
     }
 }

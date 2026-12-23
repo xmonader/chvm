@@ -860,8 +860,17 @@ impl VmManager {
         let net_mode = opts
             .network_mode
             .unwrap_or_else(|| self.config.default_network_mode.parse().unwrap_or_default());
+        if opts.vcpu == Some(0) || opts.memory_mb == Some(0) {
+            return Err(ChvmError::ConfigError(
+                "a VM needs at least one vCPU and 1 MB of memory".into(),
+            ));
+        }
+        let kernel = opts
+            .kernel_path
+            .as_ref()
+            .or(self.config.kernel_path.as_ref());
         let kernel_path =
-            self.resolve_kernel_path(opts.kernel_path.as_deref(), &net_mode.to_string())?;
+            self.resolve_kernel_path(kernel.map(String::as_str), &net_mode.to_string())?;
         let storage_backend =
             self.select_storage_backend(opts.storage_backend.as_deref(), &kernel_path)?;
         validate_storage_options(&storage_backend, opts)?;
@@ -3181,6 +3190,26 @@ mod tests {
         for name in ["", "-f", ".x", "a b", "a/b", "ä", "a\n", &"a".repeat(64)] {
             assert!(validate_name(name).is_err(), "{name:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn create_uses_the_config_for_what_is_not_given() {
+        let (tmp, mut manager, mut opts) = creatable();
+        let kernel = opts.kernel_path.take();
+        manager.config.kernel_path = kernel.clone();
+        manager.config.default_vcpu = 3;
+        manager.config.default_memory_mb = 1024;
+        manager.config.default_network_mode = "none".into();
+        opts.network_mode = None;
+        let vm = manager.create(opts).await.unwrap().vm_config;
+        assert_eq!(Some(vm.kernel.path), kernel);
+        assert_eq!((vm.vcpu, vm.memory_mb), (3, 1024));
+        assert_eq!(vm.network.mode, NetworkMode::None);
+
+        let mut opts = create_options(&tmp.path().join("vmlinux"), &tmp.path().join("rootfs"));
+        opts.name = Some("vm2".into());
+        opts.vcpu = Some(0);
+        assert!(manager.create(opts).await.is_err());
     }
 
     #[test]
