@@ -612,6 +612,7 @@ mod tests {
             mount_type: None,
             read_only: false,
             tag: None,
+            socket: None,
         };
 
         let builder = VmBuilder::new("id".to_string(), "vm".to_string())

@@ -15,6 +15,7 @@ use crate::oci;
 use crate::paths::Paths;
 use crate::storage::{self, PrepareConfig, StorageBackend, StorageResult};
 use crate::vm::builder::{generate_vsock_cid, VmBuilder};
+use crate::vm::cleanup;
 use crate::vm::fsm;
 use crate::vm::state::*;
 pub use crate::vm::store::StateStore;
@@ -352,6 +353,10 @@ impl VmManager {
     /// Prepare storage and network, launch the hypervisor and persist the VM as
     /// running. On error the caller releases whatever `state` says was taken.
     async fn launch(&mut self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
+        check_volumes(&state.vm_config.mounts)?;
+
+        // A crash may have left mounts and virtiofsd processes behind.
+        self.cleanup_storage(state);
         // What an earlier run could not remove. Its record must not be
         // overwritten by that of the new network.
         self.teardown_network(state, false).await?;
@@ -385,8 +390,7 @@ impl VmManager {
         // A VM the user asked to be networked must not silently boot without.
         self.setup_network(state, vm_dir).await?;
 
-        // Prepare virtiofs for volume mounts
-        self.prepare_volume_mounts(state, vm_dir).await?;
+        self.prepare_volumes(state, vm_dir).await?;
 
         state.vmm_pid = hypervisor::process::launch(&state.vm_config, vm_dir).await?;
 
@@ -534,7 +538,7 @@ impl VmManager {
         }
 
         info!(vm_id = %state.id, "Removing VM");
-        self.cleanup_storage(&state);
+        self.cleanup_storage(&mut state);
         self.state_store.delete(&state.id)?;
         info!(vm_id = %state.id, "VM removed");
         Ok(())
@@ -841,7 +845,7 @@ impl VmManager {
             .cmd(opts.cmd.clone())
             .env(opts.env.clone())
             .port_forwards(opts.port_forwards.clone())
-            .mounts(opts.mounts.clone())
+            .mounts(resolve_volumes(&opts.mounts)?)
             .mycelium_peers({
                 if net_mode == NetworkMode::Mycelium && opts.mycelium_peers.is_empty() {
                     resolve_default_peers(&self.config.default_mycelium_peers)
@@ -893,7 +897,9 @@ impl VmManager {
     ) -> Result<StorageResult> {
         let backend: Box<dyn StorageBackend> = match state.vm_config.rootfs.rootfs_type {
             RootfsType::VirtioBlock => Box::new(storage::block::BlockStorage),
-            RootfsType::VirtioFs => Box::new(storage::virtiofs::VirtioFsStorage),
+            RootfsType::VirtioFs => Box::new(storage::virtiofs::VirtioFsBackend::new(
+                self.config.virtiofsd_bin.clone(),
+            )),
         };
         let inject_mycelium = state.vm_config.network.mode == NetworkMode::Mycelium;
         let (rootfs_path, inject_runtime_binaries) =
@@ -914,7 +920,7 @@ impl VmManager {
         backend
             .prepare(&config)
             .await
-            .map_err(|e| ChvmError::StorageError(e.to_string()))
+            .map_err(|e| ChvmError::StorageError(format!("{e:#}")))
     }
 
     fn select_storage_backend(&self, requested: Option<&str>, kernel_path: &str) -> Result<String> {
@@ -1187,90 +1193,36 @@ impl VmManager {
         Ok(())
     }
 
-    async fn prepare_volume_mounts(&self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
-        if state.vm_config.mounts.is_empty() {
-            return Ok(());
-        }
-
-        let virtiofs = storage::virtiofs::VirtioFsStorage;
-        let mut mount_infos = Vec::new();
-
+    /// Share the VM's volumes with it, each through a virtiofsd of its own.
+    async fn prepare_volumes(&self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
+        let mut records = Vec::new();
         for (i, mount) in state.vm_config.mounts.iter_mut().enumerate() {
-            let tag = format!("mount{}", i);
-            let mount_dir = vm_dir.join(format!("mount-{}", i));
-            std::fs::create_dir_all(&mount_dir)?;
+            let tag = format!("mount{i}");
+            let volume = storage::virtiofs::prepare_volume(
+                Path::new(&mount.source),
+                mount.read_only,
+                &cleanup::volume_socket(vm_dir, i),
+                self.config.virtiofsd_bin.as_deref(),
+            )
+            .await
+            .map_err(|e| ChvmError::StorageError(format!("volume {}: {e:#}", mount.source)))?;
 
-            let config = PrepareConfig {
-                vm_id: state.id.clone(),
-                rootfs_path: mount.source.clone(),
-                state_dir: mount_dir,
-                read_only: mount.read_only,
-                tag: tag.clone(),
-                inject_mycelium: false,
-                inject_runtime_binaries: false,
-                block_disk_size_bytes: None,
-                writable_quota_bytes: None,
-            };
-
-            match virtiofs.prepare(&config).await {
-                Ok(result) => {
-                    if let Some(ref sock) = result.socket_path {
-                        mount.source = sock.clone();
-                    }
-                    mount.mount_type = Some("virtiofs".into());
-                    mount.tag = Some(tag.clone());
-                    mount_infos.push(format!("{}={}", tag, mount.target));
-                }
-                Err(e) => {
-                    warn!(mount_source = %mount.source, error = %e, "Failed to prepare mount");
-                }
-            }
+            mount.socket = Some(volume.socket_path.to_string_lossy().into_owned());
+            mount.tag = Some(tag.clone());
+            records.push((tag, mount.target.clone()));
         }
-
-        if !mount_infos.is_empty() {
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.mounts={}", mount_infos.join(",")));
+        for param in hypervisor::cmdline::mount_params(&records) {
+            state.vm_config.kernel.cmdline.push(' ');
+            state.vm_config.kernel.cmdline.push_str(&param);
         }
-
         Ok(())
     }
 
-    fn cleanup_storage(&self, state: &RuntimeState) {
-        // Kill virtiofsd processes and unmount overlays
-        if let Some(ref ss) = state.storage_state {
-            if let Some(pid) = ss.virtiofs_pid {
-                kill_child_process(pid);
-            }
-            if let Some(ref overlay) = ss.overlay_dir {
-                let merged = Path::new(overlay).join("merged");
-                if let Err(e) = nix::mount::umount2(&merged, nix::mount::MntFlags::MNT_DETACH) {
-                    warn!(path = %merged.display(), error = %e, "Failed to unmount overlay during cleanup");
-                }
-            }
-            if let Some(ref backing) = ss.overlay_backing_dir {
-                if let Err(e) =
-                    nix::mount::umount2(Path::new(backing), nix::mount::MntFlags::MNT_DETACH)
-                {
-                    warn!(path = %backing, error = %e, "Failed to unmount quota backing during cleanup");
-                }
-            }
-        }
-        let vm_dir = self.paths.vm_dir(&state.id);
-        cleanup_virtiofs_state_dir(&vm_dir.join("storage"));
-        if let Ok(entries) = std::fs::read_dir(&vm_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                if !entry.file_name().to_string_lossy().starts_with("mount-") {
-                    continue;
-                }
-                cleanup_virtiofs_state_dir(&path.join("storage"));
-            }
+    fn cleanup_storage(&self, state: &mut RuntimeState) {
+        cleanup::release_storage(&self.paths.vm_dir(&state.id));
+        state.storage_state = None;
+        for mount in &mut state.vm_config.mounts {
+            mount.socket = None;
         }
     }
 
@@ -1457,6 +1409,41 @@ fn validate_storage_options(storage_backend: &str, opts: &CreateOptions) -> Resu
     }
 }
 
+/// Check the volumes of a stored VM before starting it.
+fn check_volumes(mounts: &[MountConfig]) -> Result<()> {
+    for mount in mounts {
+        if Path::new(&mount.source).file_name() == Some("virtiofsd.sock".as_ref()) {
+            return Err(ChvmError::ConfigError(format!(
+                "the VM was last started by an older chvm, which lost the host path of its \
+                 volume {}; recreate this VM",
+                mount.target
+            )));
+        }
+        mount.validate_target().map_err(ChvmError::ConfigError)?;
+    }
+    Ok(())
+}
+
+/// Check the volumes of a new VM and make their sources independent of the
+/// current directory.
+fn resolve_volumes(mounts: &[MountConfig]) -> Result<Vec<MountConfig>> {
+    check_volumes(mounts)?;
+    mounts
+        .iter()
+        .map(|mount| {
+            let source = storage::virtiofs::validate_volume_source(Path::new(&mount.source))
+                .map_err(|e| ChvmError::ConfigError(format!("{e:#}")))?;
+            let source = source.into_os_string().into_string().map_err(|path| {
+                ChvmError::ConfigError(format!("volume source {path:?} is not valid UTF-8"))
+            })?;
+            Ok(MountConfig {
+                source,
+                ..mount.clone()
+            })
+        })
+        .collect()
+}
+
 fn validate_rootfs(path: &Path) -> Result<()> {
     if !path.is_dir() {
         return Err(ChvmError::InvalidRootfs(format!(
@@ -1627,84 +1614,23 @@ fn kill_vm_process(pid: i32, api_socket: &str) {
     );
 }
 
-/// Read `/proc/<pid>/comm` (the executable base name) if available.
-fn read_proc_comm(pid: i32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{}/comm", pid))
-        .ok()
-        .map(|s| s.trim().to_string())
-}
-
-/// Kill a virtiofsd child, verifying both that its cmdline still contains the
-/// expected socket fragment AND that its executable is actually `virtiofsd`, so
-/// an operator's `tail`/`vim` on a matching path is never killed.
-fn kill_child_process(pid: i32) {
-    if pid <= 0 {
-        return;
-    }
-    if read_proc_comm(pid).as_deref() != Some("virtiofsd") {
-        return;
-    }
-    let _ = nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid),
-        nix::sys::signal::Signal::SIGKILL,
-    );
-}
-
-fn kill_virtiofsd_by_fragment(fragment: &str) {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        // Only consider processes whose executable is virtiofsd.
-        if read_proc_comm(pid).as_deref() != Some("virtiofsd") {
-            continue;
-        }
-        let cmdline_path = entry.path().join("cmdline");
-        let Ok(cmdline) = std::fs::read(&cmdline_path) else {
-            continue;
-        };
-        let cmdline = String::from_utf8_lossy(&cmdline);
-        if cmdline.contains(fragment) {
-            kill_child_process(pid);
-        }
-    }
-}
-
 /// Remove runtime-injected `chvm.*` kernel parameters from a cmdline so that
 /// repeated start/stop cycles rebuild them fresh instead of accumulating stale,
 /// duplicated entries (e.g. an old `chvm.ip=` that now belongs to another VM).
 fn strip_runtime_cmdline_params(cmdline: &mut String) {
-    const RUNTIME_PREFIXES: [&str; 5] = [
+    const RUNTIME_PREFIXES: [&str; 6] = [
         "chvm.ip=",
         "chvm.gw=",
         "chvm.dns=",
         "chvm.mycelium_peer=",
         "chvm.mounts=",
+        "chvm.mounts_b64=",
     ];
     let kept: Vec<&str> = cmdline
         .split_whitespace()
         .filter(|tok| !RUNTIME_PREFIXES.iter().any(|p| tok.starts_with(p)))
         .collect();
     *cmdline = kept.join(" ");
-}
-
-fn cleanup_virtiofs_state_dir(storage_dir: &Path) {
-    let socket_path = storage_dir.join("virtiofsd.sock");
-    let socket_fragment = socket_path.to_string_lossy();
-    kill_virtiofsd_by_fragment(socket_fragment.as_ref());
-    let dir_fragment = storage_dir.to_string_lossy();
-    kill_virtiofsd_by_fragment(dir_fragment.as_ref());
-
-    let merged = storage_dir.join("overlay/merged");
-    if let Err(e) = nix::mount::umount2(&merged, nix::mount::MntFlags::MNT_DETACH) {
-        if e != nix::errno::Errno::EINVAL && e != nix::errno::Errno::ENOENT {
-            warn!(path = %merged.display(), error = %e, "Failed to unmount overlay during cleanup");
-        }
-    }
 }
 
 /// Poll until the VM's process is gone, up to `timeout`. Returns true if it
@@ -1747,7 +1673,7 @@ mod tests {
     fn strip_runtime_cmdline_params_removes_injected_and_is_idempotent() {
         let base = "console=ttyS0 root=/dev/vda rw chvm.cmd=abc";
         let mut cmdline = format!(
-            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts=mount0=/data chvm.mycelium_peer=tcp://x"
+            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts=mount0=/data chvm.mounts_b64=bW91bnQwPS9kYXRh chvm.mycelium_peer=tcp://x"
         );
         strip_runtime_cmdline_params(&mut cmdline);
         assert_eq!(cmdline, base);
@@ -2801,6 +2727,90 @@ mod tests {
         let failed = manager.state_store.load_state(&created.id).unwrap();
         assert_eq!(failed.status, VmState::Failed);
         assert!(failed.storage_state.is_none());
+    }
+
+    /// Write an executable shell script. It must exit when given `--help`.
+    fn script(path: &Path, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let text = format!("#!/bin/sh\n[ \"$1\" = --help ] && exit\n{body}\n");
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A concurrently forked test child may briefly hold the script open
+        // for writing, which makes exec fail with ETXTBSY.
+        while std::process::Command::new(path)
+            .arg("--help")
+            .status()
+            .is_err()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Stands in for virtiofsd: creates its socket and stays until killed.
+    fn fake_virtiofsd(dir: &Path) -> String {
+        script(
+            &dir.join("fake-virtiofsd"),
+            ": > \"${1#--socket-path=}\"\nwhile :; do sleep 0.1; done",
+        )
+    }
+
+    #[tokio::test]
+    async fn volumes_keep_their_source_and_are_released() {
+        let (tmp, mut manager, mut opts) = creatable();
+        manager.config.virtiofsd_bin = Some(fake_virtiofsd(tmp.path()));
+        let data = tmp.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        opts.mounts = vec![format!("{}:/my data", link.display()).parse().unwrap()];
+        let mut state = manager.create(opts).await.unwrap();
+        assert_eq!(state.vm_config.mounts[0].source, data.to_string_lossy());
+
+        let vm_dir = manager.paths.vm_dir(&state.id);
+        manager.prepare_volumes(&mut state, &vm_dir).await.unwrap();
+        let mount = &state.vm_config.mounts[0];
+        assert_eq!(mount.source, data.to_string_lossy());
+        let socket = mount.socket.clone().unwrap();
+        assert_eq!(socket, cleanup::volume_socket(&vm_dir, 0).to_string_lossy());
+        assert!(state.vm_config.kernel.cmdline.contains("chvm.mounts_b64="));
+        // The socket is of this run only.
+        assert!(!serde_json::to_string(&state)
+            .unwrap()
+            .contains("virtiofsd.sock"));
+
+        let argument = format!("--socket-path={socket}");
+        let running = || cleanup::processes_where(|args| args.contains(&argument.as_bytes())).len();
+        assert_eq!(running(), 1);
+        manager.cleanup_storage(&mut state);
+        for _ in 0..100 {
+            if running() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(running(), 0);
+        assert!(state.vm_config.mounts[0].socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_vm_with_a_lost_volume_source_must_be_recreated() {
+        let (_tmp, mut manager, opts) = creatable();
+        let mut state = manager.create(opts).await.unwrap();
+        let mut mount: MountConfig = "/data:/data".parse().unwrap();
+        mount.source = "/vms/x/mount-0/storage/virtiofsd.sock".into();
+        state.vm_config.mounts = vec![mount];
+        manager.state_store.save(&state).unwrap();
+        let err = manager.start("vm").await.unwrap_err();
+        assert!(err.to_string().contains("recreate this VM"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_missing_volume_source() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.mounts = vec!["/nonexistent:/data".parse().unwrap()];
+        manager.create(opts).await.unwrap_err();
+        assert!(manager.list().is_empty());
     }
 
     #[test]

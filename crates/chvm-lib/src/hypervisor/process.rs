@@ -85,9 +85,9 @@ pub fn build_args(config: &VmConfig, vm_dir: &Path) -> Vec<String> {
     }
 
     for mount in &config.mounts {
-        if mount.mount_type.as_deref() == Some("virtiofs") || mount.mount_type.is_none() {
+        if let Some(ref socket) = mount.socket {
             let tag = mount.tag.as_deref().unwrap_or(&mount.target);
-            fs_entries.push(format!("tag={tag},socket={}", mount.source));
+            fs_entries.push(format!("tag={tag},socket={socket}"));
         }
     }
 
@@ -244,13 +244,18 @@ mod tests {
     fn build_args_uses_single_fs_flag_for_rootfs_and_mounts() {
         let config = sample_vm_config(
             RootfsType::VirtioFs,
-            vec![MountConfig {
-                source: "/mount.sock".into(),
-                target: "/mnt/data".into(),
-                mount_type: Some("virtiofs".into()),
-                read_only: false,
-                tag: Some("mount0".into()),
-            }],
+            vec![
+                MountConfig {
+                    source: "/data".into(),
+                    target: "/mnt/data".into(),
+                    mount_type: None,
+                    read_only: false,
+                    tag: Some("mount0".into()),
+                    socket: Some("/mount.sock".into()),
+                },
+                // Not being served
+                "/data:/mnt/other".parse().unwrap(),
+            ],
         );
 
         let args = build_args(&config, Path::new("/vm"));
@@ -264,6 +269,7 @@ mod tests {
         let fs_index = fs_positions[0];
         assert_eq!(args[fs_index + 1], "tag=rootfs,socket=/rootfs.sock");
         assert_eq!(args[fs_index + 2], "tag=mount0,socket=/mount.sock");
+        assert!(args[fs_index + 3].starts_with("--"));
     }
 
     #[test]

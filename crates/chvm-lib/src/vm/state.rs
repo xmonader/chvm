@@ -181,6 +181,7 @@ pub struct InitConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountConfig {
+    /// Host directory.
     pub source: String,
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
@@ -189,29 +190,60 @@ pub struct MountConfig {
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// Socket of the virtiofsd sharing `source`; valid for the current run.
+    #[serde(skip)]
+    pub socket: Option<String>,
+}
+
+impl MountConfig {
+    /// The guest mounts at `target`, so it must be absolute. NUL separates
+    /// mounts on their way there.
+    pub fn validate_target(&self) -> Result<(), String> {
+        if !self.target.starts_with('/') || self.target.contains('\0') {
+            return Err(format!(
+                "invalid volume target {:?}: must be an absolute path",
+                self.target
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl std::str::FromStr for MountConfig {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Parse format: "/host/path:/guest/path" or "/host/path:/guest/path:ro"
+        // Parse format: "/host/path:/guest/path", optionally with ":ro" or ":rw"
         let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() < 2 {
-            return Err(format!(
-                "invalid volume format: {s}, expected SOURCE:TARGET[:ro]"
-            ));
-        }
+        let (source, target, option) = match parts[..] {
+            [source, target] if !source.is_empty() => (source, target, "rw"),
+            [source, target, option] if !source.is_empty() => (source, target, option),
+            _ => {
+                return Err(format!(
+                    "invalid volume format: {s}, expected SOURCE:TARGET[:ro|:rw]"
+                ))
+            }
+        };
+        let read_only = match option {
+            "ro" => true,
+            "rw" => false,
+            _ => {
+                return Err(format!(
+                    "invalid volume option {option:?} in {s}: expected ro or rw"
+                ))
+            }
+        };
 
-        let read_only = parts.len() > 2 && parts[2] == "ro";
-
-        Ok(MountConfig {
-            source: parts[0].to_string(),
-            target: parts[1].to_string(),
+        let mount = MountConfig {
+            source: source.to_string(),
+            target: target.to_string(),
             mount_type: None,
             read_only,
             tag: None,
-        })
+            socket: None,
+        };
+        mount.validate_target()?;
+        Ok(mount)
     }
 }
 
@@ -325,6 +357,22 @@ pub(super) mod tests {
         let result: Result<MountConfig, _> = "/only-source".parse();
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("SOURCE:TARGET"));
+    }
+
+    #[test]
+    fn mount_config_rejects_bad_options_and_targets() {
+        for bad in [
+            "/src:/dest:r0",
+            "/src:/dest:ro,z",
+            "/src:/dest:",
+            "/src:/dest:ro:x",
+            "/src:dest",
+            "/src:",
+            ":/dest",
+            "/src:/a\0b",
+        ] {
+            assert!(bad.parse::<MountConfig>().is_err(), "{bad:?}");
+        }
     }
 
     // VmState display tests
