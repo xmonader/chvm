@@ -45,7 +45,7 @@ flate2 = "1.0"
 zstd = "0.13"
 
 # Terminal
-rpassword = "5"
+rpassword = "7"
 
 # Linux
 nix = { version = "0.29", features = ["fs", "mount", "signal", "process", "net", "ioctl", "socket", "user"] }
