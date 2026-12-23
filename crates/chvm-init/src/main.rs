@@ -28,6 +28,7 @@ fn main() {
         std::process::exit(1);
     }
 
+    signal::install_panic_hook();
     println!("[init] CHVM guest init starting...");
 
     // Set PATH early
@@ -69,20 +70,22 @@ fn main() {
 
     // The reaper must run before the first child exists: exit codes are only
     // ever delivered through it.
-    std::thread::spawn(signal::run_reaper);
+    if !signal::spawn_thread("reaper", signal::run_reaper) {
+        signal::poweroff(signal::EXIT_INIT_FAILED);
+    }
 
     // Start vsock servers in background threads BEFORE configuring the
     // network. The exec/shell servers only depend on the vsock module (loaded
     // above), not on eth0. Binding them first guarantees chvm exec/attach can
     // connect even when network setup degrades (e.g. a leaseless bridge): a
     // DHCP attempt must never gate the vsock path.
-    std::thread::spawn(vsock_server::run_exec_server);
-    std::thread::spawn(vsock_server::run_shell_server);
+    signal::spawn_thread("exec-server", vsock_server::run_exec_server);
+    signal::spawn_thread("shell-server", vsock_server::run_shell_server);
 
     // Serial rescue console: a /bin/sh on /dev/ttyS0, reachable from the host
     // via `chvm console` even when the main command, networking, or the vsock
     // path are broken. Best-effort — never blocks boot.
-    std::thread::spawn(serial_console::run_rescue_shell);
+    signal::spawn_thread("serial-console", serial_console::run_rescue_shell);
 
     // Setup network (best-effort; a leaseless bridge degrades to a no-IP warning)
     if let Err(e) = network::setup_network() {
@@ -97,7 +100,7 @@ fn main() {
     // Setup and spawn mycelium if configured
     match mycelium::setup_mycelium() {
         Ok(Some(config)) => {
-            std::thread::spawn(move || mycelium::supervise(&config));
+            signal::spawn_thread("mycelium", move || mycelium::supervise(&config));
         }
         Ok(None) => {}
         Err(e) => eprintln!("[init] Warning: Failed to setup mycelium: {e}"),

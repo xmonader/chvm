@@ -90,10 +90,15 @@ fn run_server(port: u32, name: &str, handler: Handler) {
             eprintln!("[init] {name}: handler limit reached, dropping connection");
             continue;
         };
-        std::thread::spawn(move || {
+        // On failure the closure is dropped, closing the connection and
+        // releasing the slot.
+        let started = std::thread::Builder::new().spawn(move || {
             handler(conn, slot.overloaded);
             drop(slot);
         });
+        if let Err(e) = started {
+            eprintln!("[init] {name}: cannot start a handler: {e}");
+        }
     }
 }
 

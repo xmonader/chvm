@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -103,9 +104,49 @@ pub fn block_sigchld() {
     }
 }
 
+thread_local! {
+    /// Set on threads the VM cannot live without.
+    static ESSENTIAL: Cell<bool> = const { Cell::new(false) };
+    /// Set on the thread that is powering off.
+    static POWERING_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Power off instead of leaving a dead VM behind when an essential thread
+/// panics. A panic on the main thread ends PID 1, on which the kernel panics
+/// and the VM hangs while still listed as running; without the reaper, no exit
+/// would ever be noticed. A panic elsewhere, such as in the handler of one
+/// session, ends only that thread.
+///
+/// The calling (main) thread is marked as essential.
+pub fn install_panic_hook() {
+    ESSENTIAL.set(true);
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        // Not eprintln, which panics itself if the console is gone.
+        let _ = writeln!(std::io::stderr(), "[init] Internal error: {info}");
+        if POWERING_OFF.get() {
+            kernel_poweroff();
+        }
+        if ESSENTIAL.get() {
+            poweroff(EXIT_INIT_FAILED);
+        }
+    }));
+}
+
+/// Start a background thread. A failure is logged and costs only the function
+/// that the thread provides.
+pub fn spawn_thread(name: &str, body: impl FnOnce() + Send + 'static) -> bool {
+    let started = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(body)
+        .map_err(|e| eprintln!("[init] Warning: Failed to start {name} thread: {e}"));
+    started.is_ok()
+}
+
 /// Reap children for the lifetime of the VM. Runs on its own thread, started
 /// before anything that spawns processes.
 pub fn run_reaper() {
+    ESSENTIAL.set(true);
     let mut mask = nix::sys::signal::SigSet::empty();
     mask.add(Signal::SIGCHLD);
     // SIGCHLD stays pending while blocked, so no wakeup is lost; the timeout
@@ -166,6 +207,8 @@ pub fn poweroff(exit_code: i32) -> ! {
     if SHUTDOWN_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         park();
     }
+
+    POWERING_OFF.set(true);
 
     // Terminate all child processes before unmounting
     terminate_all_children();
