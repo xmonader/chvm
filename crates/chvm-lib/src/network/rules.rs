@@ -207,6 +207,29 @@ pub fn protocol_of(pf: &PortForward) -> String {
     }
 }
 
+/// Host-wide rules that must be in place before any interface gets
+/// `route_localnet`: loopback addresses never legitimately appear on a wire.
+///
+/// The raw table is traversed before conntrack, so it sees the addresses of
+/// the packet as received. Replies to a forwarded 127.0.0.1 connection arrive
+/// addressed to the gateway and only become 127.0.0.1 afterwards, when
+/// conntrack reverses the NAT; hence no exception for them is needed.
+pub fn loopback_guard_rules() -> Vec<Rule> {
+    ["-d", "-s"]
+        .iter()
+        .map(|side| {
+            Rule::iptables(
+                "raw",
+                "PREROUTING",
+                Placement::Insert(1),
+                &format!(
+                    "! -i lo {side} 127.0.0.0/8 -m comment --comment chvm-loopback-guard -j DROP"
+                ),
+            )
+        })
+        .collect()
+}
+
 /// All rules publishing `forwards` of one VM.
 pub fn port_forward_rules(vm_id: &str, vm_ip: &str, forwards: &[PortForward]) -> Vec<Rule> {
     let ip = bare_ip(vm_ip);
@@ -536,6 +559,21 @@ mod tests {
         assert_eq!(
             rules[0].delete_command().to_string(),
             "ebtables --concurrent -t nat -D PREROUTING -p IPv4 -i tap-01234567 --ip-src ! 192.168.200.2 -j DROP"
+        );
+    }
+
+    #[test]
+    fn loopback_guard_covers_both_directions_on_all_wires() {
+        let commands: Vec<String> = loopback_guard_rules()
+            .iter()
+            .map(|r| r.add_command().to_string())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "iptables -w 30 -t raw -I PREROUTING 1 ! -i lo -d 127.0.0.0/8 -m comment --comment chvm-loopback-guard -j DROP",
+                "iptables -w 30 -t raw -I PREROUTING 1 ! -i lo -s 127.0.0.0/8 -m comment --comment chvm-loopback-guard -j DROP",
+            ]
         );
     }
 

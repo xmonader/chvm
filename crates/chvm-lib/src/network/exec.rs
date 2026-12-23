@@ -60,6 +60,24 @@ pub(super) fn add_rule(rule: &Rule) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to install firewall rule `{command}`: {e}"))
 }
 
+/// Add a rule unless an identical one is already present.
+pub(super) fn ensure_rule(rule: &Rule) -> anyhow::Result<()> {
+    if run(&rule.check_command()).is_ok() {
+        return Ok(());
+    }
+    add_rule(rule)
+}
+
+/// Set a sysctl under `/proc/sys` unless it already has that value.
+pub(super) fn write_sysctl(key: &str, value: &str) -> anyhow::Result<()> {
+    let path = Path::new("/proc/sys").join(key);
+    if std::fs::read_to_string(&path).is_ok_and(|current| current.trim() == value) {
+        return Ok(());
+    }
+    std::fs::write(&path, value)
+        .map_err(|e| anyhow::anyhow!("failed to set {} to {value}: {e}", path.display()))
+}
+
 /// Execute a delete command, distinguishing "already gone" from real failures.
 pub fn remove_rule(command: &RuleCommand) -> Result<Removal, String> {
     match run(command) {

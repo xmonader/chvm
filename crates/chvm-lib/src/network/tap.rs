@@ -8,7 +8,7 @@ use crate::network::ownership::{remove_tagged_rules, teardown_owned, NetworkOwne
 use crate::network::rules::{legacy_port_forward_rules, port_forward_rules, tap_device_name};
 use crate::network::traits::*;
 use crate::network::{bridge, exec};
-use crate::utils::{run_best_effort, run_cmd};
+use crate::utils::run_cmd;
 
 const DEFAULT_BRIDGE: &str = "chvm0";
 
@@ -95,11 +95,7 @@ fn install(
     run_cmd("ip", &["link", "set", &tap_device, "master", bridge_name])?;
 
     if !config.port_forwards.is_empty() {
-        run_best_effort(
-            "sh",
-            &["-c", "echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet"],
-            "enable route_localnet",
-        );
+        bridge::enable_localhost_forwarding(bridge_name)?;
     }
 
     for rule in port_forward_rules(&config.vm_id, &ip_address, &config.port_forwards) {

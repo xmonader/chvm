@@ -113,6 +113,17 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
         all_ok = false;
     }
 
+    // Older chvm versions set this globally. It is not ours to reset: another
+    // tool may rely on it by now.
+    if std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/route_localnet")
+        .is_ok_and(|v| v.trim() == "1")
+    {
+        println!("route_localnet: WARN - enabled on all interfaces");
+        println!("  This can expose loopback-only services to the local network, and may have");
+        println!("  been set by an older chvm. Unless another tool needs it:");
+        println!("  sysctl -w net.ipv4.conf.all.route_localnet=0");
+    }
+
     // Check /dev/kvm
     print!("/dev/kvm: ");
     if std::path::Path::new("/dev/kvm").exists() {

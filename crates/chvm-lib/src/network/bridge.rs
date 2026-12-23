@@ -2,6 +2,8 @@ use std::process::Command;
 
 use tracing::info;
 
+use crate::network::exec;
+use crate::network::rules::loopback_guard_rules;
 use crate::utils::{run_best_effort, run_cmd};
 
 pub const DEFAULT_BRIDGE_IP: &str = "192.168.200.1/24";
@@ -45,14 +47,24 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn setup_nat(bridge: &str) {
-    // Enable route_localnet for localhost port forwarding
-    run_best_effort(
-        "sh",
-        &["-c", "echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet"],
-        "enable route_localnet",
-    );
+/// Let connections to 127.0.0.1 on the host be forwarded to guests on `bridge`.
+///
+/// Such a connection keeps its 127.0.0.1 source while being routed out of the
+/// bridge, and its reply has 127.0.0.1 as destination again while being routed
+/// in from the bridge. The kernel drops both as martians unless the bridge has
+/// `route_localnet`. Only the bridge needs it: the value is ORed with `all`,
+/// and loopback traffic on `lo` is never subject to that check.
+///
+/// `route_localnet` alone would also let guests address the host's
+/// loopback-only services, so the guard rules are installed first.
+pub fn enable_localhost_forwarding(bridge: &str) -> anyhow::Result<()> {
+    for rule in loopback_guard_rules() {
+        exec::ensure_rule(&rule)?;
+    }
+    exec::write_sysctl(&format!("net/ipv4/conf/{bridge}/route_localnet"), "1")
+}
 
+fn setup_nat(bridge: &str) {
     // MASQUERADE (idempotent: check before adding)
     ensure_iptables_rule(&[
         "-t",
