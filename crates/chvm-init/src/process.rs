@@ -199,7 +199,7 @@ pub fn spawn(cmd: &mut Command, kind: Kind) -> std::io::Result<Tracked> {
     reset_signals(cmd);
 
     let mut children = lock_children();
-    if registry().closed.load(Ordering::SeqCst) {
+    if is_shutting_down() {
         return Err(std::io::Error::other("the VM is shutting down"));
     }
     let child = cmd.spawn()?;
@@ -213,6 +213,11 @@ pub fn spawn(cmd: &mut Command, kind: Kind) -> std::io::Result<Tracked> {
     );
     drop(children);
     Ok(Tracked { child, exit_event })
+}
+
+/// Whether [`spawn`] has been closed for shutdown.
+pub fn is_shutting_down() -> bool {
+    registry().closed.load(Ordering::SeqCst)
 }
 
 /// Refuse new children from now on and kill the interactive shells.

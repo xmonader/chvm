@@ -81,6 +81,7 @@ pub fn supervise(config: &MyceliumConfig) {
                 let code = child.wait();
                 eprintln!("[init] Mycelium (PID {pid}) exited ({code}), scheduling restart...");
             }
+            Err(_) if process::is_shutting_down() => return,
             Err(e) => {
                 failures += 1;
                 eprintln!("[init] Mycelium spawn attempt {failures}/{SPAWN_RETRIES} failed: {e}");

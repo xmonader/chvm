@@ -263,7 +263,8 @@ fn relay_input(client: &File, mut master: File) {
     }
 }
 
-fn open_pty() -> Result<(std::fs::File, std::fs::File), Box<dyn std::error::Error>> {
+/// Open a new PTY and return its master, which is non-blocking, and slave.
+pub fn open_pty() -> Result<(File, File), Box<dyn std::error::Error>> {
     unsafe {
         let master_fd = libc::open(
             c"/dev/ptmx".as_ptr(),
