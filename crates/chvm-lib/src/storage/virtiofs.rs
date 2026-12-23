@@ -117,7 +117,7 @@ impl StorageBackend for VirtioFsBackend {
         // Start virtiofsd
         let socket_path = storage_dir.join("virtiofsd.sock");
         let virtiofsd_bin = find_virtiofsd_path(self.virtiofsd_bin.as_deref())?;
-        let pid = launch_virtiofsd(&virtiofsd_bin, &merged_dir, &socket_path).await?;
+        let pid = launch_virtiofsd(&virtiofsd_bin, &merged_dir, false, &socket_path).await?;
 
         mounts.keep();
         Ok(StorageResult {
@@ -155,17 +155,90 @@ pub fn find_virtiofsd_path(configured: Option<&str>) -> anyhow::Result<String> {
     .ok_or_else(|| anyhow::anyhow!("virtiofsd not found. Install virtiofsd."))
 }
 
-fn virtiofsd_args(shared_dir: &Path, socket_path: &Path) -> Vec<OsString> {
+/// A host directory shared with a guest by a running virtiofsd.
+#[derive(Debug)]
+pub struct PreparedVolume {
+    /// Canonical host directory. This, never the socket, is what belongs in
+    /// the VM's persisted mount configuration.
+    pub source: PathBuf,
+    /// vhost-user socket for the hypervisor; valid for this run only.
+    pub socket_path: PathBuf,
+    pub virtiofsd_pid: i32,
+}
+
+/// Share the host directory `source` with a guest, without any overlay: guest
+/// writes land in `source`. With `read_only`, virtiofsd itself refuses writes,
+/// whatever the guest does; if it cannot, this fails.
+///
+/// `virtiofsd.log` is written next to `socket_path`, whose parent directory is
+/// created if needed.
+pub async fn prepare_volume(
+    source: &Path,
+    read_only: bool,
+    socket_path: &Path,
+    virtiofsd_bin: Option<&str>,
+) -> anyhow::Result<PreparedVolume> {
+    let source = validate_volume_source(source)?;
+    let virtiofsd_bin = find_virtiofsd_path(virtiofsd_bin)?;
+    if read_only {
+        require_readonly_support(&virtiofsd_bin)?;
+    }
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let virtiofsd_pid = launch_virtiofsd(&virtiofsd_bin, &source, read_only, socket_path).await?;
+    Ok(PreparedVolume {
+        source,
+        socket_path: socket_path.to_path_buf(),
+        virtiofsd_pid,
+    })
+}
+
+/// Resolve a volume's host path to a canonical (hence absolute) directory.
+/// Callable at create time so a bad `-v` fails before the VM exists.
+pub fn validate_volume_source(source: &Path) -> anyhow::Result<PathBuf> {
+    let resolved = std::fs::canonicalize(source)
+        .map_err(|e| anyhow::anyhow!("volume source {}: {e}", source.display()))?;
+    if !std::fs::metadata(&resolved)?.is_dir() {
+        anyhow::bail!("volume source {} is not a directory", source.display());
+    }
+    Ok(resolved)
+}
+
+fn require_readonly_support(virtiofsd_bin: &str) -> anyhow::Result<()> {
+    let output = Command::new(virtiofsd_bin)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| anyhow::anyhow!("failed to run {virtiofsd_bin}: {e}"))?;
+    if !help_lists_readonly(&String::from_utf8_lossy(&output.stdout)) {
+        anyhow::bail!(
+            "{virtiofsd_bin} has no --readonly option, so a read-only volume cannot be \
+             enforced; install a newer virtiofsd or mount the volume without :ro"
+        );
+    }
+    Ok(())
+}
+
+fn help_lists_readonly(help: &str) -> bool {
+    help.split_whitespace().any(|word| word == "--readonly")
+}
+
+fn virtiofsd_args(shared_dir: &Path, read_only: bool, socket_path: &Path) -> Vec<OsString> {
     let option = |name: &str, path: &Path| {
         let mut arg = OsString::from(name);
         arg.push(path);
         arg
     };
-    vec![
+    let mut args = vec![
         option("--socket-path=", socket_path),
         option("--shared-dir=", shared_dir),
         "--cache=auto".into(),
-    ]
+    ];
+    if read_only {
+        args.push("--readonly".into());
+    }
+    args
 }
 
 /// Start virtiofsd and wait until its socket is ready, returning its PID.
@@ -176,6 +249,7 @@ fn virtiofsd_args(shared_dir: &Path, socket_path: &Path) -> Vec<OsString> {
 async fn launch_virtiofsd(
     virtiofsd_bin: &str,
     shared_dir: &Path,
+    read_only: bool,
     socket_path: &Path,
 ) -> anyhow::Result<i32> {
     // SIGKILL leaves the socket behind, and a stale one looks ready.
@@ -195,7 +269,7 @@ async fn launch_virtiofsd(
 
     let mut command = Command::new(virtiofsd_bin);
     command
-        .args(virtiofsd_args(shared_dir, socket_path))
+        .args(virtiofsd_args(shared_dir, read_only, socket_path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
@@ -212,20 +286,21 @@ async fn launch_virtiofsd(
     let pid = child.id() as i32;
 
     // Readiness is the socket file, never a connection: vhost-user accepts a
-    // single session. Look at the process after the socket so that one which
-    // died after binding is not reported ready.
+    // single session. virtiofsd binds it before entering its sandbox, which can
+    // still fail, so it must also be alive one poll after the socket appeared.
+    let mut socket_seen = false;
     for _ in 0..50 {
-        let socket_ready = socket_path.exists();
         if let Some(status) = child.try_wait()? {
             anyhow::bail!(
                 "virtiofsd exited before it became ready ({status}): {}",
                 log_since(&log_path, log_start)
             );
         }
-        if socket_ready {
+        if socket_seen {
             info!(pid, socket = %socket_path.display(), "virtiofsd started");
             return Ok(pid);
         }
+        socket_seen = socket_path.exists();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
@@ -530,7 +605,7 @@ mod tests {
         std::fs::write(dir.path().join("virtiofsd.log"), b"previous run\n").unwrap();
         let bin = fake_virtiofsd(dir.path(), "echo 'bad shared dir' >&2; exit 3");
 
-        let err = launch_virtiofsd(&bin, dir.path(), &socket)
+        let err = launch_virtiofsd(&bin, dir.path(), false, &socket)
             .await
             .unwrap_err()
             .to_string();
@@ -538,6 +613,22 @@ mod tests {
         assert!(err.contains("bad shared dir"), "{err}");
         assert!(!err.contains("previous run"), "{err}");
         assert!(!socket.exists());
+    }
+
+    #[tokio::test]
+    async fn virtiofsd_dying_right_after_binding_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("virtiofsd.sock");
+        let bin = fake_virtiofsd(
+            dir.path(),
+            r#"[ "$1" = --help ] && exit; : > "$sock"; echo 'sandbox failed' >&2; exit 1"#,
+        );
+
+        let err = launch_virtiofsd(&bin, dir.path(), false, &socket)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("sandbox failed"), "{err}");
     }
 
     #[tokio::test]
@@ -549,10 +640,80 @@ mod tests {
             r#"[ "$1" = --help ] && exit; : > "$sock"; sleep 60"#,
         );
 
-        let pid = launch_virtiofsd(&bin, dir.path(), &socket).await.unwrap();
+        let pid = launch_virtiofsd(&bin, dir.path(), false, &socket)
+            .await
+            .unwrap();
         let session = nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid)));
         kill_session(pid);
 
         assert_eq!(session.unwrap().as_raw(), pid);
+    }
+
+    #[test]
+    fn readonly_flag_is_passed_only_for_read_only_shares() {
+        let args = |read_only| virtiofsd_args(Path::new("/srv"), read_only, Path::new("/s.sock"));
+        assert_eq!(
+            args(false),
+            ["--socket-path=/s.sock", "--shared-dir=/srv", "--cache=auto"]
+        );
+        assert_eq!(args(true).last().unwrap(), "--readonly");
+    }
+
+    #[test]
+    fn volume_source_must_be_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+
+        assert_eq!(validate_volume_source(&link).unwrap(), real);
+        assert!(validate_volume_source(&file).is_err());
+        assert!(validate_volume_source(&dir.path().join("missing")).is_err());
+    }
+
+    /// Prints its arguments to stderr (the log) and pretends to serve.
+    const SERVE: &str = r#"echo "args: $*" >&2; : > "$sock"; sleep 60"#;
+
+    #[tokio::test]
+    async fn volume_shares_the_host_directory_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir(&source).unwrap();
+        let socket = dir.path().join("mount-0/storage/virtiofsd.sock");
+        let bin = fake_virtiofsd(
+            dir.path(),
+            &format!(r#"[ "$1" = --help ] && {{ echo "  --readonly"; exit; }}; {SERVE}"#),
+        );
+
+        let volume = prepare_volume(&source, true, &socket, Some(&bin))
+            .await
+            .unwrap();
+        kill_session(volume.virtiofsd_pid);
+
+        assert_eq!(volume.source, source);
+        assert_eq!(volume.socket_path, socket);
+        let log = std::fs::read_to_string(socket.with_extension("log")).unwrap();
+        assert!(log.contains(&format!("--shared-dir={} ", source.display())));
+        assert!(log.contains("--readonly"));
+    }
+
+    #[tokio::test]
+    async fn read_only_volume_is_refused_without_virtiofsd_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("virtiofsd.sock");
+        let bin = fake_virtiofsd(
+            dir.path(),
+            &format!(r#"[ "$1" = --help ] && {{ echo "  --cache <CACHE>"; exit; }}; {SERVE}"#),
+        );
+
+        let err = prepare_volume(dir.path(), true, &socket, Some(&bin))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("--readonly"), "{err}");
+        assert!(!socket.exists(), "nothing may be shared read-write");
     }
 }
