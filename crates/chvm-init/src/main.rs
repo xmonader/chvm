@@ -6,6 +6,7 @@ mod mounts;
 mod mycelium;
 mod network;
 mod process;
+mod root_resize;
 mod rootfs;
 mod serial_console;
 mod shell_handler;
@@ -52,6 +53,8 @@ fn main() {
     } else {
         println!("[init] Rootfs already mounted (block device boot)");
     }
+
+    root_resize::grow_root();
 
     // Load kernel modules needed for vsock and virtiofs. This must run before
     // the vsock servers below (they bind AF_VSOCK) and before mount_volumes
