@@ -23,14 +23,11 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
         // Wait for VM to exit
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            // Re-check process liveness before reading status
-            if let Err(e) = manager.refresh_status().await {
-                eprintln!("Warning: Failed to refresh VM status: {e}");
-            }
-            match manager.get(&state.id) {
-                Ok(s) if s.status != chvm_lib::vm::state::VmState::Running => break,
-                Err(_) => break,
-                _ => {}
+            // Only this VM is ours to look after.
+            match manager.refresh_vm(&state.id).await {
+                Ok(Some(s)) if s.status == chvm_lib::vm::state::VmState::Running => {}
+                Ok(_) => break,
+                Err(e) => eprintln!("Warning: Failed to refresh VM status: {e}"),
             }
         }
 
