@@ -1,9 +1,14 @@
-use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::Path;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tracing::{debug, info, warn};
+use anyhow::Context;
+use tracing::{debug, error, info, warn};
 
+use crate::oci::root_dir::RootDir;
+use crate::paths::Paths;
 use crate::utils::invoking_user_home;
 
 /// Overhead multiplier for ext4 image (filesystem metadata + free space).
@@ -22,12 +27,8 @@ const KERNEL_MODULES: &[&str] = &[
     "fs/fuse/virtiofs.ko",
 ];
 
-/// Supported compressed module suffixes and their decompressor commands.
-const COMPRESSION_FORMATS: &[(&str, &str, &[&str])] = &[
-    (".zst", "zstd", &["-d", "-f", "-o"]),
-    (".xz", "xz", &["-d", "-k", "-f"]),
-    (".gz", "gzip", &["-d", "-k", "-f"]),
-];
+/// Target the static guest binaries are built for.
+const GUEST_TARGET: &str = "x86_64-unknown-linux-musl";
 
 /// RAII guard that unmounts a mount point on drop.
 struct MountGuard {
@@ -135,9 +136,7 @@ pub fn create_ext4_image(
             anyhow::bail!("cp failed: {}", String::from_utf8_lossy(&cp_output.stderr));
         }
 
-        inject_guest_bootstrap(&mount_point, inject_mycelium);
-
-        Ok(())
+        try_inject_guest_bootstrap(&mount_point, inject_mycelium)
     })();
 
     if let Err(e) = build_result {
@@ -151,46 +150,57 @@ pub fn create_ext4_image(
 }
 
 /// Inject guest runtime binaries into a rootfs tree.
+///
+/// Only logs a failure, which leaves a rootfs that cannot boot. Prefer
+/// [`try_inject_runtime_binaries`].
 pub fn inject_runtime_binaries(rootfs_path: &Path, inject_mycelium: bool) {
-    inject_binary(
-        rootfs_path,
-        "chvm-init",
-        "chvm-init",
-        &[
-            "./bin/chvm-init",
-            "./target/x86_64-unknown-linux-musl/release/chvm-init",
-            "./target/x86_64-unknown-linux-musl/debug/chvm-init",
-            "./target/release/chvm-init",
-            "./target/debug/chvm-init",
-            "/usr/local/bin/chvm-init",
-        ],
-        Some(".chvm/bin/chvm-init"),
-    );
-
-    if inject_mycelium {
-        inject_binary(
-            rootfs_path,
-            "usr/bin/mycelium",
-            "mycelium",
-            &[
-                "./bin/mycelium",
-                "/usr/local/bin/mycelium",
-                "/usr/bin/mycelium",
-            ],
-            Some(".chvm/bin/mycelium"),
-        );
+    if let Err(e) = try_inject_runtime_binaries(rootfs_path, inject_mycelium) {
+        error!(rootfs = %rootfs_path.display(), error = %format!("{e:#}"), "Failed to inject guest runtime binaries");
     }
 }
 
-pub(crate) fn inject_guest_bootstrap(rootfs_path: &Path, inject_mycelium: bool) {
-    inject_runtime_binaries(rootfs_path, inject_mycelium);
-    inject_busybox_ip_tools(rootfs_path);
-    inject_kernel_modules(rootfs_path);
+/// Inject chvm-init, and mycelium when requested, into a rootfs tree. Both are
+/// mandatory: a guest without them does not boot or has no network.
+pub fn try_inject_runtime_binaries(
+    rootfs_path: &Path,
+    inject_mycelium: bool,
+) -> anyhow::Result<()> {
+    let root = open_rootfs(rootfs_path)?;
+    inject_helper(&root, "chvm-init", &find_helper(&CHVM_INIT, &[])?)?;
+    if inject_mycelium {
+        inject_helper(&root, "usr/bin/mycelium", &find_helper(&MYCELIUM, &[])?)?;
+    }
+    Ok(())
 }
 
-/// Search for a binary in the given paths and inject it into the mount point.
-/// `dest_rel` is relative to mount_point (e.g. "chvm-init" or "usr/bin/mycelium").
-/// `home_suffix` is appended to the user's home dir (e.g. ".chvm/bin/mycelium").
+/// Inject everything a guest needs to boot.
+///
+/// Only logs a failure, which leaves a rootfs that cannot boot. Prefer
+/// [`try_inject_guest_bootstrap`].
+pub(crate) fn inject_guest_bootstrap(rootfs_path: &Path, inject_mycelium: bool) {
+    if let Err(e) = try_inject_guest_bootstrap(rootfs_path, inject_mycelium) {
+        error!(rootfs = %rootfs_path.display(), error = %format!("{e:#}"), "Failed to inject guest bootstrap");
+    }
+}
+
+/// Inject everything a guest needs to boot. BusyBox and kernel modules are
+/// optional on the host, but failing to write one that exists is an error.
+pub(crate) fn try_inject_guest_bootstrap(
+    rootfs_path: &Path,
+    inject_mycelium: bool,
+) -> anyhow::Result<()> {
+    try_inject_runtime_binaries(rootfs_path, inject_mycelium)?;
+    let root = open_rootfs(rootfs_path)?;
+    match find_helper(&BUSYBOX, &[]) {
+        Ok(busybox) => inject_busybox_ip_tools(&root, &busybox)?,
+        Err(e) => warn!(error = %format!("{e:#}"), "Guest gets no fallback network tools"),
+    }
+    inject_host_kernel_modules(&root)
+}
+
+/// Inject one helper binary into a rootfs tree.
+///
+/// Only logs a failure. Prefer [`try_inject_binary`].
 pub(crate) fn inject_binary(
     mount_point: &Path,
     dest_rel: &str,
@@ -198,80 +208,234 @@ pub(crate) fn inject_binary(
     search_paths: &[&str],
     home_suffix: Option<&str>,
 ) {
-    // Build list of candidate paths including home dir variants
-    let home_path = home_suffix.and_then(|suffix| invoking_user_home().map(|h| h.join(suffix)));
+    if let Err(e) = try_inject_binary(mount_point, dest_rel, name, search_paths, home_suffix) {
+        error!(rootfs = %mount_point.display(), error = %format!("{e:#}"), "Failed to inject {name}");
+    }
+}
 
-    let candidates: Vec<&Path> = search_paths
+/// Inject one helper binary into a rootfs tree at `dest_rel`.
+///
+/// `search_paths` and `home_suffix` (relative to the invoking user's home) add
+/// locations after the standard ones. Relative search paths are ignored: they
+/// would let the current directory choose what runs in the guest.
+pub(crate) fn try_inject_binary(
+    mount_point: &Path,
+    dest_rel: &str,
+    name: &str,
+    search_paths: &[&str],
+    home_suffix: Option<&str>,
+) -> anyhow::Result<()> {
+    let extra: Vec<PathBuf> = search_paths
         .iter()
-        .map(Path::new)
-        .chain(home_path.as_deref())
+        .map(PathBuf::from)
+        .chain(home_suffix.and_then(|suffix| invoking_user_home().map(|h| h.join(suffix))))
+        .filter(|path| path.is_absolute())
         .collect();
+    let spec = [CHVM_INIT, MYCELIUM, BUSYBOX]
+        .into_iter()
+        .find(|spec| spec.name == name)
+        .unwrap_or(HelperSpec {
+            name,
+            env: None,
+            system_dirs: &[],
+        });
+    inject_helper(
+        &open_rootfs(mount_point)?,
+        dest_rel,
+        &find_helper(&spec, &extra)?,
+    )
+}
 
-    for src in candidates {
-        if src.exists() {
-            let dest = mount_point.join(dest_rel);
-            if let Some(parent) = dest.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    warn!(path = %parent.display(), error = %e, "Failed to create parent dir for {name}");
-                    continue;
-                }
-            }
-            match std::fs::copy(src, &dest) {
-                Ok(_) => {
-                    if let Err(e) =
-                        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
-                    {
-                        warn!(path = %dest.display(), error = %e, "Failed to set executable permissions on {name}");
-                    }
-                    info!(path = %src.display(), "Injected {name}");
-                    return;
-                }
-                Err(e) => {
-                    debug!(path = %src.display(), error = %e, "Failed to copy {name}");
+/// A host binary that gets copied into guests.
+struct HelperSpec<'a> {
+    name: &'a str,
+    /// Environment variable that names the binary explicitly.
+    env: Option<&'a str>,
+    /// Distribution directories that may also provide it.
+    system_dirs: &'a [&'a str],
+}
+
+const CHVM_INIT: HelperSpec = HelperSpec {
+    name: "chvm-init",
+    env: Some("CHVM_INIT_BIN"),
+    system_dirs: &[],
+};
+const MYCELIUM: HelperSpec = HelperSpec {
+    name: "mycelium",
+    env: Some("CHVM_MYCELIUM_BIN"),
+    system_dirs: &["/usr/bin"],
+};
+const BUSYBOX: HelperSpec = HelperSpec {
+    name: "busybox",
+    env: Some("CHVM_BUSYBOX_BIN"),
+    system_dirs: &["/usr/bin", "/bin"],
+};
+
+/// Directories that only an administrator can write to.
+const HELPER_DIRS: &[&str] = &["/usr/local/lib/chvm", "/usr/local/bin", "/usr/lib/chvm"];
+
+/// An opened helper binary. Checks and copy use the same descriptor, so the
+/// file cannot be swapped in between.
+struct Helper {
+    path: PathBuf,
+    file: File,
+    size: u64,
+}
+
+fn open_rootfs(rootfs_path: &Path) -> anyhow::Result<RootDir> {
+    RootDir::open(rootfs_path)
+        .with_context(|| format!("failed to open rootfs {}", rootfs_path.display()))
+}
+
+fn find_helper(spec: &HelperSpec, extra: &[PathBuf]) -> anyhow::Result<Helper> {
+    let trusted_uids = helper_owners();
+    if let Some((var, path)) = spec
+        .env
+        .and_then(|var| std::env::var_os(var).map(|path| (var, PathBuf::from(path))))
+    {
+        anyhow::ensure!(path.is_absolute(), "{var} must be an absolute path");
+        return open_helper(&path, trusted_uids.as_deref())
+            .with_context(|| format!("cannot use {} from {var}", spec.name));
+    }
+
+    let exe = std::env::current_exe().ok();
+    let mut candidates = helper_candidates(spec, exe.as_deref(), &Paths::resolve().base);
+    candidates.extend_from_slice(extra);
+    find_helper_in(spec.name, &candidates, trusted_uids.as_deref())
+}
+
+/// Fixed locations of a helper, most specific first. Never the current
+/// directory: chvm runs as root from wherever the user happens to be.
+fn helper_candidates(spec: &HelperSpec, exe: Option<&Path>, data_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(exe_dir) = exe.and_then(Path::parent) {
+        // Running from a cargo target dir: <target>/[<triple>/]<profile>/chvm.
+        // Prefer the static guest build over the one for the host.
+        if exe_dir.ends_with("release") || exe_dir.ends_with("debug") {
+            for target in exe_dir.ancestors().skip(1).take(2) {
+                for profile in ["release", "debug"] {
+                    dirs.push(target.join(GUEST_TARGET).join(profile));
                 }
             }
         }
+        dirs.push(exe_dir.to_path_buf());
     }
+    dirs.push(data_dir.join("bin"));
+    if let Some(home) = invoking_user_home() {
+        dirs.push(home.join(".chvm/bin"));
+    }
+    dirs.extend(
+        HELPER_DIRS
+            .iter()
+            .chain(spec.system_dirs)
+            .map(PathBuf::from),
+    );
+    dirs.into_iter().map(|dir| dir.join(spec.name)).collect()
+}
 
-    warn!("{name} binary not found, skipping injection");
+fn find_helper_in(
+    name: &str,
+    candidates: &[PathBuf],
+    trusted_uids: Option<&[u32]>,
+) -> anyhow::Result<Helper> {
+    let mut refused = Vec::new();
+    for path in candidates {
+        match open_helper(path, trusted_uids) {
+            Ok(helper) => return Ok(helper),
+            Err(e) if is_not_found(&e) => {}
+            Err(e) => {
+                let reason = format!("{e:#}");
+                warn!(path = %path.display(), reason = %reason, "Not using {name} binary");
+                refused.push(reason);
+            }
+        }
+    }
+    if refused.is_empty() {
+        let searched: Vec<_> = candidates.iter().map(|p| p.display().to_string()).collect();
+        anyhow::bail!("{name} binary not found (searched {})", searched.join(", "));
+    }
+    anyhow::bail!("no usable {name} binary: {}", refused.join("; "))
+}
+
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    })
+}
+
+/// Users whose files root may run in a guest; `None` when not root, where
+/// chvm has no more rights than whoever wrote the file.
+fn helper_owners() -> Option<Vec<u32>> {
+    crate::permissions::is_root().then(|| {
+        let mut uids = vec![0];
+        uids.extend(crate::paths::invoker_ids().map(|(uid, _)| uid));
+        uids
+    })
+}
+
+fn open_helper(path: &Path, trusted_uids: Option<&[u32]>) -> anyhow::Result<Helper> {
+    let file = File::options()
+        .read(true)
+        // Do not hang on a FIFO.
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    if let Some(uids) = trusted_uids {
+        anyhow::ensure!(
+            uids.contains(&meta.uid()),
+            "{} is owned by uid {}, not by root or the invoking user",
+            path.display(),
+            meta.uid()
+        );
+        anyhow::ensure!(
+            meta.mode() & 0o022 == 0,
+            "{path} is writable by other users (fix with: chmod go-w {path})",
+            path = path.display()
+        );
+    }
+    Ok(Helper {
+        path: path.to_path_buf(),
+        size: meta.len(),
+        file,
+    })
+}
+
+fn inject_helper(root: &RootDir, dest_rel: &str, helper: &Helper) -> anyhow::Result<()> {
+    let copied = root
+        .write_file(Path::new(dest_rel), &mut &helper.file, 0o755)
+        .with_context(|| {
+            format!(
+                "failed to copy {} to /{dest_rel} in the rootfs",
+                helper.path.display()
+            )
+        })?;
+    anyhow::ensure!(
+        copied == helper.size,
+        "copied {copied} of {} bytes of {}",
+        helper.size,
+        helper.path.display()
+    );
+    info!(path = %helper.path.display(), "Injected /{dest_rel}");
+    Ok(())
 }
 
 /// Inject a static BusyBox into the guest and expose iproute-compatible applets.
-pub(crate) fn inject_busybox_ip_tools(mount_point: &Path) {
-    inject_binary(
-        mount_point,
-        "chvm-bin/busybox",
-        "busybox",
-        &[
-            "./bin/busybox",
-            "/usr/local/bin/busybox",
-            "/usr/bin/busybox",
-            "/bin/busybox",
-        ],
-        None,
-    );
-
-    let busybox_path = mount_point.join("chvm-bin/busybox");
-    if !busybox_path.exists() {
-        return;
-    }
-
+fn inject_busybox_ip_tools(root: &RootDir, busybox: &Helper) -> anyhow::Result<()> {
+    inject_helper(root, "chvm-bin/busybox", busybox)?;
     for applet in ["ip", "route", "ifconfig"] {
-        let link_path = mount_point.join(format!("chvm-bin/{applet}"));
-        if link_path.exists() {
-            if let Err(e) = std::fs::remove_file(&link_path) {
-                warn!(path = %link_path.display(), error = %e, "Failed to replace busybox applet link");
-                continue;
-            }
-        }
-
-        if let Err(e) = symlink("busybox", &link_path) {
-            warn!(path = %link_path.display(), error = %e, "Failed to create busybox applet link");
-        }
+        let link = format!("chvm-bin/{applet}");
+        root.write_symlink(Path::new("busybox"), Path::new(&link))
+            .with_context(|| format!("failed to create busybox applet link /{link}"))?;
     }
+    Ok(())
 }
 
-fn inject_kernel_modules(mount_point: &Path) {
+fn inject_host_kernel_modules(root: &RootDir) -> anyhow::Result<()> {
     let uname = Command::new("uname").arg("-r").output().ok();
     let version = uname
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -279,7 +443,7 @@ fn inject_kernel_modules(mount_point: &Path) {
 
     if version.is_empty() {
         debug!("Could not determine kernel version, skipping module injection");
-        return;
+        return Ok(());
     }
 
     // Check if the host kernel has modules at all. Custom-built kernels
@@ -292,71 +456,70 @@ fn inject_kernel_modules(mount_point: &Path) {
             version = %version,
             "No kernel modules directory found (custom kernel with built-in drivers?), skipping module injection"
         );
-        return;
+        return Ok(());
     }
+    inject_kernel_modules(root, mod_base)
+}
 
-    let dest_dir = mount_point.join("lib/modules");
-    if let Err(e) = std::fs::create_dir_all(&dest_dir) {
-        warn!(error = %e, "Failed to create kernel modules directory, skipping module injection");
-        return;
-    }
-
+fn inject_kernel_modules(root: &RootDir, mod_base: &Path) -> anyhow::Result<()> {
     for module in KERNEL_MODULES {
         let Some(filename) = Path::new(module).file_name() else {
             continue;
         };
-        let filename = filename.to_string_lossy();
-        let dest = dest_dir.join(filename.as_ref());
-
-        // Try uncompressed first
-        let src_plain = mod_base.join(module);
-        if src_plain.exists() {
-            if let Err(e) = std::fs::copy(&src_plain, &dest) {
-                debug!(module = %module, error = %e, "Failed to copy kernel module");
-            } else {
-                debug!(module = %module, "Injected kernel module");
+        // Reading or decompressing can fail without harm: the guest kernel may
+        // have the driver built in.
+        let content = match read_kernel_module(&mod_base.join(module)) {
+            Ok(Some(content)) => content,
+            Ok(None) => continue,
+            Err(e) => {
+                warn!(module = %module, error = %format!("{e:#}"), "Skipping unreadable kernel module");
+                continue;
             }
-            continue;
-        }
-
-        // Try compressed variants and decompress on the host
-        for &(suffix, tool, base_args) in COMPRESSION_FORMATS {
-            let src = mod_base.join(format!("{module}{suffix}"));
-            if src.exists() {
-                let tmp_compressed = dest.with_extension(format!("ko{suffix}"));
-                if let Err(e) = std::fs::copy(&src, &tmp_compressed) {
-                    warn!(module = %module, error = %e, "Failed to copy compressed kernel module");
-                    break;
-                }
-
-                let mut cmd = Command::new(tool);
-                cmd.args(base_args);
-                // zstd uses "-o <dest> <src>", xz/gzip decompress in-place
-                if tool == "zstd" {
-                    cmd.arg(&dest).arg(&tmp_compressed);
-                } else {
-                    cmd.arg(&tmp_compressed);
-                }
-                match cmd.output() {
-                    Ok(output) if !output.status.success() => {
-                        warn!(module = %module, tool = %tool, "Decompressor failed: {}", String::from_utf8_lossy(&output.stderr));
-                    }
-                    Err(e) => {
-                        warn!(module = %module, tool = %tool, error = %e, "Failed to run decompressor");
-                    }
-                    _ => {}
-                }
-
-                // Clean up temp file (best-effort, non-critical)
-                let _ = std::fs::remove_file(&tmp_compressed);
-
-                if dest.exists() {
-                    debug!(module = %module, "Injected kernel module (decompressed from {suffix})");
-                }
-                break;
-            }
-        }
+        };
+        root.write_file(
+            &Path::new("lib/modules").join(filename),
+            &mut content.as_slice(),
+            0o644,
+        )
+        .with_context(|| format!("failed to write kernel module {module}"))?;
+        debug!(module = %module, "Injected kernel module");
     }
+    Ok(())
+}
+
+/// Read a host kernel module, decompressing it in memory. `None` when the host
+/// has it in no known format.
+fn read_kernel_module(plain: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    if plain.exists() {
+        return Ok(Some(std::fs::read(plain)?));
+    }
+    let compressed = |suffix: &str| {
+        let mut path = plain.as_os_str().to_os_string();
+        path.push(suffix);
+        Some(PathBuf::from(path)).filter(|path| path.exists())
+    };
+    if let Some(path) = compressed(".zst") {
+        return Ok(Some(zstd::stream::decode_all(File::open(path)?)?));
+    }
+    if let Some(path) = compressed(".xz") {
+        let output = Command::new("xz")
+            .args(["-d", "-c"])
+            .arg(&path)
+            .output()
+            .context("failed to run xz")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "xz failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(Some(output.stdout));
+    }
+    if let Some(path) = compressed(".gz") {
+        let mut content = Vec::new();
+        flate2::read::MultiGzDecoder::new(File::open(path)?).read_to_end(&mut content)?;
+        return Ok(Some(content));
+    }
+    Ok(None)
 }
 
 fn calculate_dir_size(path: &Path) -> anyhow::Result<u64> {
@@ -394,4 +557,213 @@ fn walkdir(path: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
     }
     walk(path, &mut files)?;
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        rootfs: PathBuf,
+        host: PathBuf,
+        helpers: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let [rootfs, host, helpers] = ["rootfs", "host", "helpers"].map(|d| {
+            let dir = tmp.path().join(d);
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        });
+        Fixture {
+            _tmp: tmp,
+            rootfs,
+            host,
+            helpers,
+        }
+    }
+
+    fn write_mode(path: &Path, content: &[u8], mode: u32) {
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn helper(f: &Fixture, name: &str) -> Helper {
+        let path = f.helpers.join(name);
+        write_mode(&path, format!("guest {name}").as_bytes(), 0o755);
+        open_helper(&path, None).unwrap()
+    }
+
+    /// Every path below `dir` with its mode and content.
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let content = if meta.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            out.push((path.clone(), meta.mode(), content));
+            if meta.is_dir() {
+                out.extend(snapshot(&path));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn injection_never_leaves_a_hostile_rootfs() {
+        let f = fixture();
+        std::fs::create_dir_all(f.host.join("bin")).unwrap();
+        for name in [
+            "sudo",
+            "bin/busybox",
+            "bin/ip",
+            "bin/mycelium",
+            "bin/vsock.ko",
+        ] {
+            write_mode(&f.host.join(name), b"host", 0o600);
+        }
+        // Final component is a symlink to a host file ...
+        symlink(f.host.join("sudo"), f.rootfs.join("chvm-init")).unwrap();
+        // ... or a parent is a symlink to a host directory.
+        symlink(f.host.join("bin"), f.rootfs.join("chvm-bin")).unwrap();
+        std::fs::create_dir(f.rootfs.join("usr")).unwrap();
+        symlink("../../host/bin", f.rootfs.join("usr/bin")).unwrap();
+        std::fs::create_dir(f.rootfs.join("lib")).unwrap();
+        symlink(f.host.join("bin"), f.rootfs.join("lib/modules")).unwrap();
+        let mod_base = f.helpers.join("kernel");
+        for module in KERNEL_MODULES {
+            let src = mod_base.join(module);
+            std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+            std::fs::write(src, b"module").unwrap();
+        }
+        let before = snapshot(&f.host);
+
+        let root = open_rootfs(&f.rootfs).unwrap();
+        inject_helper(&root, "chvm-init", &helper(&f, "chvm-init")).unwrap();
+        inject_helper(&root, "usr/bin/mycelium", &helper(&f, "mycelium")).unwrap();
+        inject_busybox_ip_tools(&root, &helper(&f, "busybox")).unwrap();
+        inject_kernel_modules(&root, &mod_base).unwrap();
+
+        assert_eq!(snapshot(&f.host), before);
+        let init = f.rootfs.join("chvm-init");
+        assert!(std::fs::symlink_metadata(&init).unwrap().is_file());
+        assert_eq!(std::fs::read(&init).unwrap(), b"guest chvm-init");
+        assert_eq!(std::fs::metadata(&init).unwrap().mode() & 0o777, 0o755);
+        // The other targets landed at the same path inside the rootfs.
+        let inside = f.rootfs.join(f.host.strip_prefix("/").unwrap()).join("bin");
+        assert_eq!(std::fs::read(inside.join("ip")).unwrap(), b"guest busybox");
+        assert_eq!(std::fs::read(inside.join("vsock.ko")).unwrap(), b"module");
+        assert_eq!(
+            std::fs::read(f.rootfs.join("host/bin/mycelium")).unwrap(),
+            b"guest mycelium"
+        );
+    }
+
+    #[test]
+    fn injection_replaces_a_directory_at_the_destination() {
+        let f = fixture();
+        std::fs::create_dir_all(f.rootfs.join("chvm-init/sub")).unwrap();
+        let root = open_rootfs(&f.rootfs).unwrap();
+        inject_helper(&root, "chvm-init", &helper(&f, "chvm-init")).unwrap();
+        assert!(f.rootfs.join("chvm-init").is_file());
+    }
+
+    #[test]
+    fn a_short_copy_is_an_error() {
+        let f = fixture();
+        let mut short = helper(&f, "chvm-init");
+        short.size += 1;
+        let root = open_rootfs(&f.rootfs).unwrap();
+        assert!(inject_helper(&root, "chvm-init", &short).is_err());
+    }
+
+    #[test]
+    fn a_missing_helper_is_an_error() {
+        let f = fixture();
+        let err = find_helper_in("chvm-init", &[f.helpers.join("chvm-init")], None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("chvm-init binary not found"));
+    }
+
+    #[test]
+    fn helper_locations_do_not_depend_on_the_current_directory() {
+        for spec in [CHVM_INIT, MYCELIUM, BUSYBOX] {
+            for exe in [
+                None,
+                Some("/home/u/target/debug/chvm"),
+                Some("/usr/bin/chvm"),
+            ] {
+                let found = helper_candidates(&spec, exe.map(Path::new), Path::new("/data"));
+                assert!(found.iter().all(|p| p.is_absolute()), "{found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn helper_locations_cover_cargo_builds() {
+        for exe in [
+            "/src/target/debug/chvm",
+            "/src/target/x86_64-unknown-linux-musl/release/chvm",
+        ] {
+            let found = helper_candidates(&CHVM_INIT, Some(Path::new(exe)), Path::new("/data"));
+            assert!(found.contains(&PathBuf::from(
+                "/src/target/x86_64-unknown-linux-musl/release/chvm-init"
+            )));
+            assert!(found.contains(&Path::new(exe).with_file_name("chvm-init")));
+        }
+    }
+
+    #[test]
+    fn root_refuses_helpers_that_others_control() {
+        let f = fixture();
+        let me = nix::unistd::getuid().as_raw();
+        let path = f.helpers.join("chvm-init");
+
+        for mode in [0o775, 0o757] {
+            write_mode(&path, b"x", mode);
+            let err = open_helper(&path, Some(&[me])).err().unwrap();
+            assert!(err.to_string().contains("writable by other users"));
+        }
+        write_mode(&path, b"x", 0o755);
+        assert!(open_helper(&path, Some(&[me])).is_ok());
+        let err = open_helper(&path, Some(&[me + 1])).err().unwrap();
+        assert!(err.to_string().contains("owned by uid"));
+    }
+
+    #[test]
+    fn an_unusable_helper_is_skipped_for_the_next_location() {
+        let f = fixture();
+        let me = nix::unistd::getuid().as_raw();
+        let (bad, good) = (f.helpers.join("bad"), f.helpers.join("good"));
+        write_mode(&bad, b"bad", 0o777);
+        write_mode(&good, b"good", 0o755);
+        let found = find_helper_in("x", &[bad.clone(), good.clone()], Some(&[me])).unwrap();
+        assert_eq!(found.path, good);
+        assert!(find_helper_in("x", &[bad], Some(&[me])).is_err());
+    }
+
+    #[test]
+    fn compressed_kernel_modules_are_decompressed() {
+        let f = fixture();
+        let plain = f.helpers.join("a.ko");
+        assert!(read_kernel_module(&plain).unwrap().is_none());
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, b"gz").unwrap();
+        std::fs::write(f.helpers.join("a.ko.gz"), gz.finish().unwrap()).unwrap();
+        assert_eq!(read_kernel_module(&plain).unwrap().unwrap(), b"gz");
+
+        let zst = zstd::stream::encode_all(&b"zst"[..], 0).unwrap();
+        std::fs::write(f.helpers.join("a.ko.zst"), zst).unwrap();
+        assert_eq!(read_kernel_module(&plain).unwrap().unwrap(), b"zst");
+    }
 }

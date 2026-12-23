@@ -5,6 +5,7 @@ pub mod image_config;
 pub mod layer;
 pub mod pull;
 pub mod registry;
+pub(crate) mod root_dir;
 
 pub use auth::{
     docker_config_path, registry_from_image_ref, resolve_credentials, DockerConfig,
