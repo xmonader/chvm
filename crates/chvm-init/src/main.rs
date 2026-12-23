@@ -5,13 +5,14 @@ pub(crate) mod helpers;
 mod mounts;
 mod mycelium;
 mod network;
+mod process;
+mod root_resize;
 mod rootfs;
 mod serial_console;
 mod shell_handler;
 mod signal;
+mod user;
 mod vsock_server;
-
-use std::process::Command;
 
 fn main() {
     if version_requested() {
@@ -19,6 +20,14 @@ fn main() {
         return;
     }
 
+    // Shutting down signals every process there is, which must never happen on
+    // a host where someone runs this binary by hand.
+    if std::process::id() != 1 {
+        eprintln!("chvm-init must run as PID 1 inside a chvm guest");
+        std::process::exit(1);
+    }
+
+    signal::install_panic_hook();
     println!("[init] CHVM guest init starting...");
 
     // Set PATH early
@@ -27,7 +36,7 @@ fn main() {
     // Mount essential filesystems (fatal — /proc, /sys, /dev are required)
     if let Err(e) = mounts::mount_essential() {
         eprintln!("[init] Fatal: Failed to mount essential filesystems: {e}");
-        signal::poweroff(1);
+        signal::poweroff(signal::EXIT_INIT_FAILED);
     }
 
     // Create device nodes
@@ -39,11 +48,21 @@ fn main() {
     if rootfs::should_mount_rootfs() {
         if let Err(e) = rootfs::mount_rootfs() {
             eprintln!("[init] Error mounting rootfs: {e}");
-            signal::poweroff(1);
+            signal::poweroff(signal::EXIT_INIT_FAILED);
         }
     } else {
         println!("[init] Rootfs already mounted (block device boot)");
     }
+
+    let config = match cmdline_parser::load_config() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("[init] Fatal: {e}");
+            signal::poweroff(signal::EXIT_INIT_FAILED);
+        }
+    };
+
+    root_resize::grow_root();
 
     // Load kernel modules needed for vsock and virtiofs. This must run before
     // the vsock servers below (they bind AF_VSOCK) and before mount_volumes
@@ -56,18 +75,24 @@ fn main() {
     // via sigtimedwait.
     signal::block_sigchld();
 
+    // The reaper must run before the first child exists: exit codes are only
+    // ever delivered through it.
+    if !signal::spawn_thread("reaper", signal::run_reaper) {
+        signal::poweroff(signal::EXIT_INIT_FAILED);
+    }
+
     // Start vsock servers in background threads BEFORE configuring the
     // network. The exec/shell servers only depend on the vsock module (loaded
     // above), not on eth0. Binding them first guarantees chvm exec/attach can
     // connect even when network setup degrades (e.g. a leaseless bridge): a
     // DHCP attempt must never gate the vsock path.
-    std::thread::spawn(vsock_server::run_exec_server);
-    std::thread::spawn(vsock_server::run_shell_server);
+    signal::spawn_thread("exec-server", vsock_server::run_exec_server);
+    signal::spawn_thread("shell-server", vsock_server::run_shell_server);
 
     // Serial rescue console: a /bin/sh on /dev/ttyS0, reachable from the host
     // via `chvm console` even when the main command, networking, or the vsock
     // path are broken. Best-effort — never blocks boot.
-    std::thread::spawn(serial_console::run_rescue_shell);
+    signal::spawn_thread("serial-console", serial_console::run_rescue_shell);
 
     // Setup network (best-effort; a leaseless bridge degrades to a no-IP warning)
     if let Err(e) = network::setup_network() {
@@ -75,24 +100,16 @@ fn main() {
     }
 
     // Mount additional volumes (needs virtiofs module loaded)
-    if let Err(e) = mounts::mount_volumes() {
-        eprintln!("[init] Warning: Failed to mount volumes: {e}");
-    }
+    mounts::mount_volumes(&config.mounts);
 
     // Setup and spawn mycelium if configured
-    let mycelium_state = match mycelium::setup_mycelium() {
+    match mycelium::setup_mycelium() {
         Ok(Some(config)) => {
-            mycelium::spawn_mycelium(&config).map(|(pid, child)| (pid, child, config))
+            signal::spawn_thread("mycelium", move || mycelium::supervise(&config));
         }
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("[init] Warning: Failed to setup mycelium: {e}");
-            None
-        }
-    };
-
-    // Load configuration from kernel cmdline
-    let config = cmdline_parser::load_config();
+        Ok(None) => {}
+        Err(e) => eprintln!("[init] Warning: Failed to setup mycelium: {e}"),
+    }
 
     // Set hostname
     unsafe {
@@ -100,55 +117,39 @@ fn main() {
     }
 
     // Execute the main process
-    let cmd_path = &config.cmd[0];
-    let cmd_args = &config.cmd[1..];
-
-    // Look up command in PATH if not absolute
-    let resolved = if !cmd_path.starts_with('/') {
-        helpers::find_binary(cmd_path, &[]).unwrap_or_else(|| cmd_path.clone())
-    } else {
-        cmd_path.clone()
-    };
-
     println!("[init] Executing: {:?}", config.cmd);
-
-    let mut cmd = Command::new(&resolved);
-    cmd.args(cmd_args);
-
-    // Set environment
-    for env_var in &config.env {
-        if let Some((key, value)) = env_var.split_once('=') {
-            cmd.env(key, value);
+    let user = match config.user.as_deref().map(user::resolve).transpose() {
+        Ok(user) => user,
+        Err(e) => {
+            eprintln!("[init] Fatal: {e}");
+            signal::poweroff(signal::EXIT_INIT_FAILED);
         }
+    };
+    let home = user.as_ref().map_or("/root", |u| u.home.as_str());
+    let env = helpers::build_env(home, &config.env);
+    let mut cmd = match helpers::user_command(&config.cmd, &env, &config.working_dir) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            eprintln!("[init] Failed to start process: {e}");
+            signal::poweroff(helpers::spawn_failure_code(&e));
+        }
+    };
+    if let Some(user) = &user {
+        user.own_stdio();
+        user.apply(&mut cmd);
     }
-    helpers::setup_standard_env(&mut cmd);
-
-    // Set working directory
-    if !config.working_dir.is_empty() {
-        cmd.current_dir(&config.working_dir);
-    }
-
     cmd.stdin(std::process::Stdio::inherit());
     cmd.stdout(std::process::Stdio::inherit());
     cmd.stderr(std::process::Stdio::inherit());
 
-    // Setup signal forwarding
-    let child = cmd.spawn();
-
-    match child {
-        Ok(child) => {
-            let child_pid = child.id() as i32;
-
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || signal::reap_zombies(child_pid, tx, mycelium_state));
-
-            let exit_code = rx.recv().unwrap_or(1);
+    match signal::run_workload(&mut cmd) {
+        Ok(exit_code) => {
             println!("[init] Main process exited with code {exit_code}");
             signal::poweroff(exit_code);
         }
         Err(e) => {
             eprintln!("[init] Failed to start process: {e}");
-            signal::poweroff(1);
+            signal::poweroff(helpers::spawn_failure_code(&e));
         }
     }
 }

@@ -1,16 +1,26 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::io::FromRawFd;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde::Deserialize;
 
-// NOTE: Keep in sync with ExecRequest in chvm-lib/src/vsock/protocol.rs
-// (chvm-init is a separate guest binary and can't depend on chvm-lib).
+use crate::process::{self, Kind, PumpEnd, Stream};
+
+/// One line of JSON from the host: either a command to run, or
+/// `{"shutdown":true}`. An init that predates the shutdown request rejects it
+/// for lacking `cmd`, which the host reports as an error.
+///
+/// NOTE: Keep in sync with ExecRequest and ShutdownRequest in
+/// chvm-lib/src/vsock/protocol.rs
+/// (chvm-init is a separate guest binary and can't depend on chvm-lib).
 #[derive(Deserialize)]
-struct ExecRequest {
-    cmd: Vec<String>,
+struct Request {
+    #[serde(default)]
+    shutdown: bool,
+    cmd: Option<Vec<String>>,
     #[serde(default)]
     env: Vec<String>,
     #[serde(default)]
@@ -24,6 +34,14 @@ const FRAME_STDOUT: u8 = 1;
 const FRAME_STDERR: u8 = 2;
 const FRAME_EXIT: u8 = 3;
 const FRAME_ERROR: u8 = 4;
+const FRAME_SHUTDOWN_ACK: u8 = 5;
+
+/// Bounds the request, so a client that never sends '\n' can't OOM PID 1.
+const MAX_REQUEST_BYTES: u64 = 1 << 20;
+/// Bounds how long a client may hold a handler slot without a request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an abandoned command gets between SIGTERM and SIGKILL.
+const ABANDONED_GRACE: Duration = Duration::from_secs(2);
 
 fn send_frame(w: &mut impl Write, frame_type: u8, payload: &[u8]) -> std::io::Result<()> {
     let mut header = [0u8; 5];
@@ -34,115 +52,224 @@ fn send_frame(w: &mut impl Write, frame_type: u8, payload: &[u8]) -> std::io::Re
     w.flush()
 }
 
-fn send_exit(w: &mut impl Write, code: i32) {
+fn send_failure(w: &mut impl Write, msg: &str, code: i32) {
+    let _ = send_frame(w, FRAME_ERROR, msg.as_bytes());
     let _ = send_frame(w, FRAME_EXIT, &code.to_be_bytes());
 }
 
-fn send_error(w: &mut impl Write, msg: &str) {
-    let _ = send_frame(w, FRAME_ERROR, msg.as_bytes());
+fn send_start_failure(w: &mut impl Write, e: &std::io::Error) {
+    let code = crate::helpers::spawn_failure_code(e);
+    send_failure(w, &format!("failed to start: {e}"), code);
 }
 
-/// Relay raw bytes from a child stream to the client as framed output. Bytes are
-/// forwarded verbatim (no line splitting) so binary output survives intact.
-fn relay_stream(mut reader: impl Read, writer: &Arc<Mutex<File>>, frame_type: u8) {
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-                if send_frame(&mut *w, frame_type, &buf[..n]).is_err() {
-                    break;
-                }
-            }
-        }
+fn read_request(conn: &File) -> std::io::Result<Request> {
+    let timeout = libc::timeval {
+        tv_sec: REQUEST_TIMEOUT.as_secs() as _,
+        tv_usec: 0,
+    };
+    // Best-effort: without the timeout a silent client merely holds its slot.
+    unsafe {
+        libc::setsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const timeout).cast(),
+            std::mem::size_of_val(&timeout) as libc::socklen_t,
+        );
     }
-}
-
-pub fn handle_exec(fd: i32) {
-    let file = unsafe { File::from_raw_fd(fd) };
-
-    // Read request, bounded so a client that never sends '\n' can't OOM PID 1.
-    const MAX_REQUEST_BYTES: u64 = 1 << 20; // 1 MiB
-    let mut reader = BufReader::new((&file).take(MAX_REQUEST_BYTES));
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return;
-    }
+    BufReader::new(conn.take(MAX_REQUEST_BYTES)).read_line(&mut line)?;
+    Ok(serde_json::from_str(&line)?)
+}
 
-    let mut early = &file;
-    let req: ExecRequest = match serde_json::from_str(&line) {
+/// Serve one connection. When `overloaded`, only a shutdown request is
+/// honoured, so that a VM full of exec sessions can still be stopped.
+pub fn handle_exec(conn: OwnedFd, overloaded: bool) {
+    let mut conn = File::from(conn);
+    let req = match read_request(&conn) {
         Ok(r) => r,
-        Err(e) => {
-            send_error(&mut early, &format!("invalid request: {e}"));
-            send_exit(&mut early, -1);
-            return;
-        }
+        Err(e) => return send_failure(&mut conn, &format!("invalid request: {e}"), -1),
     };
 
-    if req.cmd.is_empty() {
-        send_error(&mut early, "no command specified");
-        send_exit(&mut early, -1);
+    if req.shutdown {
+        println!("[init] Shutdown requested by the host");
+        let _ = send_frame(&mut conn, FRAME_SHUTDOWN_ACK, &[]);
+        drop(conn);
+        crate::signal::shutdown_workload();
         return;
     }
+    if overloaded {
+        return send_failure(&mut conn, "too many exec/attach sessions in this VM", -1);
+    }
+    let argv = req.cmd.unwrap_or_default();
+    if argv.is_empty() {
+        return send_failure(&mut conn, "no command specified", -1);
+    }
+    let env = crate::helpers::build_env("/root", &req.env);
+    let working_dir = req.working_dir.as_deref().unwrap_or_default();
+    let mut cmd = match crate::helpers::user_command(&argv, &env, working_dir) {
+        Ok(cmd) => cmd,
+        Err(e) => return send_start_failure(&mut conn, &e),
+    };
+    // Without this the command would inherit init's console and hang on read.
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    // Its own group, so that everything it started can be ended together.
+    cmd.process_group(0);
 
-    let cmd_path = &req.cmd[0];
-    let mut cmd = Command::new(cmd_path);
-    cmd.args(&req.cmd[1..]);
+    let mut child = match process::spawn(&mut cmd, Kind::Normal) {
+        Ok(child) => child,
+        Err(e) => return send_start_failure(&mut conn, &e),
+    };
 
-    for env_var in &req.env {
-        if let Some((key, value)) = env_var.split_once('=') {
-            cmd.env(key, value);
+    let mut streams = Vec::new();
+    if let Some(stdout) = child.child.stdout.take() {
+        streams.push(Stream::new(stdout, FRAME_STDOUT));
+    }
+    if let Some(stderr) = child.child.stderr.take() {
+        streams.push(Stream::new(stderr, FRAME_STDERR));
+    }
+    let client = conn.as_raw_fd();
+    match process::pump(&child, &mut streams, Some(client), |tag, data| {
+        send_frame(&mut conn, tag, data)
+    }) {
+        PumpEnd::Exited(code) => {
+            let _ = send_frame(&mut conn, FRAME_EXIT, &code.to_be_bytes());
+        }
+        PumpEnd::Disconnected => child.terminate_group(libc::SIGTERM, ABANDONED_GRACE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+    use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    fn request(json: &str, overloaded: bool) -> (UnixStream, JoinHandle<()>) {
+        crate::process::tests::start_reaper();
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let handler = std::thread::spawn(move || handle_exec(guest.into(), overloaded));
+        host.write_all(json.as_bytes()).unwrap();
+        host.write_all(b"\n").unwrap();
+        (host, handler)
+    }
+
+    fn sh(script: &str) -> (UnixStream, JoinHandle<()>) {
+        let cmd = serde_json::json!({"cmd": ["/bin/sh", "-c", script]});
+        request(&cmd.to_string(), false)
+    }
+
+    fn read_frames(host: &mut UnixStream) -> Vec<(u8, Vec<u8>)> {
+        let mut frames = Vec::new();
+        let mut header = [0u8; 5];
+        while host.read_exact(&mut header).is_ok() {
+            let len = u32::from_be_bytes(header[1..].try_into().unwrap());
+            let mut payload = vec![0; len as usize];
+            host.read_exact(&mut payload).unwrap();
+            frames.push((header[0], payload));
+        }
+        frames
+    }
+
+    fn exit_code(frames: &[(u8, Vec<u8>)]) -> i32 {
+        let (kind, payload) = frames.last().unwrap();
+        assert_eq!(*kind, FRAME_EXIT);
+        i32::from_be_bytes(payload.as_slice().try_into().unwrap())
+    }
+
+    #[test]
+    fn relays_output_and_exit_code() {
+        let (mut host, handler) = sh("echo out; echo err >&2; exit 9");
+        let frames = read_frames(&mut host);
+        assert!(frames.contains(&(FRAME_STDOUT, b"out\n".to_vec())));
+        assert!(frames.contains(&(FRAME_STDERR, b"err\n".to_vec())));
+        assert_eq!(exit_code(&frames), 9);
+        handler.join().unwrap();
+    }
+
+    #[test]
+    fn environment_of_the_request_wins() {
+        let (mut host, _) = request(
+            r#"{"cmd":["sh","-c","echo $PATH $HOME $TERM"],"env":["PATH=/bin:/x","HOME=/h"]}"#,
+            false,
+        );
+        let frames = read_frames(&mut host);
+        assert_eq!(frames[0], (FRAME_STDOUT, b"/bin:/x /h xterm\n".to_vec()));
+    }
+
+    #[test]
+    fn stdin_is_empty() {
+        let (mut host, _) = sh("cat; echo done");
+        let frames = read_frames(&mut host);
+        assert_eq!(frames[0], (FRAME_STDOUT, b"done\n".to_vec()));
+        assert_eq!(exit_code(&frames), 0);
+    }
+
+    #[test]
+    fn disconnect_ends_a_silent_command_and_the_handler() {
+        let (mut host, handler) = sh("echo $$; exec >&- 2>&-; sleep 30; sleep 30");
+        let mut frame = [0u8; 64];
+        let n = host.read(&mut frame).unwrap();
+        let n = if n == 5 {
+            n + host.read(&mut frame[n..]).unwrap()
+        } else {
+            n
+        };
+        let pid: i32 = std::str::from_utf8(&frame[5..n])
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(process::is_running(pid));
+        let start = Instant::now();
+        drop(host);
+        handler.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!process::is_running(pid));
+    }
+
+    #[test]
+    fn bad_requests_get_an_error_frame() {
+        for json in ["{", "{}", r#"{"cmd":[]}"#] {
+            let (mut host, _) = request(json, false);
+            let frames = read_frames(&mut host);
+            assert_eq!(frames[0].0, FRAME_ERROR, "{json}");
+            assert_eq!(exit_code(&frames), -1);
         }
     }
-    crate::helpers::setup_standard_env(&mut cmd);
 
-    if let Some(ref dir) = req.working_dir {
-        cmd.current_dir(dir);
+    #[test]
+    fn missing_command_exits_127() {
+        let (mut host, _) = request(r#"{"cmd":["/nonexistent"]}"#, false);
+        let frames = read_frames(&mut host);
+        assert_eq!(frames[0].0, FRAME_ERROR);
+        assert_eq!(exit_code(&frames), 127);
     }
 
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
+    #[test]
+    fn overloaded_server_refuses_commands() {
+        let (mut host, _) = request(r#"{"cmd":["true"]}"#, true);
+        assert_eq!(read_frames(&mut host)[0].0, FRAME_ERROR);
+    }
 
-    let writer = Arc::new(Mutex::new(file));
-
-    match cmd.spawn() {
-        Ok(mut child) => {
-            // PID 1's reaper owns waitpid(-1), so we can't reliably wait() on the
-            // child ourselves — it would race the reaper and get ECHILD. Instead
-            // read the real exit code the reaper publishes for this pid.
-            let pid = child.id() as i32;
-
-            // Drain stdout and stderr concurrently to avoid a pipe-buffer
-            // deadlock; both share the vsock fd via the mutex so frames never
-            // interleave.
-            let stderr = child.stderr.take();
-            let stderr_thread = stderr.map(|stderr| {
-                let w = Arc::clone(&writer);
-                std::thread::spawn(move || relay_stream(stderr, &w, FRAME_STDERR))
-            });
-
-            if let Some(stdout) = child.stdout.take() {
-                relay_stream(stdout, &writer, FRAME_STDOUT);
-            }
-
-            if let Some(handle) = stderr_thread {
-                if handle.join().is_err() {
-                    eprintln!("chvm-init: stderr relay thread panicked");
-                }
-            }
-
-            // Output pipes are closed, so the process has exited or is about to;
-            // wait for the reaper to publish its exit code.
-            let exit_code =
-                crate::signal::wait_exec_exit(pid, std::time::Duration::from_secs(10)).unwrap_or(1);
-            let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-            send_exit(&mut *w, exit_code);
+    /// The only test that may touch the global workload state.
+    #[test]
+    fn shutdown_is_acknowledged_and_terminates_the_workload() {
+        crate::process::tests::start_reaper();
+        let workload = std::thread::spawn(|| {
+            crate::signal::run_workload(Command::new("/bin/sleep").arg("30")).unwrap()
+        });
+        while !crate::signal::workload_started() {
+            std::thread::sleep(Duration::from_millis(5));
         }
-        Err(e) => {
-            let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-            send_error(&mut *w, &format!("failed to start: {e}"));
-            send_exit(&mut *w, -1);
-        }
+        // Honoured even when the server is overloaded.
+        let (mut host, handler) = request(r#"{"shutdown":true}"#, true);
+        assert_eq!(read_frames(&mut host), [(FRAME_SHUTDOWN_ACK, vec![])]);
+        assert_eq!(workload.join().unwrap(), 128 + libc::SIGTERM);
+        handler.join().unwrap();
     }
 }

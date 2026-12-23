@@ -1,82 +1,95 @@
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
-use std::sync::mpsc;
-
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
+
+use crate::process;
 
 static SHUTDOWN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// Registry that lets the single PID-1 reaper hand a reaped child's real exit
-/// code to a waiting exec handler. Without this, the reaper's `waitpid(-1)`
-/// steals the exec child before the handler can `wait()` it, so the handler
-/// gets ECHILD and reports a bogus exit code.
-struct ExecReaper {
-    inner: Mutex<HashMap<i32, i32>>, // pid -> exit code, once reaped
-    cv: Condvar,
-}
-
-fn exec_reaper() -> &'static ExecReaper {
-    static R: OnceLock<ExecReaper> = OnceLock::new();
-    R.get_or_init(|| ExecReaper {
-        inner: Mutex::new(HashMap::new()),
-        cv: Condvar::new(),
-    })
-}
-
-/// Record a reaped child's exit code and wake any waiter. Called by the reaper.
-fn publish_exec_exit(pid: i32, code: i32) {
-    let reaper = exec_reaper();
-    let mut map = reaper.inner.lock().unwrap_or_else(|e| e.into_inner());
-    // Bounded defensively: unwaited orphan reaps (rare in this guest) can't grow
-    // the map without limit.
-    if map.len() > 4096 {
-        map.clear();
-    }
-    map.insert(pid, code);
-    reaper.cv.notify_all();
-}
-
-/// Block until the reaper publishes `pid`'s exit code, or `timeout` elapses.
-/// Returns None on timeout (caller falls back to a default code).
-pub fn wait_exec_exit(pid: i32, timeout: Duration) -> Option<i32> {
-    let reaper = exec_reaper();
-    let mut map = reaper.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(code) = map.remove(&pid) {
-            return Some(code);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        let (guard, res) = reaper
-            .cv
-            .wait_timeout(map, remaining)
-            .unwrap_or_else(|e| e.into_inner());
-        map = guard;
-        if res.timed_out() {
-            if let Some(code) = map.remove(&pid) {
-                return Some(code);
-            }
-            return None;
-        }
-    }
-}
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SIGTERM_TIMEOUT: Duration = Duration::from_secs(3);
 const SIGKILL_TIMEOUT: Duration = Duration::from_secs(1);
 
-use crate::mycelium::MyceliumConfig;
+/// How long the workload may take to exit after a shutdown request. The host's
+/// own deadline for the VM to disappear must be longer than this plus
+/// SIGTERM_TIMEOUT and SIGKILL_TIMEOUT.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
-const MYCELIUM_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
-const MYCELIUM_SPAWN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
-const MYCELIUM_SPAWN_RETRIES: u32 = 5;
+/// The main workload, as seen by a shutdown request.
+struct Workload {
+    pid: Option<i32>,
+    shutdown_requested: bool,
+}
+
+fn workload() -> MutexGuard<'static, Workload> {
+    static WORKLOAD: Mutex<Workload> = Mutex::new(Workload {
+        pid: None,
+        shutdown_requested: false,
+    });
+    WORKLOAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run the main workload to completion and return its exit code.
+pub fn run_workload(cmd: &mut Command) -> std::io::Result<i32> {
+    let child = {
+        let mut workload = workload();
+        if workload.shutdown_requested {
+            drop(workload);
+            // The thread that took the request is powering off.
+            park();
+        }
+        let child = process::spawn(cmd, process::Kind::Normal)?;
+        workload.pid = Some(child.pid());
+        child
+    };
+    Ok(child.wait())
+}
+
+#[cfg(test)]
+pub fn workload_started() -> bool {
+    workload().pid.is_some()
+}
+
+/// Shut the VM down on behalf of the host: SIGTERM the workload, SIGKILL it if
+/// it outlives the grace period. The main thread then sees it exit and powers
+/// off as it always does, so the workload's real status is what gets recorded.
+pub fn shutdown_workload() {
+    let pid = {
+        let mut workload = workload();
+        if std::mem::replace(&mut workload.shutdown_requested, true) {
+            return;
+        }
+        workload.pid
+    };
+    let Some(pid) = pid else {
+        // Still booting; the workload never ran.
+        poweroff(128 + libc::SIGTERM);
+    };
+
+    process::signal_child(pid, libc::SIGTERM, false);
+    // A stopped process only acts on SIGTERM once it is continued.
+    process::signal_child(pid, libc::SIGCONT, false);
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    while process::is_running(pid) {
+        if Instant::now() >= deadline {
+            println!("[init] Workload ignored SIGTERM, killing it");
+            process::signal_child(pid, libc::SIGKILL, false);
+            return;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn park() -> ! {
+    loop {
+        unsafe { libc::pause() };
+    }
+}
 
 /// Block SIGCHLD on the calling thread. Must be called on the main thread
 /// before spawning any children so that SIGCHLD is inherited as blocked by
@@ -91,113 +104,60 @@ pub fn block_sigchld() {
     }
 }
 
-/// Reap zombie child processes using SIGCHLD.
-pub fn reap_zombies(
-    main_pid: i32,
-    main_exit_tx: mpsc::Sender<i32>,
-    mycelium: Option<(i32, std::process::Child, MyceliumConfig)>,
-) {
-    let (mut mycelium_pid, mut mycelium_child, mycelium_config) = match mycelium {
-        Some((pid, child, config)) => (Some(pid), Some(child), Some(config)),
-        None => (None, None, None),
-    };
-
-    // Pending restart: set when mycelium dies, cleared after respawn
-    let mut restart_after: Option<std::time::Instant> = None;
-    let mut spawn_attempts: u32 = 0;
-
-    let mut mask = nix::sys::signal::SigSet::empty();
-    mask.add(nix::sys::signal::Signal::SIGCHLD);
-
-    loop {
-        // Use sigtimedwait so we can wake up to handle pending restarts
-        let timeout = if restart_after.is_some() {
-            // Check every 500ms for restart deadline
-            libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 500_000_000,
-            }
-        } else {
-            // No pending restart — block indefinitely (large timeout)
-            libc::timespec {
-                tv_sec: 3600,
-                tv_nsec: 0,
-            }
-        };
-
-        unsafe {
-            libc::sigtimedwait(mask.as_ref(), std::ptr::null_mut(), &timeout);
-        }
-
-        // Reap all available children (there may be multiple)
-        loop {
-            let (raw_pid, exit_code) = match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG))
-            {
-                Ok(WaitStatus::Exited(pid, code)) => (pid.as_raw(), code),
-                Ok(WaitStatus::Signaled(pid, sig, _)) => (pid.as_raw(), 128 + sig as i32),
-                _ => break,
-            };
-
-            if raw_pid == main_pid {
-                let _ = main_exit_tx.send(exit_code);
-            } else if mycelium_pid == Some(raw_pid) {
-                eprintln!("[init] Mycelium (PID {raw_pid}) exited, scheduling restart...");
-                mycelium_child.take();
-                mycelium_pid = None;
-                restart_after = Some(std::time::Instant::now() + MYCELIUM_RESTART_DELAY);
-            } else {
-                // Hand the exit code to any exec handler waiting on this child,
-                // and also record it in case the wait races slightly behind.
-                publish_exec_exit(raw_pid, exit_code);
-            }
-        }
-
-        // Handle pending mycelium restart without blocking the reap loop
-        let ready = restart_after.is_some_and(|d| std::time::Instant::now() >= d);
-        if !ready {
-            continue;
-        }
-
-        let Some(ref config) = mycelium_config else {
-            restart_after = None;
-            continue;
-        };
-
-        spawn_attempts += 1;
-        if let Some((pid, child)) = crate::mycelium::spawn_mycelium(config) {
-            mycelium_pid = Some(pid);
-            mycelium_child = Some(child);
-            restart_after = None;
-            spawn_attempts = 0;
-        } else if spawn_attempts < MYCELIUM_SPAWN_RETRIES {
-            eprintln!(
-                "[init] Mycelium spawn attempt {spawn_attempts}/{MYCELIUM_SPAWN_RETRIES} failed, retrying..."
-            );
-            restart_after = Some(std::time::Instant::now() + MYCELIUM_SPAWN_RETRY_DELAY);
-        } else {
-            eprintln!(
-                "[init] Mycelium spawn failed after {MYCELIUM_SPAWN_RETRIES} attempts, giving up"
-            );
-            restart_after = None;
-            spawn_attempts = 0;
-        }
-    }
+thread_local! {
+    /// Set on threads the VM cannot live without.
+    static ESSENTIAL: Cell<bool> = const { Cell::new(false) };
+    /// Set on the thread that is powering off.
+    static POWERING_OFF: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Non-blocking reap of all zombie children. Returns true if no children remain.
-fn reap_all_children() -> bool {
-    loop {
-        match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::Exited(pid, code)) => {
-                publish_exec_exit(pid.as_raw(), code);
-            }
-            Ok(WaitStatus::Signaled(pid, sig, _)) => {
-                publish_exec_exit(pid.as_raw(), 128 + sig as i32);
-            }
-            Ok(WaitStatus::StillAlive) => return false,
-            Err(_) => return true,
-            _ => continue,
+/// Power off instead of leaving a dead VM behind when an essential thread
+/// panics. A panic on the main thread ends PID 1, on which the kernel panics
+/// and the VM hangs while still listed as running; without the reaper, no exit
+/// would ever be noticed. A panic elsewhere, such as in the handler of one
+/// session, ends only that thread.
+///
+/// The calling (main) thread is marked as essential.
+pub fn install_panic_hook() {
+    ESSENTIAL.set(true);
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        // Not eprintln, which panics itself if the console is gone.
+        let _ = writeln!(std::io::stderr(), "[init] Internal error: {info}");
+        if POWERING_OFF.get() {
+            kernel_poweroff();
         }
+        if ESSENTIAL.get() {
+            poweroff(EXIT_INIT_FAILED);
+        }
+    }));
+}
+
+/// Start a background thread. A failure is logged and costs only the function
+/// that the thread provides.
+pub fn spawn_thread(name: &str, body: impl FnOnce() + Send + 'static) -> bool {
+    let started = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(body)
+        .map_err(|e| eprintln!("[init] Warning: Failed to start {name} thread: {e}"));
+    started.is_ok()
+}
+
+/// Reap children for the lifetime of the VM. Runs on its own thread, started
+/// before anything that spawns processes.
+pub fn run_reaper() {
+    ESSENTIAL.set(true);
+    let mut mask = nix::sys::signal::SigSet::empty();
+    mask.add(Signal::SIGCHLD);
+    // SIGCHLD stays pending while blocked, so no wakeup is lost; the timeout
+    // is only a safety net.
+    let timeout = libc::timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
+    loop {
+        unsafe { libc::sigtimedwait(mask.as_ref(), std::ptr::null_mut(), &timeout) };
+        process::reap_available();
     }
 }
 
@@ -205,7 +165,7 @@ fn reap_all_children() -> bool {
 fn wait_for_children(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if reap_all_children() {
+        if process::reap_for_shutdown() {
             return true;
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -213,8 +173,11 @@ fn wait_for_children(timeout: Duration) -> bool {
     false
 }
 
-/// Send SIGTERM to all children, wait up to 3s, then SIGKILL stragglers.
+/// Kill interactive shells, send SIGTERM to everything else, wait up to 3s,
+/// then SIGKILL stragglers.
 fn terminate_all_children() {
+    process::close_for_shutdown();
+
     println!("[init] Sending SIGTERM to all child processes...");
     let _ = nix::sys::signal::kill(Pid::from_raw(-1), Signal::SIGTERM);
 
@@ -228,19 +191,24 @@ fn terminate_all_children() {
     wait_for_children(SIGKILL_TIMEOUT);
 }
 
-/// Power off the VM.
+/// Exit code reported when init itself fails before running the workload, as
+/// `docker run` does.
+pub const EXIT_INIT_FAILED: i32 = 125;
+
+/// End all processes, sync, report `exit_code` to the host and power off.
 pub fn poweroff(exit_code: i32) -> ! {
+    // kill(-1) below would take down the developer's session.
+    if cfg!(test) {
+        panic!("poweroff({exit_code}) called from a test");
+    }
+
     // Prevent multiple concurrent shutdowns
     // if another thread has already initiated shutdown, just wait indefinitely
     if SHUTDOWN_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-        loop {
-            unsafe {
-                libc::pause();
-            }
-        }
+        park();
     }
 
-    println!("[init] Powering off (exit code: {exit_code})...");
+    POWERING_OFF.set(true);
 
     // Terminate all child processes before unmounting
     terminate_all_children();
@@ -255,26 +223,49 @@ pub fn poweroff(exit_code: i32) -> ! {
         let _ = nix::mount::umount2(*path, nix::mount::MntFlags::MNT_DETACH);
     }
 
-    // Try ACPI poweroff
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/sys/power/state")
-    {
-        use std::io::Write;
-        println!("[init] Triggering ACPI poweroff...");
-        let _ = f.write_all(b"poweroff");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    // This line also ends whatever unfinished line a process left behind, so
+    // that the marker is on a line of its own.
+    println!("[init] Powering off (exit code: {exit_code})...");
+    announce_exit_code(exit_code);
+    // Nothing init prints reaches the console from here on.
+    kernel_poweroff()
+}
 
-    // Try sysrq poweroff
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/proc/sysrq-trigger")
-    {
-        use std::io::Write;
-        println!("[init] Triggering sysrq poweroff...");
-        let _ = f.write_all(b"o");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+/// The line that tells the host how the workload ended.
+/// NOTE: Keep in sync with parse_exit_code in chvm-lib/src/console/mod.rs
+fn exit_marker(exit_code: i32) -> String {
+    format!("CHVM_EXIT_CODE={}\n", exit_code & 0xff)
+}
+
+/// Write the exit marker as init's last console output, wait until the host
+/// has it, then send stdout and stderr to /dev/null.
+fn announce_exit_code(exit_code: i32) {
+    use std::io::Write;
+
+    // Keeps other init threads from writing in between.
+    let mut stdout = std::io::stdout().lock();
+    let _stderr = std::io::stderr().lock();
+    unsafe {
+        // SYSLOG_ACTION_CONSOLE_LEVEL: only emergencies, so that a kernel
+        // message cannot land in the middle of the line.
+        libc::klogctl(8, std::ptr::null_mut(), 1);
+    }
+    let _ = stdout.write_all(exit_marker(exit_code).as_bytes());
+    let _ = stdout.flush();
+    unsafe {
+        libc::tcdrain(libc::STDOUT_FILENO);
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if null >= 0 {
+            libc::dup2(null, libc::STDOUT_FILENO);
+            libc::dup2(null, libc::STDERR_FILENO);
+        }
+    }
+}
+
+fn kernel_poweroff() -> ! {
+    // Sysrq first; it needs /proc and a kernel with CONFIG_MAGIC_SYSRQ
+    if std::fs::write("/proc/sysrq-trigger", b"o").is_ok() {
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     // Unmount remaining
@@ -282,19 +273,10 @@ pub fn poweroff(exit_code: i32) -> ! {
         let _ = nix::mount::umount2(*path, nix::mount::MntFlags::MNT_DETACH);
     }
 
-    // Reboot syscall with POWER_OFF
-    println!("[init] Triggering reboot syscall poweroff...");
     unsafe {
         libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
     }
-
-    // Should not reach here
-    println!("[init] Power off failed, halting...");
-    loop {
-        unsafe {
-            libc::pause();
-        }
-    }
+    park()
 }
 
 #[cfg(test)]
@@ -303,46 +285,11 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
-    /// Fork a child that exits immediately, then verify reap_all_children() collects it.
     #[test]
-    fn test_reap_all_children_reaps_exited_child() {
-        match unsafe { libc::fork() } {
-            0 => {
-                // Child: exit immediately
-                unsafe { libc::_exit(42) };
-            }
-            pid if pid > 0 => {
-                // Parent: give child time to exit and become a zombie
-                std::thread::sleep(Duration::from_millis(100));
-                reap_all_children();
-                // After reaping, waitpid for that specific pid should fail (already reaped)
-                let result = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG));
-                assert!(result.is_err(), "child should already be reaped");
-            }
-            _ => panic!("fork failed"),
-        }
-    }
-
-    /// Fork a child that sleeps, kill it with SIGKILL, then verify reap_all_children() collects it.
-    #[test]
-    fn test_reap_all_children_reaps_signaled_child() {
-        match unsafe { libc::fork() } {
-            0 => {
-                // Child: sleep forever
-                loop {
-                    unsafe { libc::pause() };
-                }
-            }
-            pid if pid > 0 => {
-                // Parent: kill the child, then reap
-                let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
-                std::thread::sleep(Duration::from_millis(100));
-                reap_all_children();
-                let result = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG));
-                assert!(result.is_err(), "child should already be reaped");
-            }
-            _ => panic!("fork failed"),
-        }
+    fn exit_marker_is_one_line_with_a_byte_sized_code() {
+        assert_eq!(exit_marker(0), "CHVM_EXIT_CODE=0\n");
+        assert_eq!(exit_marker(143), "CHVM_EXIT_CODE=143\n");
+        assert_eq!(exit_marker(-1), "CHVM_EXIT_CODE=255\n");
     }
 
     /// Only one thread should win the shutdown guard.
