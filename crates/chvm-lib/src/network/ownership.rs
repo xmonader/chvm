@@ -145,7 +145,7 @@ mod tests {
             tap_device: Some("tap-01234567".into()),
             bridge: Some("chvm0".into()),
             ip_address: Some("192.168.200.2/24".into()),
-            iptables_rules: port_forward_rules(VM, "192.168.200.2/24", &forwards)
+            iptables_rules: port_forward_rules(VM, "chvm0", "192.168.200.2/24", &forwards)
                 .iter()
                 .map(|r| r.delete_command().to_string())
                 .collect(),
@@ -178,9 +178,12 @@ mod tests {
         });
         let remaining = outcome.remaining.clone().unwrap();
         assert_eq!(remaining.tap_device, own.tap_device);
-        assert_eq!(remaining.iptables_rules.len(), 1);
-        assert!(remaining.iptables_rules[0].contains("OUTPUT"));
-        assert_eq!(outcome.failures.len(), 2);
+        assert_eq!(remaining.iptables_rules.len(), 2);
+        assert!(remaining
+            .iptables_rules
+            .iter()
+            .all(|r| r.contains("OUTPUT")));
+        assert_eq!(outcome.failures.len(), 3);
         assert!(outcome.into_result().is_err());
     }
 

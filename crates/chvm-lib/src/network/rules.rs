@@ -230,33 +230,62 @@ pub fn loopback_guard_rules() -> Vec<Rule> {
         .collect()
 }
 
-/// All rules publishing `forwards` of one VM.
-pub fn port_forward_rules(vm_id: &str, vm_ip: &str, forwards: &[PortForward]) -> Vec<Rule> {
+/// All rules publishing `forwards` of one VM behind `bridge`.
+pub fn port_forward_rules(
+    vm_id: &str,
+    bridge: &str,
+    vm_ip: &str,
+    forwards: &[PortForward],
+) -> Vec<Rule> {
     let ip = bare_ip(vm_ip);
-    let tag = vm_tag(vm_id);
+    let comment = format!("-m comment --comment {}", vm_tag(vm_id));
     let mut rules = Vec::new();
     for pf in forwards {
         let (proto, host, guest) = (protocol_of(pf), pf.host_port, pf.guest_port);
-        let comment = format!("-m comment --comment {tag}");
+        let dnat = format!("{comment} -j DNAT --to-destination {ip}:{guest}");
+        let to_guest = format!("-p {proto} -d {ip} -o {bridge} --dport {guest}");
+
+        // From other machines and guests: only traffic addressed to this host,
+        // not connections to the same port elsewhere that are routed through.
         rules.push(Rule::iptables(
             "nat",
             "PREROUTING",
             Placement::Insert(1),
-            &format!("-p {proto} --dport {host} {comment} -j DNAT --to-destination {ip}:{guest}"),
+            &format!("-p {proto} --dport {host} -m addrtype --dst-type LOCAL {dnat}"),
         ));
+        // From the host via one of its own addresses. The rest of 127/8 is
+        // left out: resolvers listen on 127.0.0.53:53, for example.
         rules.push(Rule::iptables(
             "nat",
             "OUTPUT",
             Placement::Append,
             &format!(
-                "-p {proto} -d 127.0.0.1 --dport {host} {comment} -j DNAT --to-destination {ip}:{guest}"
+                "-p {proto} ! -d 127.0.0.0/8 --dport {host} -m addrtype --dst-type LOCAL {dnat}"
             ),
+        ));
+        rules.push(Rule::iptables(
+            "nat",
+            "OUTPUT",
+            Placement::Append,
+            &format!("-p {proto} -d 127.0.0.1 --dport {host} {dnat}"),
+        ));
+        // Masquerade only sources the guest could not reply to: 127.0.0.1, and
+        // other guests, whose replies would bypass the host and its NAT. All
+        // other clients keep their address.
+        rules.push(Rule::iptables(
+            "nat",
+            "POSTROUTING",
+            Placement::Append,
+            &format!("{to_guest} -s 127.0.0.0/8 {comment} -j MASQUERADE"),
         ));
         rules.push(Rule::iptables(
             "nat",
             "POSTROUTING",
             Placement::Append,
-            &format!("-p {proto} -d {ip} --dport {guest} {comment} -j MASQUERADE"),
+            &format!(
+                "{to_guest} -s {} -m conntrack --ctstate DNAT {comment} -j MASQUERADE",
+                super::bridge::DEFAULT_SUBNET
+            ),
         ));
     }
     rules
@@ -437,6 +466,7 @@ mod tests {
     fn all_vm_rules() -> Vec<Rule> {
         port_forward_rules(
             VM,
+            "chvm0",
             "192.168.200.2/24",
             &[forward(8080, 80, "tcp"), forward(5353, 53, "udp")],
         )
@@ -455,6 +485,32 @@ mod tests {
             add[op] = "-C".into();
             assert_eq!(add, rule.check_command().args);
         }
+    }
+
+    #[test]
+    fn published_ports_only_capture_traffic_to_this_host() {
+        let dnat: Vec<String> = all_vm_rules()
+            .iter()
+            .map(|r| r.add_command().to_string())
+            .filter(|c| c.contains("DNAT --to"))
+            .collect();
+        assert_eq!(dnat.len(), 6);
+        assert!(dnat
+            .iter()
+            .all(|c| c.contains("--dst-type LOCAL") || c.contains("-d 127.0.0.1 ")));
+    }
+
+    #[test]
+    fn only_loopback_and_guest_clients_are_masqueraded() {
+        let sources: BTreeSet<String> = all_vm_rules()
+            .iter()
+            .filter(|r| value_of(&r.spec, "-j") == Some("MASQUERADE"))
+            .map(|r| value_of(&r.spec, "-s").unwrap().to_string())
+            .collect();
+        assert_eq!(
+            sources.into_iter().collect::<Vec<_>>(),
+            ["127.0.0.0/8", "192.168.200.0/24"]
+        );
     }
 
     #[test]

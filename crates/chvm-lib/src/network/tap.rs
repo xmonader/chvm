@@ -98,7 +98,12 @@ fn install(
         bridge::enable_localhost_forwarding(bridge_name)?;
     }
 
-    for rule in port_forward_rules(&config.vm_id, &ip_address, &config.port_forwards) {
+    for rule in port_forward_rules(
+        &config.vm_id,
+        bridge_name,
+        &ip_address,
+        &config.port_forwards,
+    ) {
         exec::add_rule(&rule)?;
         ownership
             .iptables_rules
