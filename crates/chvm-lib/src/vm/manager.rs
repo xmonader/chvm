@@ -10,7 +10,7 @@ use crate::utils::FileLock;
 use crate::error::{ChvmError, Result};
 use crate::hypervisor;
 use crate::network::mycelium::resolve_default_peers;
-use crate::network::{self, NetworkBackend, SetupConfig};
+use crate::network::{self, NetworkBackend, SetupConfig, SetupOptions};
 use crate::oci;
 use crate::paths::Paths;
 use crate::storage::{self, PrepareConfig, StorageBackend, StorageResult};
@@ -192,10 +192,8 @@ impl VmManager {
     /// Clean up after a VM whose VMM is gone and persist how it ended. The
     /// caller holds the op lock and has just loaded `state`.
     async fn record_exit(&mut self, state: &mut RuntimeState) -> Result<()> {
-        if state.vm_config.network.mode != NetworkMode::None {
-            if let Err(e) = self.teardown_network(state).await {
-                warn!(vm_id = %state.id, error = %e, "Failed to teardown network for dead VM");
-            }
+        if let Err(e) = self.teardown_network(state, true).await {
+            warn!(vm_id = %state.id, error = %e, "Failed to teardown network for dead VM");
         }
         self.cleanup_storage(state);
         self.cleanup_runtime_artifacts(&self.paths.vm_dir(&state.id));
@@ -271,6 +269,8 @@ impl VmManager {
             ));
         }
 
+        network::validate_port_forwards(&opts.port_forwards)?;
+
         let vm_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
 
@@ -339,15 +339,31 @@ impl VmManager {
 
         info!(vm_id = %state.id, "Starting VM");
 
+        let vm_dir = self.paths.vm_dir(&state.id);
+        if let Err(e) = self.launch(&mut state, &vm_dir).await {
+            self.fail_start(&mut state, &vm_dir, &e).await;
+            return Err(e);
+        }
+
+        info!(vm_id = %state.id, pid = state.vmm_pid, "VM started");
+        Ok(())
+    }
+
+    /// Prepare storage and network, launch the hypervisor and persist the VM as
+    /// running. On error the caller releases whatever `state` says was taken.
+    async fn launch(&mut self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
+        // What an earlier run could not remove. Its record must not be
+        // overwritten by that of the new network.
+        self.teardown_network(state, false).await?;
+
         // Rebuild the runtime kernel cmdline from the pristine base so repeated
         // start/stop cycles don't accumulate stale/duplicate chvm.* parameters.
         strip_runtime_cmdline_params(&mut state.vm_config.kernel.cmdline);
 
-        let vm_dir = self.paths.vm_dir(&state.id);
-        self.cleanup_runtime_artifacts(&vm_dir);
+        self.cleanup_runtime_artifacts(vm_dir);
 
         // Prepare storage
-        let storage_result = self.prepare_storage(&state, &vm_dir).await?;
+        let storage_result = self.prepare_storage(state, vm_dir).await?;
         state.storage_state = Some(StorageState {
             virtiofs_socket: storage_result.socket_path.clone(),
             virtiofs_pid: storage_result.virtiofs_pid,
@@ -366,54 +382,41 @@ impl VmManager {
             state.vm_config.rootfs.block_format = None;
         }
 
-        // Setup network. A VM the user asked to be networked must not silently
-        // boot without it — fail the start and tear down partial resources.
-        if state.vm_config.network.mode != NetworkMode::None {
-            if let Err(e) = self.setup_network(&mut state, &vm_dir).await {
-                let _ = self.teardown_network(&state).await;
-                self.cleanup_failed_start(&state, &vm_dir).await;
-                return Err(e);
-            }
-        }
+        // A VM the user asked to be networked must not silently boot without.
+        self.setup_network(state, vm_dir).await?;
 
         // Prepare virtiofs for volume mounts
-        if let Err(e) = self.prepare_volume_mounts(&mut state, &vm_dir).await {
-            self.cleanup_failed_start(&state, &vm_dir).await;
-            return Err(e);
-        }
+        self.prepare_volume_mounts(state, vm_dir).await?;
 
-        // Launch Cloud Hypervisor process
-        let pid = match hypervisor::process::launch(&state.vm_config, &vm_dir).await {
-            Ok(pid) => pid,
-            Err(e) => {
-                self.cleanup_failed_start(&state, &vm_dir).await;
-                if state.status != VmState::Failed {
-                    // Created/Stopped -> Failed; a VM already marked Failed
-                    // stays Failed (no self-transition edge exists).
-                    self.transition(&mut state, VmState::Failed, "vmm launch failed");
-                }
-                state.stopped_at = Some(Utc::now());
-                state.vmm_pid = 0;
-                state.network_state = None;
-                state.vm_config.network.tap_device = None;
-                state.vm_config.network.ip_address = None;
-                state.vm_config.network.gateway = None;
-                self.state_store.save(&state)?;
-                return Err(e);
-            }
-        };
+        state.vmm_pid = hypervisor::process::launch(&state.vm_config, vm_dir).await?;
 
         // A completed start cancels any stop request recorded by an earlier
         // stop that never finished (e.g. chvm crashed mid-stop).
         state.stop_requested = false;
-        self.transition(&mut state, VmState::Running, "started");
+        self.transition(state, VmState::Running, "started");
         state.started_at = Some(Utc::now());
-        state.vmm_pid = pid;
+        self.state_store.save(state)
+    }
 
-        self.state_store.save(&state)?;
-        info!(vm_id = %state.id, pid = pid, "VM started");
+    /// Undo a start that failed at any point and persist the outcome.
+    async fn fail_start(&mut self, state: &mut RuntimeState, vm_dir: &Path, error: &ChvmError) {
+        if let Err(e) = self.teardown_network(state, false).await {
+            warn!(vm_id = %state.id, error = %e, "Failed to teardown network after start failure");
+        }
+        self.cleanup_storage(state);
+        self.cleanup_runtime_artifacts(vm_dir);
 
-        Ok(())
+        // A VM already marked Failed stays so (there is no self-transition).
+        if state.status != VmState::Failed {
+            let error = error.to_string();
+            let reason = format!("start failed: {}", error.lines().next().unwrap_or_default());
+            self.transition(state, VmState::Failed, &reason);
+        }
+        state.stopped_at = Some(Utc::now());
+        state.vmm_pid = 0;
+        if let Err(e) = self.state_store.save(state) {
+            warn!(vm_id = %state.id, error = %e, "Failed to persist the failed start");
+        }
     }
 
     /// Stop a running VM.
@@ -475,10 +478,8 @@ impl VmManager {
         .await;
 
         // Cleanup network
-        if state.vm_config.network.mode != NetworkMode::None {
-            if let Err(e) = self.teardown_network(state).await {
-                warn!(error = %e, "Failed to teardown network");
-            }
+        if let Err(e) = self.teardown_network(state, true).await {
+            warn!(error = %e, "Failed to teardown network");
         }
 
         // Remove stale runtime sockets so a subsequent start doesn't get EADDRINUSE
@@ -522,11 +523,14 @@ impl VmManager {
             self.stop_running(&mut state).await?;
         }
 
-        // Always teardown network (idempotent — safe even if already torn down by stop())
-        if state.vm_config.network.mode != NetworkMode::None {
-            if let Err(e) = self.teardown_network(&state).await {
-                warn!(error = %e, "Failed to teardown network during remove");
-            }
+        // The state is the only record of what is still to be removed, so it
+        // must outlive a failure.
+        if let Err(e) = self.teardown_network(&mut state, false).await {
+            self.state_store.save(&state)?;
+            return Err(ChvmError::NetworkError(format!(
+                "VM {} was not removed, its network could not be: {e}",
+                state.id
+            )));
         }
 
         info!(vm_id = %state.id, "Removing VM");
@@ -967,9 +971,13 @@ impl VmManager {
     }
 
     async fn setup_network(&mut self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
+        if state.vm_config.network.mode == NetworkMode::None {
+            return Ok(());
+        }
         let _network_lock = FileLock::exclusive(&self.paths.vms.join(".network-allocation"))?;
         self.state_store.reload()?;
         self.state_store.ensure_all_readable()?;
+        self.check_port_conflicts(state)?;
 
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
@@ -998,9 +1006,10 @@ impl VmManager {
         };
 
         let result = backend
-            .setup(&config)
+            .setup_with(&config, &SetupOptions::default())
             .await
-            .map_err(|e| ChvmError::NetworkError(e.to_string()))?;
+            .map_err(|e| ChvmError::NetworkError(format!("{e:#}")))?;
+        state.network_ownership = Some(result.ownership.clone());
 
         state.network_state = Some(NetworkState {
             tap_device: result.tap_device.clone(),
@@ -1050,7 +1059,7 @@ impl VmManager {
                 .push_str(&format!(" chvm.mycelium_peer={}", peers_str));
         }
 
-        // Persist the reserved IP before releasing the allocation lock so concurrent
+        // Persist the ownership record and the reserved IP before releasing the allocation lock so concurrent
         // starts cannot pick the same address.
         self.state_store.save(state)?;
 
@@ -1136,26 +1145,46 @@ impl VmManager {
             .flatten()
     }
 
-    async fn teardown_network(&self, state: &RuntimeState) -> Result<()> {
+    /// Remove the VM's host network resources and the address from its state.
+    /// The caller persists `state`, which afterwards describes exactly what
+    /// could not be removed.
+    ///
+    /// `was_running`: the VM ran until now, so the address in its state is
+    /// certainly still its own. Otherwise another VM may have it by now.
+    async fn teardown_network(&self, state: &mut RuntimeState, was_running: bool) -> Result<()> {
+        if let Some(ownership) = &state.network_ownership {
+            let outcome = network::teardown_owned(&state.id, ownership);
+            state.network_ownership = outcome.remaining.clone();
+            forget_address(state);
+            return outcome
+                .into_result()
+                .map_err(|e| ChvmError::NetworkError(format!("{e:#}")));
+        }
+
+        // Started by a chvm that kept no record.
+        if !was_running && state.network_state.is_none() {
+            return Ok(());
+        }
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
             NetworkMode::Mycelium => Box::new(network::mycelium::MyceliumNetwork),
             NetworkMode::None => return Ok(()),
         };
-
         let teardown_config = network::TeardownConfig {
             vm_id: state.id.clone(),
             ip_address: state
                 .network_state
                 .as_ref()
+                .filter(|_| was_running)
                 .and_then(|ns| ns.ip_address.clone()),
             port_forwards: state.vm_config.network.port_forwards.clone(),
         };
-
         backend
             .teardown(&teardown_config)
             .await
-            .map_err(|e| ChvmError::NetworkError(e.to_string()))
+            .map_err(|e| ChvmError::NetworkError(format!("{e:#}")))?;
+        forget_address(state);
+        Ok(())
     }
 
     async fn prepare_volume_mounts(&self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
@@ -1245,16 +1274,6 @@ impl VmManager {
         }
     }
 
-    async fn cleanup_failed_start(&self, state: &RuntimeState, vm_dir: &Path) {
-        if state.network_state.is_some() {
-            if let Err(e) = self.teardown_network(state).await {
-                warn!(vm_id = %state.id, error = %e, "Failed to teardown network after start failure");
-            }
-        }
-        self.cleanup_storage(state);
-        self.cleanup_runtime_artifacts(vm_dir);
-    }
-
     fn cleanup_runtime_artifacts(&self, vm_dir: &Path) {
         for socket_name in ["api.sock", "vsock.sock"] {
             let socket_path = vm_dir.join(socket_name);
@@ -1268,7 +1287,12 @@ impl VmManager {
 
     fn allocate_bridge_ip(&self, state: &RuntimeState) -> Result<String> {
         let used_octets = self.used_bridge_octets(&state.id);
-        let preferred_octet = bridge_ip_octet(state);
+        let preferred_octet = state
+            .vm_config
+            .network
+            .ip_address
+            .as_deref()
+            .and_then(parse_bridge_ip_octet);
 
         if let Some(octet) = preferred_octet {
             if !used_octets.contains(&octet) {
@@ -1302,10 +1326,28 @@ impl VmManager {
             .list()
             .into_iter()
             .filter(|state| state.id != exclude_vm_id)
-            .filter(|state| matches!(state.status, VmState::Created | VmState::Running))
-            .filter_map(bridge_ip_octet)
+            .filter_map(reserved_octet)
             .chain(std::iter::once(1))
             .collect()
+    }
+
+    /// Refuse host ports another VM publishes. The caller holds the network
+    /// allocation lock and has reloaded all states.
+    fn check_port_conflicts(&self, state: &RuntimeState) -> Result<()> {
+        let others = self
+            .state_store
+            .list()
+            .into_iter()
+            .filter(|s| s.id != state.id)
+            .filter(|s| s.status == VmState::Running || s.network_ownership.is_some())
+            .map(|s| (s.name.as_str(), &s.vm_config.network.port_forwards[..]));
+        let conflicts =
+            network::find_port_conflicts(&state.vm_config.network.port_forwards, others);
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = conflicts.iter().map(ToString::to_string).collect();
+        Err(ChvmError::NetworkError(list.join("; ")))
     }
 }
 
@@ -1342,12 +1384,26 @@ fn project_exit(state: &mut RuntimeState) {
     }
 }
 
-fn bridge_ip_octet(state: &RuntimeState) -> Option<u16> {
+/// Drop the address from the state of a VM that no longer uses it, so that
+/// nothing acts on it once it belongs to another VM.
+fn forget_address(state: &mut RuntimeState) {
+    state.network_state = None;
+    state.vm_config.network.tap_device = None;
+    state.vm_config.network.ip_address = None;
+    state.vm_config.network.gateway = None;
+}
+
+/// The address a VM holds, whatever its status: a stopped VM that is just being
+/// started has one, and so has one whose rules could not be removed.
+fn reserved_octet(state: &RuntimeState) -> Option<u16> {
     state
-        .network_state
+        .network_ownership
         .as_ref()
-        .and_then(|ns| ns.ip_address.as_deref())
-        .or(state.vm_config.network.ip_address.as_deref())
+        .and_then(|own| own.ip_address.as_deref())
+        .or(state
+            .network_state
+            .as_ref()
+            .and_then(|ns| ns.ip_address.as_deref()))
         .and_then(parse_bridge_ip_octet)
 }
 
@@ -2196,7 +2252,7 @@ mod tests {
 
         let mut state = make_state("vm1", "vm1");
         state.status = VmState::Stopped;
-        assert!(!manager.transition(&mut state, VmState::Failed, "nope"));
+        assert!(!manager.transition(&mut state, VmState::Created, "nope"));
 
         assert_eq!(state.status, VmState::Stopped);
         assert!(state.transitions.is_empty());
@@ -2645,6 +2701,106 @@ mod tests {
         manager.stop("b").await.unwrap();
         assert!(seen.await.unwrap());
         reaper.join().unwrap().unwrap();
+    }
+
+    /// A record `teardown_owned` refuses without touching the host, because the
+    /// device is not named after the VM.
+    fn stuck_ownership(ip: &str) -> NetworkOwnership {
+        NetworkOwnership {
+            tap_device: Some("tap-other".into()),
+            ip_address: Some(ip.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_vm_being_restarted_holds_its_address() {
+        let (_tmp, mut manager, _) = creatable();
+        let mut candidate = make_state("candidate", "candidate");
+        candidate.vm_config.network.mode = NetworkMode::Tap;
+        for (id, status, octet) in [
+            ("vm-a", VmState::Stopped, 2),
+            ("vm-b", VmState::Failed, 3),
+            ("vm-c", VmState::Running, 4),
+        ] {
+            let mut state = make_state(id, id);
+            state.status = status;
+            state.network_ownership = Some(stuck_ownership(&format!("192.168.200.{octet}/24")));
+            manager.state_store.create(&state).unwrap();
+        }
+        assert_eq!(
+            manager.allocate_bridge_ip(&candidate).unwrap(),
+            "192.168.200.5/24"
+        );
+    }
+
+    #[test]
+    fn a_published_port_of_an_active_vm_is_refused() {
+        let (_tmp, mut manager, _) = creatable();
+        let mut web = make_state("vm-a", "web");
+        web.vm_config.network.port_forwards = vec!["8080:80".parse().unwrap()];
+        manager.state_store.create(&web).unwrap();
+        let mut other = make_state("vm-b", "other");
+        other.vm_config.network.port_forwards = vec!["8080:8000".parse().unwrap()];
+
+        manager.check_port_conflicts(&other).unwrap();
+        web.status = VmState::Running;
+        manager.state_store.save(&web).unwrap();
+        let err = manager.check_port_conflicts(&other).unwrap_err();
+        assert!(err.to_string().contains("published by VM web"), "{err}");
+        manager.check_port_conflicts(&web).unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_port_forwards() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.port_forwards = vec!["80:80".parse().unwrap(), "80:81".parse().unwrap()];
+        let err = manager.create(opts).await.unwrap_err();
+        assert!(err.to_string().contains("published twice"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn remove_keeps_a_vm_whose_network_is_still_there() {
+        let (_tmp, mut manager, _) = creatable();
+        let mut state = make_state("vm-a", "a");
+        state.status = VmState::Stopped;
+        state.network_ownership = Some(stuck_ownership("192.168.200.2/24"));
+        manager.state_store.create(&state).unwrap();
+
+        let err = manager.remove("a", true).await.unwrap_err();
+        assert!(err.to_string().contains("was not removed"), "{err}");
+        let state = manager.state_store.load_state("vm-a").unwrap();
+        assert_eq!(
+            state.network_ownership.unwrap().tap_device.as_deref(),
+            Some("tap-other")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_failed_start_is_recorded() {
+        let (_tmp, mut manager, opts) = creatable();
+        let created = manager.create(opts).await.unwrap();
+
+        // The network of an earlier run cannot be removed.
+        let mut state = created.clone();
+        state.status = VmState::Stopped;
+        state.network_ownership = Some(stuck_ownership("192.168.200.2/24"));
+        manager.state_store.save(&state).unwrap();
+        manager.start("vm").await.unwrap_err();
+        let failed = manager.state_store.load_state(&created.id).unwrap();
+        assert_eq!(failed.status, VmState::Failed);
+        assert!(failed.network_ownership.is_some());
+        let reason = &failed.transitions.last().unwrap().reason;
+        assert!(reason.contains("not this VM's TAP device"), "{reason}");
+
+        // Storage: the root filesystem has vanished.
+        let mut state = created.clone();
+        state.image_ref = "local:/nonexistent".into();
+        manager.state_store.save(&state).unwrap();
+        manager.start("vm").await.unwrap_err();
+        let failed = manager.state_store.load_state(&created.id).unwrap();
+        assert_eq!(failed.status, VmState::Failed);
+        assert!(failed.storage_state.is_none());
     }
 
     #[test]
