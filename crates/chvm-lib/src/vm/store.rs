@@ -1,0 +1,420 @@
+//! VM state on disk.
+//!
+//! ```text
+//! vms/<id>/state.json      the VM
+//! vms/.locks/<id>.lock     held for a whole lifecycle operation (op_lock)
+//! vms/.locks/state-<id>.lock   held while state.json is written or removed
+//! vms/.global.lock         held while a VM is created or an image is removed
+//! vms/.trash-<id>/         a VM being deleted
+//! ```
+//!
+//! Locks live outside the VM's directory, so taking one can neither bring a
+//! removed VM back nor get in the way of deleting it. Readers take none:
+//! `state.json` is only ever replaced atomically.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use tracing::{debug, warn};
+
+use crate::error::{ChvmError, Result};
+use crate::utils::{atomic_write, FileLock};
+use crate::vm::fsm;
+use crate::vm::state::{RuntimeState, VmState};
+
+const TRASH_PREFIX: &str = ".trash-";
+
+/// StateStore manages VM state persistence on disk.
+pub struct StateStore {
+    state_dir: PathBuf,
+    states: HashMap<String, RuntimeState>,
+    unreadable: BTreeMap<String, String>,
+}
+
+impl StateStore {
+    pub fn new(state_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(state_dir)?;
+        let mut store = Self {
+            state_dir: state_dir.to_path_buf(),
+            states: HashMap::new(),
+            unreadable: BTreeMap::new(),
+        };
+        store.load_all()?;
+        Ok(store)
+    }
+
+    fn state_path(&self, vm_id: &str) -> PathBuf {
+        self.vm_dir(vm_id).join("state.json")
+    }
+
+    fn vm_dir(&self, vm_id: &str) -> PathBuf {
+        self.state_dir.join(vm_id)
+    }
+
+    fn load_all(&mut self) -> Result<()> {
+        let entries = match std::fs::read_dir(&self.state_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let vm_id = entry.file_name().to_string_lossy().to_string();
+            // Locks and trash, not VMs.
+            if vm_id.starts_with('.') {
+                continue;
+            }
+            match self.load_state(&vm_id) {
+                Ok(state) => {
+                    self.states.insert(vm_id, state);
+                }
+                // Removed just now, or left empty by an older chvm.
+                Err(ChvmError::VmNotFound(_)) => debug!(vm_id = %vm_id, "No state in VM directory"),
+                Err(e) => {
+                    warn!(vm_id = %vm_id, error = %e, "Cannot read VM state");
+                    self.unreadable.insert(vm_id, e.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// VMs whose state exists but cannot be read, with the reason.
+    pub fn unreadable(&self) -> &BTreeMap<String, String> {
+        &self.unreadable
+    }
+
+    /// Fail unless every VM is known. For decisions that would be wrong if a
+    /// VM were overlooked, such as whether a name or an address is free.
+    pub fn ensure_all_readable(&self) -> Result<()> {
+        match self.unreadable.first_key_value() {
+            None => Ok(()),
+            Some((vm_id, reason)) => Err(unreadable_error(&self.state_path(vm_id), vm_id, reason)),
+        }
+    }
+
+    fn locks_dir(&self) -> Result<PathBuf> {
+        let dir = self.state_dir.join(".locks");
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Acquire an exclusive lock covering a whole lifecycle operation (start,
+    /// stop, remove) on a single VM.
+    /// Must stay the same file as in `network::gc::try_vm_op_lock`.
+    pub fn op_lock(&self, vm_id: &str) -> Result<FileLock> {
+        Ok(FileLock::exclusive(&self.locks_dir()?.join(vm_id))?)
+    }
+
+    /// Serializes writing and deleting one VM's state file.
+    fn state_lock(&self, vm_id: &str) -> Result<FileLock> {
+        let path = self.locks_dir()?.join(format!("state-{vm_id}"));
+        Ok(FileLock::exclusive(&path)?)
+    }
+
+    /// Acquire the global creation lock, serializing the name/ID uniqueness
+    /// check with the subsequent save so concurrent creates can't collide.
+    pub fn global_lock(&self) -> Result<FileLock> {
+        std::fs::create_dir_all(&self.state_dir)?;
+        Ok(FileLock::exclusive(&self.state_dir.join(".global"))?)
+    }
+
+    pub(super) fn load_state(&self, vm_id: &str) -> Result<RuntimeState> {
+        let data = match std::fs::read(self.state_path(vm_id)) {
+            Ok(data) => data,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(ChvmError::VmNotFound(vm_id.to_string()))
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut state: RuntimeState = serde_json::from_slice(&data)?;
+        // A pre-v2 file loads with schema_version 1; upgrade in memory here
+        // and let the next save persist the new version.
+        state.backfill_schema_version();
+        Ok(state)
+    }
+
+    /// Store a new VM. Fails if its directory exists.
+    pub fn create(&mut self, state: &RuntimeState) -> Result<()> {
+        let _lock = self.state_lock(&state.id)?;
+        let vm_dir = self.vm_dir(&state.id);
+        std::fs::create_dir(&vm_dir).map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => ChvmError::VmAlreadyExists(state.id.clone()),
+            _ => e.into(),
+        })?;
+        if let Err(e) = self.write(state) {
+            let _ = std::fs::remove_dir_all(&vm_dir);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Update an existing VM. Fails with `VmNotFound` if it has been removed.
+    pub fn save(&mut self, state: &RuntimeState) -> Result<()> {
+        let _lock = self.state_lock(&state.id)?;
+        if !self.state_path(&state.id).try_exists()? {
+            self.states.remove(&state.id);
+            return Err(ChvmError::VmNotFound(state.id.clone()));
+        }
+        self.write(state)
+    }
+
+    fn write(&mut self, state: &RuntimeState) -> Result<()> {
+        let data = serde_json::to_string_pretty(state)?;
+        atomic_write(&self.state_path(&state.id), data.as_bytes())?;
+        // Keep the VM dir owned by the invoking user (under sudo/doas) so
+        // non-root inspection commands aren't locked out.
+        crate::paths::chown_tree_to_invoker(&self.vm_dir(&state.id));
+        self.states.insert(state.id.clone(), state.clone());
+        Ok(())
+    }
+
+    pub fn reload(&mut self) -> Result<()> {
+        self.states.clear();
+        self.unreadable.clear();
+        self.load_all()
+    }
+
+    /// Load one VM afresh; `None` if it does not exist (any more).
+    pub fn reload_vm(&mut self, vm_id: &str) -> Result<Option<RuntimeState>> {
+        match self.load_state(vm_id) {
+            Ok(state) => {
+                self.states.insert(vm_id.to_string(), state.clone());
+                Ok(Some(state))
+            }
+            Err(ChvmError::VmNotFound(_)) => {
+                self.states.remove(vm_id);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn get(&self, vm_id: &str) -> Result<&RuntimeState> {
+        self.states
+            .get(vm_id)
+            .ok_or_else(|| ChvmError::VmNotFound(vm_id.to_string()))
+    }
+
+    /// For showing something other than what is on disk.
+    pub(super) fn get_mut(&mut self, vm_id: &str) -> Option<&mut RuntimeState> {
+        self.states.get_mut(vm_id)
+    }
+
+    pub fn get_by_name(&self, name: &str) -> Result<&RuntimeState> {
+        self.states
+            .values()
+            .find(|s| s.name == name)
+            .ok_or_else(|| ChvmError::VmNotFound(name.to_string()))
+    }
+
+    /// Match a VM by unique ID prefix.
+    fn get_by_id_prefix(&self, prefix: &str) -> Result<&RuntimeState> {
+        let matches: Vec<&RuntimeState> = self
+            .states
+            .iter()
+            .filter(|(id, _)| id.starts_with(prefix))
+            .map(|(_, state)| state)
+            .collect();
+
+        match matches.len() {
+            0 => Err(ChvmError::VmNotFound(prefix.to_string())),
+            1 => Ok(matches[0]),
+            _ => {
+                let mut ids: Vec<&str> = matches.iter().map(|s| s.id.as_str()).collect();
+                ids.sort_unstable();
+                Err(ChvmError::VmAmbiguous(prefix.to_string(), ids.join(", ")))
+            }
+        }
+    }
+
+    /// Resolve a VM by ID or name, returning the state.
+    ///
+    /// Resolution order: exact ID → exact name → unique ID prefix.
+    pub fn resolve(&self, id_or_name: &str) -> Result<&RuntimeState> {
+        // 1. Exact ID match
+        if let Ok(state) = self.get(id_or_name) {
+            return Ok(state);
+        }
+        if let Some(reason) = self.unreadable.get(id_or_name) {
+            let path = self.state_path(id_or_name);
+            return Err(unreadable_error(&path, id_or_name, reason));
+        }
+        // 2. Exact name match
+        if let Ok(state) = self.get_by_name(id_or_name) {
+            return Ok(state);
+        }
+        // 3. ID prefix match
+        self.get_by_id_prefix(id_or_name)
+    }
+
+    /// Resolve a VM by ID or name, returning a mutable clone.
+    /// This also reloads the state from disk to get the latest version.
+    pub fn resolve_clone(&mut self, id_or_name: &str) -> Result<RuntimeState> {
+        let vm_id = self.resolve(id_or_name)?.id.clone();
+        self.reload_vm(&vm_id)?
+            .ok_or_else(|| ChvmError::VmNotFound(id_or_name.to_string()))
+    }
+
+    pub fn list(&self) -> Vec<&RuntimeState> {
+        self.states.values().collect()
+    }
+
+    /// Delete a VM's directory. The VM is gone as soon as the directory has
+    /// been renamed, even if deleting the contents is interrupted.
+    pub fn delete(&mut self, vm_id: &str) -> Result<()> {
+        let _lock = self.state_lock(vm_id)?;
+        let trash = self.state_dir.join(format!("{TRASH_PREFIX}{vm_id}"));
+        match std::fs::rename(self.vm_dir(vm_id), &trash) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        self.states.remove(vm_id);
+        self.empty_trash();
+        Ok(())
+    }
+
+    /// Delete what this and earlier, interrupted deletions left.
+    fn empty_trash(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.state_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(TRASH_PREFIX)
+            {
+                continue;
+            }
+            match std::fs::remove_dir_all(entry.path()) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    warn!(path = %entry.path().display(), error = %e, "Failed to delete files of a removed VM");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn exists_by_name(&self, name: &str) -> bool {
+        self.states.values().any(|s| s.name == name)
+    }
+
+    /// Update a VM's status, validating the change against the FSM edge table
+    /// and recording it in the transition ring. Rejected edges leave the
+    /// persisted state untouched.
+    pub fn update_status(&mut self, vm_id: &str, status: VmState) -> Result<()> {
+        let _lock = self.state_lock(vm_id)?;
+        let mut state = self.load_state(vm_id)?;
+        if !fsm::transition_allowed(state.status, status) {
+            return Err(ChvmError::Other(format!(
+                "invalid VM state transition: {} -> {}",
+                state.status, status
+            )));
+        }
+        state.record_transition(status, "update_status");
+        self.write(&state)
+    }
+}
+
+fn unreadable_error(path: &Path, vm_id: &str, reason: &str) -> ChvmError {
+    ChvmError::Other(format!(
+        "cannot read the state of VM {vm_id} ({}): {reason}; \
+         repair the file or move its directory away",
+        path.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::state::tests::sample_runtime_state;
+
+    fn state(id: &str) -> RuntimeState {
+        let mut state = sample_runtime_state();
+        state.id = id.into();
+        state.name = id.into();
+        state
+    }
+
+    #[test]
+    fn saving_a_removed_vm_does_not_bring_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        store.create(&state("vm1")).unwrap();
+        let mut other = StateStore::new(dir.path()).unwrap();
+        store.delete("vm1").unwrap();
+
+        assert!(matches!(
+            other.save(&state("vm1")),
+            Err(ChvmError::VmNotFound(_))
+        ));
+        assert!(other.update_status("vm1", VmState::Stopped).is_err());
+        assert!(other.reload_vm("vm1").unwrap().is_none());
+        assert!(!dir.path().join("vm1").exists());
+        assert!(!dir.path().join(".trash-vm1").exists());
+    }
+
+    #[test]
+    fn create_refuses_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        store.create(&state("vm1")).unwrap();
+        assert!(matches!(
+            store.create(&state("vm1")),
+            Err(ChvmError::VmAlreadyExists(_))
+        ));
+    }
+
+    #[test]
+    fn no_locks_are_kept_in_the_vm_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        store.create(&state("vm1")).unwrap();
+        store.save(&state("vm1")).unwrap();
+        store.reload().unwrap();
+        let files: Vec<_> = std::fs::read_dir(dir.path().join("vm1"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["state.json"]);
+    }
+
+    #[test]
+    fn an_interrupted_deletion_is_not_a_vm_and_is_finished_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        store.create(&state("vm1")).unwrap();
+        store.create(&state("vm2")).unwrap();
+        std::fs::rename(dir.path().join("vm1"), dir.path().join(".trash-vm1")).unwrap();
+
+        store.reload().unwrap();
+        assert_eq!(store.list().len(), 1);
+        store.ensure_all_readable().unwrap();
+        store.delete("vm2").unwrap();
+        assert!(!dir.path().join(".trash-vm1").exists());
+    }
+
+    #[test]
+    fn an_unreadable_state_is_reported_and_an_empty_directory_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        store.create(&state("vm1")).unwrap();
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        store.reload().unwrap();
+        store.ensure_all_readable().unwrap();
+
+        std::fs::write(dir.path().join("vm1/state.json"), b"{ truncated").unwrap();
+        store.reload().unwrap();
+        assert!(store.list().is_empty());
+        assert_eq!(store.unreadable().keys().collect::<Vec<_>>(), ["vm1"]);
+        assert!(store.ensure_all_readable().is_err());
+        let err = store.resolve("vm1").unwrap_err().to_string();
+        assert!(err.contains("cannot read the state of VM vm1"), "{err}");
+    }
+}

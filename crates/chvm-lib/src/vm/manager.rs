@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -6,7 +5,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::kernel::KernelManager;
-use crate::utils::{atomic_write, FileLock};
+use crate::utils::FileLock;
 
 use crate::error::{ChvmError, Result};
 use crate::hypervisor;
@@ -18,224 +17,7 @@ use crate::storage::{self, PrepareConfig, StorageBackend, StorageResult};
 use crate::vm::builder::{generate_vsock_cid, VmBuilder};
 use crate::vm::fsm;
 use crate::vm::state::*;
-
-/// StateStore manages VM state persistence on disk.
-pub struct StateStore {
-    state_dir: PathBuf,
-    states: HashMap<String, RuntimeState>,
-}
-
-impl StateStore {
-    pub fn new(state_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(state_dir)?;
-        let mut store = Self {
-            state_dir: state_dir.to_path_buf(),
-            states: HashMap::new(),
-        };
-        store.load_all()?;
-        Ok(store)
-    }
-
-    fn state_path(&self, vm_id: &str) -> PathBuf {
-        self.state_dir.join(vm_id).join("state.json")
-    }
-
-    fn vm_dir(&self, vm_id: &str) -> PathBuf {
-        self.state_dir.join(vm_id)
-    }
-
-    fn load_all(&mut self) -> Result<()> {
-        let entries = match std::fs::read_dir(&self.state_dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-
-        for entry in entries.flatten() {
-            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let vm_id = entry.file_name().to_string_lossy().to_string();
-            // Skip internal directories (e.g. the `.locks` dir) which are not VMs.
-            if vm_id.starts_with('.') {
-                continue;
-            }
-            if let Ok(state) = self.load_state(&vm_id) {
-                self.states.insert(vm_id, state);
-            }
-        }
-        Ok(())
-    }
-
-    /// Acquire an exclusive lock covering a whole lifecycle operation (start,
-    /// stop, remove) on a single VM. Lives outside the per-VM directory so it
-    /// survives `delete()` removing that directory.
-    pub fn op_lock(&self, vm_id: &str) -> Result<FileLock> {
-        let locks_dir = self.state_dir.join(".locks");
-        std::fs::create_dir_all(&locks_dir)?;
-        Ok(FileLock::exclusive(&locks_dir.join(vm_id))?)
-    }
-
-    /// Acquire the global creation lock, serializing the name/ID uniqueness
-    /// check with the subsequent save so concurrent creates can't collide.
-    pub fn global_lock(&self) -> Result<FileLock> {
-        std::fs::create_dir_all(&self.state_dir)?;
-        Ok(FileLock::exclusive(&self.state_dir.join(".global"))?)
-    }
-
-    fn load_state(&self, vm_id: &str) -> Result<RuntimeState> {
-        let state_path = self.state_path(vm_id);
-        let _lock = FileLock::shared(&state_path)?;
-        self.load_state_inner(vm_id)
-    }
-
-    /// Load state from disk without acquiring a lock.
-    /// Use when the caller already holds the lock.
-    fn load_state_inner(&self, vm_id: &str) -> Result<RuntimeState> {
-        let state_path = self.state_path(vm_id);
-        let data = std::fs::read_to_string(&state_path)?;
-        let mut state: RuntimeState = serde_json::from_str(&data)?;
-        // A pre-v2 file loads with schema_version 1; upgrade in memory here
-        // and let the next save persist the new version.
-        state.backfill_schema_version();
-        Ok(state)
-    }
-
-    pub fn save(&mut self, state: &RuntimeState) -> Result<()> {
-        let vm_dir = self.vm_dir(&state.id);
-        std::fs::create_dir_all(&vm_dir)?;
-
-        let state_path = self.state_path(&state.id);
-        let _lock = FileLock::exclusive(&state_path)?;
-
-        let data = serde_json::to_string_pretty(state)?;
-        atomic_write(&state_path, data.as_bytes())?;
-        // Keep the VM dir owned by the invoking user (under sudo/doas) so
-        // non-root inspection commands aren't locked out.
-        crate::paths::chown_tree_to_invoker(&vm_dir);
-        self.states.insert(state.id.clone(), state.clone());
-        Ok(())
-    }
-
-    pub fn reload(&mut self) -> Result<()> {
-        self.states.clear();
-        self.load_all()
-    }
-
-    pub fn get(&self, vm_id: &str) -> Result<&RuntimeState> {
-        self.states
-            .get(vm_id)
-            .ok_or_else(|| ChvmError::VmNotFound(vm_id.to_string()))
-    }
-
-    pub fn get_by_name(&self, name: &str) -> Result<&RuntimeState> {
-        self.states
-            .values()
-            .find(|s| s.name == name)
-            .ok_or_else(|| ChvmError::VmNotFound(name.to_string()))
-    }
-
-    /// Match a VM by unique ID prefix.
-    fn get_by_id_prefix(&self, prefix: &str) -> Result<&RuntimeState> {
-        let matches: Vec<&RuntimeState> = self
-            .states
-            .iter()
-            .filter(|(id, _)| id.starts_with(prefix))
-            .map(|(_, state)| state)
-            .collect();
-
-        match matches.len() {
-            0 => Err(ChvmError::VmNotFound(prefix.to_string())),
-            1 => Ok(matches[0]),
-            _ => {
-                let mut ids: Vec<&str> = matches.iter().map(|s| s.id.as_str()).collect();
-                ids.sort_unstable();
-                Err(ChvmError::VmAmbiguous(prefix.to_string(), ids.join(", ")))
-            }
-        }
-    }
-
-    /// Resolve a VM by ID or name, returning the state.
-    ///
-    /// Resolution order: exact ID → exact name → unique ID prefix.
-    pub fn resolve(&self, id_or_name: &str) -> Result<&RuntimeState> {
-        // 1. Exact ID match
-        if let Ok(state) = self.get(id_or_name) {
-            return Ok(state);
-        }
-        // 2. Exact name match
-        if let Ok(state) = self.get_by_name(id_or_name) {
-            return Ok(state);
-        }
-        // 3. ID prefix match
-        self.get_by_id_prefix(id_or_name)
-    }
-
-    /// Resolve a VM by ID or name, returning a mutable clone.
-    /// This also reloads the state from disk to get the latest version.
-    pub fn resolve_clone(&mut self, id_or_name: &str) -> Result<RuntimeState> {
-        let vm_id = self.resolve(id_or_name)?.id.clone();
-        let state = self.load_state(&vm_id)?;
-        self.states.insert(vm_id.clone(), state);
-        self.states
-            .get(&vm_id)
-            .cloned()
-            .ok_or_else(|| ChvmError::VmNotFound(id_or_name.to_string()))
-    }
-
-    /// Load one VM afresh; `None` if it does not exist (any more).
-    fn reload_vm(&mut self, vm_id: &str) -> Result<Option<RuntimeState>> {
-        // Checked first because taking the lock would create the lock file.
-        if !self.state_path(vm_id).exists() {
-            self.states.remove(vm_id);
-            return Ok(None);
-        }
-        let state = self.load_state(vm_id)?;
-        self.states.insert(vm_id.to_string(), state.clone());
-        Ok(Some(state))
-    }
-
-    pub fn list(&self) -> Vec<&RuntimeState> {
-        self.states.values().collect()
-    }
-
-    pub fn delete(&mut self, vm_id: &str) -> Result<()> {
-        // Hold the state-file lock so a concurrent save() can't recreate the
-        // directory we are removing.
-        let _lock = FileLock::exclusive(&self.state_path(vm_id))?;
-        let vm_dir = self.vm_dir(vm_id);
-        if vm_dir.exists() {
-            std::fs::remove_dir_all(&vm_dir)?;
-        }
-        self.states.remove(vm_id);
-        Ok(())
-    }
-
-    pub fn exists_by_name(&self, name: &str) -> bool {
-        self.states.values().any(|s| s.name == name)
-    }
-
-    /// Update a VM's status, validating the change against the FSM edge table
-    /// and recording it in the transition ring. Rejected edges leave the
-    /// persisted state untouched.
-    pub fn update_status(&mut self, vm_id: &str, status: VmState) -> Result<()> {
-        let state_path = self.state_path(vm_id);
-        let _lock = FileLock::exclusive(&state_path)?;
-
-        let mut state = self.load_state_inner(vm_id)?;
-        if !fsm::transition_allowed(state.status, status) {
-            return Err(ChvmError::Other(format!(
-                "invalid VM state transition: {} -> {}",
-                state.status, status
-            )));
-        }
-        state.record_transition(status, "update_status");
-        let data = serde_json::to_string_pretty(&state)?;
-        atomic_write(&state_path, data.as_bytes())?;
-        self.states.insert(vm_id.to_string(), state);
-        Ok(())
-    }
-}
+pub use crate::vm::store::StateStore;
 
 /// Options for creating a VM.
 pub struct CreateOptions {
@@ -374,7 +156,7 @@ impl VmManager {
         let mut repaired = 0;
         for id in candidates {
             if !self.can_mutate {
-                if let Some(state) = self.state_store.states.get_mut(&id) {
+                if let Some(state) = self.state_store.get_mut(&id) {
                     project_exit(state);
                 }
                 continue;
@@ -502,8 +284,6 @@ impl VmManager {
             self.resolve_image_or_rootfs(&opts, &credentials).await?;
 
         let vm_dir = self.paths.vm_dir(&vm_id);
-        std::fs::create_dir_all(&vm_dir)?;
-
         let vm_config =
             self.build_vm_config(&vm_id, &name, &opts, rootfs_path, image_config, &vm_dir)?;
 
@@ -511,12 +291,11 @@ impl VmManager {
         // two concurrent `create --name X` can't both succeed.
         let _global = self.state_store.global_lock()?;
         self.state_store.reload()?;
+        self.state_store.ensure_all_readable()?;
         if self.state_store.exists_by_name(&name) {
-            let _ = std::fs::remove_dir_all(&vm_dir);
             return Err(ChvmError::VmAlreadyExists(name));
         }
         if self.state_store.get(&vm_id).is_ok() {
-            let _ = std::fs::remove_dir_all(&vm_dir);
             return Err(ChvmError::VmAlreadyExists(vm_id));
         }
 
@@ -541,7 +320,7 @@ impl VmManager {
             stopped_at: None,
         };
 
-        self.state_store.save(&state)?;
+        self.state_store.create(&state)?;
         info!(vm_id = %state.id, "VM created");
         Ok(state)
     }
@@ -565,7 +344,6 @@ impl VmManager {
         strip_runtime_cmdline_params(&mut state.vm_config.kernel.cmdline);
 
         let vm_dir = self.paths.vm_dir(&state.id);
-        std::fs::create_dir_all(&vm_dir)?;
         self.cleanup_runtime_artifacts(&vm_dir);
 
         // Prepare storage
@@ -958,6 +736,7 @@ impl VmManager {
     }
 
     pub fn remove_image(&mut self, image: &str) -> Result<oci::RemovedImage> {
+        self.state_store.ensure_all_readable()?;
         let cached = self.image_cache.get(image)?;
         let dependents: Vec<String> = self
             .state_store
@@ -1189,6 +968,7 @@ impl VmManager {
     async fn setup_network(&mut self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
         let _network_lock = FileLock::exclusive(&self.paths.vms.join(".network-allocation"))?;
         self.state_store.reload()?;
+        self.state_store.ensure_all_readable()?;
 
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
@@ -1985,7 +1765,7 @@ mod tests {
         let mut store = StateStore::new(tmp.path()).unwrap();
         for (id, name) in states {
             let state = make_state(id, name);
-            store.save(&state).unwrap();
+            store.create(&state).unwrap();
         }
         (tmp, store)
     }
@@ -2068,7 +1848,7 @@ mod tests {
         running.vm_config.network.mode = NetworkMode::Tap;
         running.vm_config.network.ip_address = Some("192.168.200.2/24".into());
         running.vm_config.network.gateway = Some("192.168.200.1".into());
-        manager.state_store.save(&running).unwrap();
+        manager.state_store.create(&running).unwrap();
 
         let mut candidate = make_state("candidate-vm", "candidate");
         candidate.vm_config.network.mode = NetworkMode::Tap;
@@ -2357,7 +2137,7 @@ mod tests {
 
         let mut state = make_state("vm123", "web");
         state.image_digest = Some(digest.to_string());
-        manager.state_store.save(&state).unwrap();
+        manager.state_store.create(&state).unwrap();
 
         let result = manager.remove_image("ubuntu:24.04");
         assert!(matches!(result, Err(ChvmError::ImageInUse(_))));
@@ -2451,7 +2231,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = StateStore::new(tmp.path()).unwrap();
         let state = make_state("vm1", "vm1");
-        store.save(&state).unwrap();
+        store.create(&state).unwrap();
 
         // Strip every v2 field to emulate a legacy v1 file on disk.
         let path = tmp.path().join("vm1").join("state.json");
@@ -2483,7 +2263,7 @@ mod tests {
 
         let crashed = dead_running_state(&tmp, "crashed-vm", "crashed");
         let pid = crashed.vmm_pid;
-        manager.state_store.save(&crashed).unwrap();
+        manager.state_store.create(&crashed).unwrap();
 
         let repaired = manager.reconcile().await.unwrap();
         assert_eq!(repaired, 1);
@@ -2511,7 +2291,7 @@ mod tests {
 
         let mut stopping = dead_running_state(&tmp, "stopping-vm", "stopping");
         stopping.stop_requested = true;
-        manager.state_store.save(&stopping).unwrap();
+        manager.state_store.create(&stopping).unwrap();
 
         let repaired = manager.reconcile().await.unwrap();
         assert_eq!(repaired, 1);
@@ -2544,8 +2324,8 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
         );
-        manager.state_store.save(&stopped).unwrap();
-        manager.state_store.save(&failed).unwrap();
+        manager.state_store.create(&stopped).unwrap();
+        manager.state_store.create(&failed).unwrap();
 
         let repaired = manager.reconcile().await.unwrap();
         assert_eq!(repaired, 0);
@@ -2567,7 +2347,7 @@ mod tests {
         let mut manager = test_manager(Config::default(), paths).unwrap();
 
         let crashed = dead_running_state(&tmp, "crashed-vm", "crashed");
-        manager.state_store.save(&crashed).unwrap();
+        manager.state_store.create(&crashed).unwrap();
 
         assert_eq!(manager.reconcile().await.unwrap(), 1);
         assert_eq!(manager.reconcile().await.unwrap(), 0);
@@ -2586,7 +2366,7 @@ mod tests {
         let crashed = dead_running_state(&tmp, "crashed-vm", "crashed");
         {
             let mut store = StateStore::new(&paths.vms).unwrap();
-            store.save(&crashed).unwrap();
+            store.create(&crashed).unwrap();
         }
 
         // No ambient runtime here (plain #[test]), so new() drives the
@@ -2617,7 +2397,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
         let old = dead_running_state(&tmp, "vm-b", "b");
-        manager.state_store.save(&old).unwrap();
+        manager.state_store.create(&old).unwrap();
 
         // Another process has stopped and started it since.
         let vm_dir = paths.vm_dir("vm-b");
@@ -2647,7 +2427,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
         let state = dead_running_state(&tmp, "vm-b", "b");
-        manager.state_store.save(&state).unwrap();
+        manager.state_store.create(&state).unwrap();
 
         let op = manager.state_store.op_lock("vm-b").unwrap();
         assert_eq!(manager.reconcile().await.unwrap(), 0);
@@ -2662,7 +2442,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
         let state = dead_running_state(&tmp, "vm-b", "b");
-        manager.state_store.save(&state).unwrap();
+        manager.state_store.create(&state).unwrap();
         StateStore::new(&paths.vms).unwrap().delete("vm-b").unwrap();
 
         assert_eq!(manager.reconcile().await.unwrap(), 0);
@@ -2678,7 +2458,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let state = dead_running_state(&tmp, "vm-b", "b");
         let mut store = StateStore::new(&paths.vms).unwrap();
-        store.save(&state).unwrap();
+        store.create(&state).unwrap();
         std::fs::write(paths.vm_dir("vm-b").join("api.sock"), b"").unwrap();
 
         let mut manager = VmManager::with_access(Config::default(), paths.clone(), false).unwrap();
@@ -2697,7 +2477,7 @@ mod tests {
         let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
         for id in ["vm-a", "vm-b"] {
             let state = dead_running_state(&tmp, id, id);
-            manager.state_store.save(&state).unwrap();
+            manager.state_store.create(&state).unwrap();
         }
 
         let state = manager.refresh_vm("vm-a").await.unwrap().unwrap();
@@ -2731,7 +2511,7 @@ mod tests {
         // Unchanged run: other fields written meanwhile survive.
         let mut current = probed.clone();
         current.name = "renamed".into();
-        manager.state_store.save(&current).unwrap();
+        manager.state_store.create(&current).unwrap();
         manager
             .record_mycelium_health(&probed, ip(), healthy)
             .unwrap();
@@ -2762,6 +2542,85 @@ mod tests {
         assert!(!paths.vm_dir("vm-b").exists());
     }
 
+    fn create_options(kernel: &Path, rootfs: &Path) -> CreateOptions {
+        CreateOptions {
+            name: Some("vm".into()),
+            image_ref: None,
+            rootfs_path: Some(rootfs.to_string_lossy().into()),
+            vcpu: None,
+            memory_mb: None,
+            storage_backend: Some("block".into()),
+            block_disk_size_bytes: None,
+            writable_quota_bytes: None,
+            network_mode: Some(NetworkMode::None),
+            port_forwards: vec![],
+            env: vec![],
+            cmd: vec![],
+            mounts: vec![],
+            kernel_path: Some(kernel.to_string_lossy().into()),
+            detach: false,
+            remove_after: false,
+            mycelium_peers: vec![],
+            credentials: None,
+        }
+    }
+
+    /// A manager with the options for a VM that can be created in it.
+    fn creatable() -> (tempfile::TempDir, VmManager, CreateOptions) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let (kernel, rootfs) = (tmp.path().join("vmlinux"), tmp.path().join("rootfs"));
+        write_elf(&kernel, 62);
+        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
+        let manager = test_manager(Config::default(), paths).unwrap();
+        let opts = create_options(&kernel, &rootfs);
+        (tmp, manager, opts)
+    }
+
+    fn vm_dirs(manager: &VmManager) -> usize {
+        std::fs::read_dir(&manager.paths.vms)
+            .unwrap()
+            .filter(|e| {
+                !e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".")
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_leaves_no_vm_directory() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.writable_quota_bytes = Some(1024 * 1024); // not with block
+        manager.create(opts).await.unwrap_err();
+        assert_eq!(vm_dirs(&manager), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_vm_blocks_create_address_allocation_and_rmi() {
+        let (_tmp, mut manager, opts) = creatable();
+        let broken = manager.paths.vm_dir("broken");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(broken.join("state.json"), b"{").unwrap();
+        manager.state_store.reload().unwrap();
+
+        let expect = |e: ChvmError| assert!(e.to_string().contains("VM broken"), "{e}");
+        expect(manager.create(opts).await.unwrap_err());
+        expect(manager.remove_image("alpine").unwrap_err());
+        let mut state = make_state("vm1", "vm1");
+        state.vm_config.network.mode = NetworkMode::Tap;
+        let vm_dir = manager.paths.vm_dir("vm1");
+        expect(
+            manager
+                .setup_network(&mut state, &vm_dir)
+                .await
+                .unwrap_err(),
+        );
+    }
+
     #[test]
     fn vm_events_returns_recorded_history() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2770,7 +2629,7 @@ mod tests {
 
         let mut state = make_state("vm1", "my-vm");
         manager.transition(&mut state, VmState::Running, "started");
-        manager.state_store.save(&state).unwrap();
+        manager.state_store.create(&state).unwrap();
 
         let events = manager.vm_events("vm1").unwrap();
         assert_eq!(events.len(), 1);

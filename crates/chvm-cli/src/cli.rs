@@ -18,6 +18,9 @@ fn complete_vm(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
             continue;
         }
         let vm_id = entry.file_name().to_string_lossy().to_string();
+        if vm_id.starts_with('.') {
+            continue; // locks and VMs being deleted
+        }
         let state_file = entry.path().join("state.json");
         let name = std::fs::read_to_string(&state_file)
             .ok()

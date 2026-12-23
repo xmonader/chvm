@@ -236,7 +236,7 @@ pub struct VmConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     // PortForward parsing tests
@@ -566,7 +566,7 @@ mod tests {
 
     // RuntimeState schema versioning + transition ring tests
 
-    fn sample_runtime_state() -> RuntimeState {
+    pub fn sample_runtime_state() -> RuntimeState {
         RuntimeState {
             id: "vm1".to_string(),
             name: "vm1".to_string(),

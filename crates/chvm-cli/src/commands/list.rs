@@ -35,5 +35,10 @@ pub async fn execute(manager: &mut VmManager, args: &ListArgs) -> anyhow::Result
         );
     }
 
+    // Shown even without --all: they may be running, and block other commands.
+    for vm_id in manager.state_store.unreadable().keys() {
+        println!("{:<14} {:<20} {:<30} {:<10}", vm_id, "-", "-", "unreadable");
+    }
+
     Ok(())
 }
