@@ -1,9 +1,9 @@
-use std::path::Path;
+use tracing::{info, warn};
 
-use tracing::info;
-
-use crate::network::exec;
-use crate::network::rules::{bridge_rules, legacy_bridge_rules, loopback_guard_rules};
+use crate::network::exec::{self, Removal};
+use crate::network::rules::{
+    bridge_chains, bridge_rules, legacy_bridge_rules, loopback_guard_rules,
+};
 use crate::utils::run_cmd;
 
 pub const DEFAULT_BRIDGE_IP: &str = "192.168.200.1/24";
@@ -23,11 +23,7 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
         check_subnet_is_free(name)?;
         info!(bridge = name, "Creating bridge");
         run_cmd("ip", &["link", "add", name, "type", "bridge"])?;
-    } else if !Path::new("/sys/class/net")
-        .join(name)
-        .join("bridge")
-        .exists()
-    {
+    } else if ip_output(&["-o", "link", "show", "dev", name, "type", "bridge"])?.is_empty() {
         anyhow::bail!("network interface {name} exists but is not a bridge");
     }
 
@@ -43,13 +39,23 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
 
     exec::write_sysctl("net/ipv4/ip_forward", "1")?;
 
+    for chain in bridge_chains(name) {
+        exec::ensure_chain(&chain)?;
+    }
     for rule in bridge_rules(name) {
         exec::ensure_rule(&rule)?;
     }
     // Last, so that upgrading never leaves a gap without the new rules.
     for rule in legacy_bridge_rules(name) {
-        exec::remove_rule(&rule.delete_command())
+        let command = rule.delete_command();
+        let removal = exec::remove_rule(&command)
             .map_err(|e| anyhow::anyhow!("failed to remove outdated firewall rule: {e}"))?;
+        if removal == Removal::Removed {
+            warn!(
+                rule = %command,
+                "Replaced a rule of an older chvm; restart VMs it started to restore their published ports"
+            );
+        }
     }
     Ok(())
 }

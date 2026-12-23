@@ -5,7 +5,9 @@ use std::process::Command;
 use crate::cli::DoctorArgs;
 use chvm_lib::config::Config;
 use chvm_lib::hypervisor::process::find_ch_binary;
-use chvm_lib::network::exec::{device_exists, list_rules, remove_device, remove_rule, Removal};
+use chvm_lib::network::exec::{
+    device_exists, ebtables_available, list_rules, remove_device, remove_rule, Removal,
+};
 use chvm_lib::network::gc::{try_vm_op_lock, VmOpLock};
 use chvm_lib::network::rules::{stale_ips, tap_device_name};
 use chvm_lib::network::{teardown_owned, TeardownOutcome};
@@ -102,6 +104,20 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
         println!("OK");
     } else {
         println!("NOT FOUND (needed for TAP networking)");
+    }
+
+    print!("ebtables: ");
+    if ebtables_available() {
+        println!("OK");
+    } else {
+        println!("NOT FOUND (guests can spoof each other's addresses without it)");
+    }
+
+    if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables")
+        .is_ok_and(|v| v.trim() == "1")
+    {
+        println!("bridge-nf-call-iptables: NOTE - enabled (usually by Docker)");
+        println!("  VMs cannot reach each other's published ports through the host.");
     }
 
     // Check ip command

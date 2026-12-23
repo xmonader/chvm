@@ -15,6 +15,21 @@ pub struct SetupConfig {
     pub bridge: Option<String>,
 }
 
+/// Choices beyond the plain addressing in [`SetupConfig`].
+#[derive(Debug, Clone)]
+pub struct SetupOptions {
+    /// Keep the VM from reaching other guests directly (published ports of
+    /// other guests stay reachable through the host). Two VMs can talk to each
+    /// other as soon as one of them is not isolated.
+    pub isolated: bool,
+}
+
+impl Default for SetupOptions {
+    fn default() -> Self {
+        Self { isolated: true }
+    }
+}
+
 /// Result of network setup.
 #[derive(Debug, Clone)]
 pub struct NetworkResult {
@@ -47,7 +62,16 @@ pub struct TeardownConfig {
 #[async_trait::async_trait]
 pub trait NetworkBackend: Send + Sync {
     fn name(&self) -> &str;
-    async fn setup(&self, config: &SetupConfig) -> anyhow::Result<NetworkResult>;
+    /// Set up networking with default options.
+    async fn setup(&self, config: &SetupConfig) -> anyhow::Result<NetworkResult> {
+        self.setup_with(config, &SetupOptions::default()).await
+    }
+    /// Set up networking. On error everything already done is rolled back.
+    async fn setup_with(
+        &self,
+        config: &SetupConfig,
+        options: &SetupOptions,
+    ) -> anyhow::Result<NetworkResult>;
     /// Fallback for VMs that have no ownership record; prefer
     /// [`crate::network::teardown_owned`].
     async fn teardown(&self, config: &TeardownConfig) -> anyhow::Result<()>;

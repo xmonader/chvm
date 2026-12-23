@@ -68,6 +68,21 @@ pub(super) fn ensure_rule(rule: &Rule) -> anyhow::Result<()> {
     add_rule(rule)
 }
 
+/// Create a filter chain unless it exists.
+pub(super) fn ensure_chain(chain: &str) -> anyhow::Result<()> {
+    let filter = |op: &str| {
+        let mut args = Program::Iptables.lock_args().to_vec();
+        args.extend(["-t", "filter", op, chain]);
+        output("iptables", &args)
+    };
+    if filter("-S").is_ok() {
+        return Ok(());
+    }
+    filter("-N")
+        .map(drop)
+        .map_err(|e| anyhow::anyhow!("failed to create firewall chain {chain}: {e}"))
+}
+
 /// Set a sysctl under `/proc/sys` unless it already has that value.
 pub(super) fn write_sysctl(key: &str, value: &str) -> anyhow::Result<()> {
     let path = Path::new("/proc/sys").join(key);
@@ -98,8 +113,11 @@ fn means_absent(stderr: &str) -> bool {
 }
 
 /// Whether a network interface currently exists.
+///
+/// Asks the kernel instead of looking in /sys/class/net, which shows the
+/// network namespace sysfs was mounted in, not necessarily the current one.
 pub fn device_exists(name: &str) -> bool {
-    Path::new("/sys/class/net").join(name).exists()
+    nix::net::if_::if_nametoindex(name).is_ok()
 }
 
 /// Delete a network interface; a missing one counts as absent.

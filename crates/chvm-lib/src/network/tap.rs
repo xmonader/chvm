@@ -5,7 +5,10 @@ use tracing::{info, warn};
 
 use crate::error::Result;
 use crate::network::ownership::{remove_tagged_rules, teardown_owned, NetworkOwnership};
-use crate::network::rules::{legacy_port_forward_rules, port_forward_rules, tap_device_name};
+use crate::network::rules::{
+    anti_spoof_rules, legacy_port_forward_rules, peer_access_rules, port_forward_rules,
+    tap_device_name,
+};
 use crate::network::traits::*;
 use crate::network::{bridge, exec};
 use crate::utils::run_cmd;
@@ -21,7 +24,11 @@ impl NetworkBackend for TapNetwork {
         "tap"
     }
 
-    async fn setup(&self, config: &SetupConfig) -> anyhow::Result<NetworkResult> {
+    async fn setup_with(
+        &self,
+        config: &SetupConfig,
+        options: &SetupOptions,
+    ) -> anyhow::Result<NetworkResult> {
         // Leftovers of an interrupted start of this same VM.
         remove_tagged_rules(&config.vm_id)?.into_result()?;
 
@@ -30,7 +37,7 @@ impl NetworkBackend for TapNetwork {
             bridge: Some(bridge_name.to_string()),
             ..Default::default()
         };
-        match install(config, bridge_name, &mut ownership) {
+        match install(config, options, bridge_name, &mut ownership) {
             Ok(result) => Ok(result),
             Err(e) => {
                 if let Err(undo) = teardown_owned(&config.vm_id, &ownership).into_result() {
@@ -65,6 +72,7 @@ impl NetworkBackend for TapNetwork {
 /// soon as it exists so the caller can roll back from any point.
 fn install(
     config: &SetupConfig,
+    options: &SetupOptions,
     bridge_name: &str,
     ownership: &mut NetworkOwnership,
 ) -> anyhow::Result<NetworkResult> {
@@ -91,27 +99,37 @@ fn install(
         .clone()
         .unwrap_or_else(|| bridge::GATEWAY.to_string());
 
-    // Add TAP to bridge
-    run_cmd("ip", &["link", "set", &tap_device, "master", bridge_name])?;
-
-    if !config.port_forwards.is_empty() {
-        bridge::enable_localhost_forwarding(bridge_name)?;
+    let mut rules = Vec::new();
+    if exec::ebtables_available() {
+        rules.extend(anti_spoof_rules(
+            &config.vm_id,
+            &ip_address,
+            config.mac_address.as_deref(),
+        ));
+    } else {
+        warn!(vm_id = %config.vm_id, "ebtables not found: the guest can spoof addresses of other VMs");
     }
-
-    for rule in port_forward_rules(
+    if !options.isolated {
+        rules.extend(peer_access_rules(&config.vm_id, bridge_name, &ip_address));
+    }
+    rules.extend(port_forward_rules(
         &config.vm_id,
         bridge_name,
         &ip_address,
         &config.port_forwards,
-    ) {
+    ));
+    for rule in rules {
         exec::add_rule(&rule)?;
         ownership
             .iptables_rules
             .push(rule.delete_command().to_string());
     }
+    if !config.port_forwards.is_empty() {
+        bridge::enable_localhost_forwarding(bridge_name)?;
+    }
 
-    // Bring up TAP
-    run_cmd("ip", &["link", "set", &tap_device, "up"])?;
+    // Filters are in place; only now let traffic flow.
+    attach_tap(&tap_device, bridge_name, options.isolated)?;
 
     info!(
         tap = %tap_device,
@@ -130,6 +148,27 @@ fn install(
         mycelium_peers: Vec::new(),
         ownership: ownership.clone(),
     })
+}
+
+/// Make `tap` a port of `bridge` and bring it up. Isolated ports exchange
+/// frames with the bridge itself, but not with each other.
+pub(super) fn attach_tap(tap: &str, bridge: &str, isolated: bool) -> anyhow::Result<()> {
+    run_cmd("ip", &["link", "set", "dev", tap, "master", bridge])?;
+    let isolated = if isolated { "on" } else { "off" };
+    run_cmd(
+        "ip",
+        &[
+            "link",
+            "set",
+            "dev",
+            tap,
+            "type",
+            "bridge_slave",
+            "isolated",
+            isolated,
+        ],
+    )?;
+    run_cmd("ip", &["link", "set", "dev", tap, "up"])
 }
 
 /// Find the first unused IP address in the subnet (2-254).

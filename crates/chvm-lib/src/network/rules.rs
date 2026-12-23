@@ -212,31 +212,115 @@ fn bridge_tag(bridge: &str) -> String {
     format!("chvm-bridge:{bridge}")
 }
 
+/// Chain deciding about all forwarded traffic of `bridge`.
+fn forward_chain(bridge: &str) -> String {
+    format!("CHVM-FWD-{bridge}")
+}
+
+/// Chain holding the per-VM exceptions for traffic towards guests on `bridge`.
+fn published_chain(bridge: &str) -> String {
+    format!("CHVM-PUB-{bridge}")
+}
+
+/// Filter chains that must exist before [`bridge_rules`] are installed.
+///
+/// They are per bridge so that rule positions in them are predictable. Names
+/// stay within the 28 characters iptables allows (a bridge name has <= 15).
+pub fn bridge_chains(bridge: &str) -> [String; 2] {
+    [published_chain(bridge), forward_chain(bridge)]
+}
+
 /// Rules shared by all VMs on `bridge`, in installation order.
 pub fn bridge_rules(bridge: &str) -> Vec<Rule> {
     let subnet = super::bridge::DEFAULT_SUBNET;
     let comment = format!("-m comment --comment {}", bridge_tag(bridge));
-    vec![
-        Rule::iptables(
-            "nat",
-            "POSTROUTING",
-            Placement::Append,
-            &format!("-s {subnet} ! -o {bridge} {comment} -j MASQUERADE"),
-        ),
-        // Inserted at the top for priority over Docker's FORWARD chains.
-        Rule::iptables(
+    let (forward, published) = (forward_chain(bridge), published_chain(bridge));
+
+    let mut rules = vec![Rule::iptables(
+        "nat",
+        "POSTROUTING",
+        Placement::Append,
+        &format!("-s {subnet} ! -o {bridge} {comment} -j MASQUERADE"),
+    )];
+    // Order matters in this chain. Inserting each rule at its own position
+    // restores the order even if only some of them are missing.
+    let policy = [
+        format!("-o {bridge} -m conntrack --ctstate RELATED,ESTABLISHED {comment} -j ACCEPT"),
+        format!("-i {bridge} ! -s {subnet} {comment} -j DROP"),
+        format!("-o {bridge} {comment} -j {published}"),
+        format!("-o {bridge} {comment} -j DROP"),
+        format!("-i {bridge} {comment} -j ACCEPT"),
+    ];
+    for (index, spec) in policy.iter().enumerate() {
+        rules.push(Rule::iptables(
             "filter",
-            "FORWARD",
-            Placement::Insert(1),
-            &format!("-i {bridge} {comment} -j ACCEPT"),
-        ),
-        Rule::iptables(
-            "filter",
-            "FORWARD",
-            Placement::Insert(1),
-            &format!("-o {bridge} {comment} -j ACCEPT"),
-        ),
-    ]
+            &forward,
+            Placement::Insert(index + 1),
+            spec,
+        ));
+    }
+    // Hooked up last, once complete; on top for priority over Docker's chains.
+    rules.push(Rule::iptables(
+        "filter",
+        "FORWARD",
+        Placement::Insert(1),
+        &format!("{comment} -j {forward}"),
+    ));
+    rules
+}
+
+/// Rules pinning a TAP to the addresses assigned to its VM.
+///
+/// They sit in the bridge layer because that is the only place where the
+/// ingress port is known: routed packets reach iptables as coming from the
+/// bridge, and `-m physdev` sees the port only if `br_netfilter` is loaded and
+/// enabled. PREROUTING rather than FORWARD, because only it precedes both the
+/// bridge's MAC learning and the split into bridged and host-bound frames.
+///
+/// IPv6 is not filtered: chvm assigns no IPv6 address to compare with.
+pub fn anti_spoof_rules(vm_id: &str, vm_ip: &str, mac: Option<&str>) -> Vec<Rule> {
+    let (tap, ip) = (tap_device_name(vm_id), bare_ip(vm_ip));
+    let mut specs = Vec::new();
+    if let Some(mac) = mac {
+        specs.push(format!("-i {tap} -s ! {mac} -j DROP"));
+    }
+    specs.extend([
+        format!("-p ARP -i {tap} --arp-ip-src ! {ip} -j DROP"),
+        // A DHCP client has no address yet.
+        format!("-p IPv4 -i {tap} --ip-src 0.0.0.0 --ip-proto udp --ip-dport 67 -j ACCEPT"),
+        format!("-p IPv4 -i {tap} --ip-src ! {ip} -j DROP"),
+    ]);
+    specs
+        .iter()
+        .map(|spec| Rule {
+            program: Program::Ebtables,
+            table: "nat",
+            chain: "PREROUTING".into(),
+            placement: Placement::Append,
+            spec: spec.split_whitespace().map(String::from).collect(),
+        })
+        .collect()
+}
+
+/// Rules letting a VM that is not isolated exchange traffic with other guests.
+///
+/// Needed even though such traffic is bridged: with `br_netfilter` enabled (as
+/// Docker does) bridged packets traverse the FORWARD chain as well.
+pub fn peer_access_rules(vm_id: &str, bridge: &str, vm_ip: &str) -> Vec<Rule> {
+    let (ip, tag) = (bare_ip(vm_ip), vm_tag(vm_id));
+    ["-s", "-d"]
+        .iter()
+        .map(|side| {
+            Rule::iptables(
+                "filter",
+                &published_chain(bridge),
+                Placement::Append,
+                &format!(
+                    "-i {bridge} -o {bridge} {side} {ip} -m comment --comment {tag} -j ACCEPT"
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Untagged bridge rules of older versions. Only ever deleted.
@@ -343,6 +427,13 @@ pub fn port_forward_rules(
                 "{to_guest} -s {} -m conntrack --ctstate DNAT {comment} -j MASQUERADE",
                 super::bridge::DEFAULT_SUBNET
             ),
+        ));
+        // DNAT only: the guest port is not reachable by routing to it directly.
+        rules.push(Rule::iptables(
+            "filter",
+            &published_chain(bridge),
+            Placement::Append,
+            &format!("{to_guest} -m conntrack --ctstate DNAT {comment} -j ACCEPT"),
         ));
     }
     rules
@@ -521,12 +612,15 @@ mod tests {
     }
 
     fn all_vm_rules() -> Vec<Rule> {
-        port_forward_rules(
+        let mut rules = anti_spoof_rules(VM, "192.168.200.2/24", Some("52:54:00:00:00:01"));
+        rules.extend(peer_access_rules(VM, "chvm0", "192.168.200.2/24"));
+        rules.extend(port_forward_rules(
             VM,
             "chvm0",
             "192.168.200.2/24",
             &[forward(8080, 80, "tcp"), forward(5353, 53, "udp")],
-        )
+        ));
+        rules
     }
 
     #[test]
@@ -604,8 +698,61 @@ mod tests {
     #[test]
     fn every_iptables_command_waits_for_the_lock() {
         for rule in all_vm_rules() {
-            assert_eq!(rule.add_command().args[..2], ["-w", "30"]);
+            let expected: &[&str] = match rule.program {
+                Program::Iptables => &["-w", "30"],
+                Program::Ebtables => &["--concurrent"],
+            };
+            assert_eq!(rule.add_command().args[..expected.len()], *expected);
         }
+    }
+
+    #[test]
+    fn bridge_policy_admits_only_replies_and_published_ports() {
+        let specs: Vec<String> = bridge_rules("chvm0")
+            .iter()
+            .filter(|r| r.chain == "CHVM-FWD-chvm0")
+            .map(|r| {
+                r.spec
+                    .join(" ")
+                    .replace("-m comment --comment chvm-bridge:chvm0 ", "")
+            })
+            .collect();
+        assert_eq!(
+            specs,
+            [
+                "-o chvm0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                "-i chvm0 ! -s 192.168.200.0/24 -j DROP",
+                "-o chvm0 -j CHVM-PUB-chvm0",
+                "-o chvm0 -j DROP",
+                "-i chvm0 -j ACCEPT",
+            ]
+        );
+    }
+
+    #[test]
+    fn chain_names_fit_iptables_for_the_longest_bridge_name() {
+        assert!(bridge_chains("123456789012345")
+            .iter()
+            .all(|c| c.len() <= 28));
+    }
+
+    #[test]
+    fn anti_spoofing_pins_mac_arp_and_ip_but_lets_dhcp_through() {
+        let specs: Vec<String> =
+            anti_spoof_rules(VM, "192.168.200.2/24", Some("52:54:00:00:00:01"))
+                .iter()
+                .map(|r| r.spec.join(" "))
+                .collect();
+        assert_eq!(
+            specs,
+            [
+                "-i tap-01234567 -s ! 52:54:00:00:00:01 -j DROP",
+                "-p ARP -i tap-01234567 --arp-ip-src ! 192.168.200.2 -j DROP",
+                "-p IPv4 -i tap-01234567 --ip-src 0.0.0.0 --ip-proto udp --ip-dport 67 -j ACCEPT",
+                "-p IPv4 -i tap-01234567 --ip-src ! 192.168.200.2 -j DROP",
+            ]
+        );
+        assert_eq!(anti_spoof_rules(VM, "192.168.200.2", None).len(), 3);
     }
 
     #[test]
