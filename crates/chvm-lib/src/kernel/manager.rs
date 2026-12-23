@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use flate2::read::GzDecoder;
 use tracing::info;
 
+use super::extract::extract_vmlinux;
 use crate::error::{ChvmError, Result};
 
 /// Kernel capability information.
@@ -159,8 +159,9 @@ impl KernelManager {
 
     /// Extract vmlinux from the running host's kernel.
     pub fn extract_host_kernel(&self) -> Result<String> {
-        let uname = Command::new("uname").arg("-r").output()?;
-        let version = String::from_utf8_lossy(&uname.stdout).trim().to_string();
+        let version = running_kernel_release().ok_or_else(|| {
+            ChvmError::KernelNotFound("could not determine the running kernel's version".into())
+        })?;
 
         let possible_paths = [
             format!("/boot/vmlinuz-{version}"),
@@ -183,18 +184,7 @@ impl KernelManager {
         std::fs::create_dir_all(&self.kernel_dir)?;
         let dest = self.kernel_dir.join("vmlinux-host");
 
-        extract_vmlinux(kernel_image, &dest)?;
-
-        // Verify
-        let meta = std::fs::metadata(&dest)?;
-        if meta.len() < 1_000_000 {
-            let _ = std::fs::remove_file(&dest);
-            return Err(ChvmError::KernelNotFound(format!(
-                "extracted kernel too small ({} bytes)",
-                meta.len()
-            )));
-        }
-
+        extract_vmlinux(Path::new(kernel_image), &dest)?;
         Ok(dest.to_string_lossy().to_string())
     }
 
@@ -375,96 +365,9 @@ fn kernel_capabilities_from_config(config: &HashMap<String, String>) -> KernelCa
     }
 }
 
-fn extract_vmlinux(src: &str, dest: &Path) -> Result<()> {
-    let data = std::fs::read(src)?;
-
-    let elf_magic = [0x7f, 0x45, 0x4c, 0x46]; // "\x7fELF"
-
-    // Check if already ELF
-    if data.len() > 4 && data[..4] == elf_magic {
-        std::fs::write(dest, &data)?;
-        return Ok(());
-    }
-
-    // Try using the system's extract-vmlinux script (most reliable)
-    if let Ok(uname) = Command::new("uname").arg("-r").output() {
-        let version = String::from_utf8_lossy(&uname.stdout).trim().to_string();
-        let script = format!("/usr/src/linux-headers-{version}/scripts/extract-vmlinux");
-        if Path::new(&script).exists() {
-            let output = Command::new("bash").arg(&script).arg(src).output()?;
-            if output.status.success() && output.stdout.len() > 4 && output.stdout[..4] == elf_magic
-            {
-                std::fs::write(dest, &output.stdout)?;
-                return Ok(());
-            }
-        }
-    }
-
-    // Find gzip compressed ELF
-    let gzip_magic = [0x1f, 0x8b];
-    for i in 0..data.len().saturating_sub(2) {
-        if data[i] == gzip_magic[0] && data[i + 1] == gzip_magic[1] {
-            let mut decoder = GzDecoder::new(&data[i..]);
-            let mut decompressed = Vec::new();
-            if decoder.read_to_end(&mut decompressed).is_ok()
-                && decompressed.len() > 4
-                && decompressed[..4] == elf_magic
-            {
-                std::fs::write(dest, &decompressed)?;
-                return Ok(());
-            }
-        }
-    }
-
-    // Try finding compressed streams within the bzImage and decompressing them
-    let magic_bytes: &[(&str, &[u8])] = &[
-        ("zstd", &[0x28, 0xb5, 0x2f, 0xfd]),
-        ("lz4", &[0x02, 0x21, 0x4c, 0x18]),
-        ("xz", &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]),
-    ];
-
-    for (tool, magic) in magic_bytes {
-        for i in 0..data.len().saturating_sub(magic.len()) {
-            if data[i..i + magic.len()] == **magic
-                && try_decompress_with_tool(&data[i..], dest, tool)?
-            {
-                return Ok(());
-            }
-        }
-    }
-
-    Err(ChvmError::KernelNotFound(
-        "could not extract vmlinux from kernel image".into(),
-    ))
-}
-
-fn try_decompress_with_tool(data: &[u8], dest: &Path, tool: &str) -> Result<bool> {
-    if Command::new("which")
-        .arg(tool)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        let tmp = tempfile::NamedTempFile::new()?;
-        std::fs::write(tmp.path(), data)?;
-
-        let output = Command::new(tool)
-            .args(["-d", "-c"])
-            .arg(tmp.path())
-            .output()?;
-
-        // Success is judged by the ELF magic, not the exit status: the
-        // compressed vmlinux frame is followed by bzImage setup data in the
-        // same buffer, so the tools exit nonzero ("unsupported format")
-        // after decoding it correctly (zstd does this on Ubuntu 24.04
-        // kernels, making extract-host fail despite a valid vmlinux).
-        let elf_magic = [0x7f, 0x45, 0x4c, 0x46];
-        if output.stdout.len() > 4 && output.stdout[..4] == elf_magic {
-            std::fs::write(dest, &output.stdout)?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
+pub(super) fn running_kernel_release() -> Option<String> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    Some(release.trim().to_string()).filter(|r| !r.is_empty())
 }
 
 #[cfg(test)]
@@ -516,57 +419,5 @@ mod tests {
         std::fs::write(&kernel, b"kernel").unwrap();
 
         assert!(manager.kernel_supports_virtiofs_root(&kernel));
-    }
-
-    #[test]
-    fn tool_decompress_accepts_vmlinux_with_trailing_bzimage_data() {
-        if Command::new("which")
-            .arg("zstd")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-        {
-            eprintln!("zstd CLI not available — skipping");
-            return;
-        }
-
-        // Fake vmlinux: ELF magic + payload, zstd-compressed, followed by
-        // trailing garbage that stands in for bzImage setup data. The zstd CLI
-        // decodes the frame but exits nonzero on the trailing data — exactly
-        // what Ubuntu 24.04 kernels produce and what extract-host must accept.
-        let mut vmlinux = vec![0x7f, 0x45, 0x4c, 0x46];
-        vmlinux.extend_from_slice(&[0x42; 4096]);
-        let mut compressed = zstd::encode_all(&vmlinux[..], 3).unwrap();
-        compressed.extend_from_slice(&[0x00; 1024]);
-
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("bzimage-tail");
-        let dest = tmp.path().join("vmlinux");
-        std::fs::write(&src, &compressed).unwrap();
-
-        assert!(try_decompress_with_tool(&std::fs::read(&src).unwrap(), &dest, "zstd").unwrap());
-        let extracted = std::fs::read(&dest).unwrap();
-        assert_eq!(extracted, vmlinux);
-    }
-
-    #[test]
-    fn tool_decompress_rejects_garbage() {
-        if Command::new("which")
-            .arg("zstd")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-        {
-            eprintln!("zstd CLI not available — skipping");
-            return;
-        }
-
-        let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("vmlinux");
-
-        assert!(
-            !try_decompress_with_tool(&[0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3], &dest, "zstd").unwrap()
-        );
-        assert!(!dest.exists());
     }
 }
