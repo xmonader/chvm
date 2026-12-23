@@ -201,6 +201,10 @@ pub struct VmArgs {
     #[arg(short, long)]
     pub env: Vec<String>,
 
+    /// User to run the command as (USER[:GROUP], default: the image's user)
+    #[arg(short, long)]
+    pub user: Option<String>,
+
     /// Volume mounts (HOST:GUEST[:ro])
     #[arg(short = 'v', long)]
     pub volume: Vec<String>,

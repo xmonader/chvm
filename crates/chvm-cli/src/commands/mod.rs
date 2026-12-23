@@ -113,6 +113,7 @@ pub fn build_create_options(
         port_forwards,
         env: args.env.clone(),
         cmd: args.cmd.clone(),
+        user: args.user.clone(),
         mounts,
         kernel_path: args.kernel.clone(),
         detach,

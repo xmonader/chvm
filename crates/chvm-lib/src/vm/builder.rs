@@ -16,6 +16,7 @@ pub struct VmBuilder {
     kernel_path: Option<String>,
     cmd: Vec<String>,
     env: Vec<String>,
+    user: Option<String>,
     port_forwards: Vec<PortForward>,
     mounts: Vec<MountConfig>,
     mycelium_peers: Vec<String>,
@@ -41,6 +42,7 @@ impl VmBuilder {
             kernel_path: None,
             cmd: Vec::new(),
             env: Vec::new(),
+            user: None,
             port_forwards: Vec::new(),
             mounts: Vec::new(),
             mycelium_peers: Vec::new(),
@@ -99,6 +101,12 @@ impl VmBuilder {
 
     pub fn env(mut self, env: Vec<String>) -> Self {
         self.env = env;
+        self
+    }
+
+    /// Run the command as `user[:group]` instead of the image's user.
+    pub fn user(mut self, user: String) -> Self {
+        self.user = Some(user);
         self
     }
 
@@ -185,6 +193,11 @@ impl VmBuilder {
             })
             .unwrap_or_else(|| "/".into());
 
+        let user = self
+            .user
+            .or_else(|| self.image_config.as_ref().map(|ic| ic.user.clone()))
+            .filter(|user| !is_root_user(user));
+
         // Build kernel cmdline
         let mut cmdline_builder = crate::hypervisor::cmdline::KernelCmdlineBuilder::new()
             .console("hvc0")
@@ -205,6 +218,7 @@ impl VmBuilder {
             .cmd(&cmd)
             .env(&env)
             .workdir(&working_dir)
+            .user(user.as_deref().unwrap_or_default())
             .build();
 
         let mac = generate_mac();
@@ -254,6 +268,7 @@ impl VmBuilder {
                 cmd,
                 env,
                 working_dir: Some(working_dir),
+                user,
             },
             mounts: self.mounts,
             log_path: Some(self.log_path),
@@ -261,6 +276,14 @@ impl VmBuilder {
             state_dir: Some(self.state_dir),
         }
     }
+}
+
+/// Guest init runs commands as root by default.
+fn is_root_user(user: &str) -> bool {
+    matches!(
+        user,
+        "" | "0" | "root" | "0:0" | "root:root" | "root:0" | "0:root"
+    )
 }
 
 /// Generate a random MAC address with the QEMU/KVM prefix 52:54:00.
@@ -642,5 +665,30 @@ mod tests {
 
         let vm_config = builder.build(&config);
         assert_eq!(vm_config.network.mycelium_peers, peers);
+    }
+
+    #[test]
+    fn the_command_runs_as_the_user_of_the_image_unless_overridden() {
+        let build = |image_user: &str, cli_user: Option<&str>| {
+            let image = serde_json::json!({ "config": { "User": image_user } });
+            let mut builder = VmBuilder::new("id".into(), "vm".into())
+                .image_config(ImageConfig::from_oci_config(&image).unwrap());
+            if let Some(user) = cli_user {
+                builder = builder.user(user.into());
+            }
+            let vm = builder.build(&Config::default());
+            let param = vm
+                .kernel
+                .cmdline
+                .split(' ')
+                .find_map(|p| p.strip_prefix("chvm.user=").map(str::to_string));
+            assert_eq!(param, vm.init.user);
+            param
+        };
+        assert_eq!(build("app:app", None).as_deref(), Some("app:app"));
+        assert_eq!(build("app", Some("1000")).as_deref(), Some("1000"));
+        assert_eq!(build("app", Some("root")), None);
+        assert_eq!(build("", None), None);
+        assert_eq!(build("0:0", None), None);
     }
 }

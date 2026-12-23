@@ -78,6 +78,14 @@ impl KernelCmdlineBuilder {
         self
     }
 
+    /// Run the command as `user[:group]`, given by names or numbers.
+    pub fn user(mut self, user: &str) -> Self {
+        if !user.is_empty() {
+            self.parts.push(format!("chvm.user={user}"));
+        }
+        self
+    }
+
     pub fn raw(mut self, param: &str) -> Self {
         self.parts.push(param.to_string());
         self

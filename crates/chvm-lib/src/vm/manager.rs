@@ -53,6 +53,8 @@ pub struct CreateOptions {
     pub port_forwards: Vec<PortForward>,
     pub env: Vec<String>,
     pub cmd: Vec<String>,
+    /// `user[:group]` to run the command as instead of the image's user.
+    pub user: Option<String>,
     pub mounts: Vec<MountConfig>,
     pub kernel_path: Option<String>,
     pub detach: bool,
@@ -906,9 +908,15 @@ impl VmManager {
         if let Some(size) = opts.writable_quota_bytes {
             builder = builder.writable_quota_bytes(size);
         }
+        if let Some(user) = &opts.user {
+            builder = builder.user(user.clone());
+        }
         builder = builder.storage_backend(storage_backend);
 
         let vm_config = builder.build(&self.config);
+        if let Some(user) = &vm_config.init.user {
+            validate_user(user)?;
+        }
         hypervisor::cmdline::check_length(&expected_cmdline(&vm_config))?;
         Ok(vm_config)
     }
@@ -1665,6 +1673,23 @@ fn expected_cmdline(config: &VmConfig) -> String {
     cmdline
 }
 
+/// A user goes into the kernel command line as it is.
+fn validate_user(user: &str) -> Result<()> {
+    let is_valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | ':'))
+    };
+    let (name, group) = user.split_once(':').unwrap_or((user, "0"));
+    if is_valid(name) && is_valid(group) {
+        return Ok(());
+    }
+    Err(ChvmError::ConfigError(format!(
+        "invalid user {user:?}: expected user[:group]"
+    )))
+}
+
 /// Make a guest kernel panic end the VM. By default the kernel would hang, and
 /// the VM look as if it were running. See also `hypervisor::process::BOOT_DIR`.
 /// VMs created by an older chvm lack the parameter.
@@ -1813,6 +1838,7 @@ mod tests {
                     cmd: vec!["/bin/sh".to_string()],
                     env: vec![],
                     working_dir: None,
+                    user: None,
                 },
                 mounts: vec![],
                 log_path: None,
@@ -2002,6 +2028,7 @@ mod tests {
             port_forwards: vec![],
             env: vec![],
             cmd: vec![],
+            user: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2065,6 +2092,7 @@ mod tests {
             port_forwards: vec![],
             env: vec![],
             cmd: vec![],
+            user: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2112,6 +2140,7 @@ mod tests {
             port_forwards: vec![],
             env: vec![],
             cmd: vec![],
+            user: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2638,6 +2667,7 @@ mod tests {
             port_forwards: vec![],
             env: vec![],
             cmd: vec![],
+            user: None,
             mounts: vec![],
             kernel_path: Some(kernel.to_string_lossy().into()),
             detach: false,
@@ -3108,6 +3138,21 @@ mod tests {
         let err = manager.create(opts).await.unwrap_err().to_string();
         assert!(err.contains("limited to 2047"), "{err}");
         assert!(manager.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_checks_the_user() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.user = Some("1000:app".into());
+        let state = manager.create(opts).await.unwrap();
+        assert!(state
+            .vm_config
+            .kernel
+            .cmdline
+            .contains(" chvm.user=1000:app"));
+        for user in ["a b", "a:", ":b", "a:b:c", "a\nb"] {
+            assert!(validate_user(user).is_err(), "{user:?}");
+        }
     }
 
     #[test]

@@ -368,6 +368,7 @@ mod tests {
                 cmd: vec!["/bin/sh".into()],
                 env: vec![],
                 working_dir: Some("/".into()),
+                user: None,
             },
             mounts,
             log_path: None,

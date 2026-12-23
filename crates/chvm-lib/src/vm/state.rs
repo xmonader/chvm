@@ -184,6 +184,9 @@ pub struct InitConfig {
     pub env: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// `user[:group]` the command runs as; root if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,6 +463,7 @@ pub(super) mod tests {
                 cmd: vec!["/bin/sh".to_string()],
                 env: vec![],
                 working_dir: None,
+                user: None,
             },
             mounts: vec![],
             log_path: None,
@@ -507,6 +511,7 @@ pub(super) mod tests {
                 cmd: vec!["/bin/sh".to_string()],
                 env: vec![],
                 working_dir: None,
+                user: None,
             },
             mounts: vec![],
             log_path: None,
@@ -554,6 +559,7 @@ pub(super) mod tests {
                 cmd: vec!["/bin/sh".to_string()],
                 env: vec![],
                 working_dir: None,
+                user: None,
             },
             mounts: vec![],
             log_path: None,
@@ -659,6 +665,7 @@ pub(super) mod tests {
                     cmd: vec!["/bin/sh".to_string()],
                     env: vec![],
                     working_dir: None,
+                    user: None,
                 },
                 mounts: vec![],
                 log_path: None,
