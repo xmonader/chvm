@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -9,7 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::oci::root_dir::RootDir;
 use crate::paths::Paths;
-use crate::utils::invoking_user_home;
+use crate::utils::{find_command, invoking_user_home};
 
 /// Overhead multiplier for ext4 image (filesystem metadata + free space).
 const IMAGE_SIZE_OVERHEAD: f64 = 1.5;
@@ -30,16 +31,91 @@ const KERNEL_MODULES: &[&str] = &[
 /// Target the static guest binaries are built for.
 const GUEST_TARGET: &str = "x86_64-unknown-linux-musl";
 
-/// RAII guard that unmounts a mount point on drop.
-struct MountGuard {
-    mount_point: std::path::PathBuf,
+/// ext4 allocates file content in blocks of this size.
+const BLOCK_SIZE: u64 = 4096;
+/// Size of an ext4 inode on disk.
+const INODE_SIZE: u64 = 256;
+/// Free inodes to leave on top of the ones the rootfs needs.
+const SPARE_INODES: u64 = 16 * 1024;
+
+/// A mounted image under construction. Unmounts and removes the mount point
+/// on drop; call [`MountedImage::unmount`] to learn whether that worked.
+struct MountedImage {
+    mount_point: PathBuf,
+    mounted: bool,
 }
 
-impl Drop for MountGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("umount").arg(&self.mount_point).output();
-        let _ = std::fs::remove_dir_all(&self.mount_point);
+impl MountedImage {
+    fn mount(image_path: &Path) -> anyhow::Result<Self> {
+        // Keep the full image name, which is unique per process: concurrent
+        // builds must not mount on top of each other.
+        let mut mount_point = image_path.as_os_str().to_os_string();
+        mount_point.push(".mnt");
+        let mount_point = PathBuf::from(mount_point);
+        std::fs::create_dir_all(&mount_point)?;
+        let mut image = Self {
+            mount_point,
+            mounted: false,
+        };
+
+        let output = Command::new("mount")
+            .args(["-o", "loop"])
+            .arg(image_path)
+            .arg(&image.mount_point)
+            .output()
+            .context("failed to run mount")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "mount failed (try running with sudo/doas): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        image.mounted = true;
+        Ok(image)
     }
+
+    fn unmount(mut self) -> anyhow::Result<()> {
+        self.release()
+    }
+
+    fn release(&mut self) -> anyhow::Result<()> {
+        if self.mounted {
+            umount(&self.mount_point)?;
+            self.mounted = false;
+        }
+        remove_mount_point(&self.mount_point)
+    }
+}
+
+impl Drop for MountedImage {
+    fn drop(&mut self) {
+        if self.mount_point.exists() {
+            if let Err(e) = self.release() {
+                warn!(error = %format!("{e:#}"), "Failed to clean up image mount");
+            }
+        }
+    }
+}
+
+fn umount(mount_point: &Path) -> anyhow::Result<()> {
+    let output = Command::new("umount")
+        .arg(mount_point)
+        .output()
+        .context("failed to run umount")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "umount {} failed: {}",
+        mount_point.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Remove an unmounted mount point. Never recursive: if the image is somehow
+/// still mounted, a recursive delete would empty it.
+fn remove_mount_point(mount_point: &Path) -> anyhow::Result<()> {
+    std::fs::remove_dir(mount_point)
+        .with_context(|| format!("failed to remove mount point {}", mount_point.display()))
 }
 
 pub(crate) fn create_empty_ext4_image(
@@ -47,37 +123,75 @@ pub(crate) fn create_empty_ext4_image(
     size: u64,
     label: &str,
 ) -> anyhow::Result<()> {
-    let f = std::fs::File::create(image_path)?;
-    f.set_len(size)?;
-    drop(f);
+    format_ext4_image(image_path, size, label, None)
+}
 
-    let output = Command::new("mkfs.ext4")
-        .args(["-F", "-L", label])
-        .arg(image_path)
-        .output()?;
-    if !output.status.success() {
-        anyhow::bail!(
+/// Create a sparse file and format it. `inodes` overrides the inode count
+/// mkfs.ext4 derives from the size. No file is left behind on failure.
+fn format_ext4_image(
+    image_path: &Path,
+    size: u64,
+    label: &str,
+    inodes: Option<u64>,
+) -> anyhow::Result<()> {
+    let mkfs = find_command("mkfs.ext4", &["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"])
+        .ok_or_else(|| anyhow::anyhow!("mkfs.ext4 not found, install e2fsprogs"))?;
+
+    let result = (|| {
+        File::create(image_path)?.set_len(size)?;
+
+        let mut cmd = Command::new(mkfs);
+        cmd.args(["-F", "-L", label]);
+        if let Some(inodes) = inodes {
+            cmd.args(["-I", &INODE_SIZE.to_string(), "-N", &inodes.to_string()]);
+        }
+        let output = cmd
+            .arg(image_path)
+            .output()
+            .context("failed to run mkfs.ext4")?;
+        anyhow::ensure!(
+            output.status.success(),
             "mkfs.ext4 failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(image_path);
+    }
+    result
+}
+
+/// What a directory tree occupies once copied to ext4.
+#[derive(Debug, Default, PartialEq)]
+struct TreeUsage {
+    /// Content size with every inode rounded up to whole blocks.
+    bytes: u64,
+    inodes: u64,
+}
+
+impl TreeUsage {
+    fn required_inodes(&self) -> u64 {
+        self.inodes + self.inodes / 4 + SPARE_INODES
     }
 
-    Ok(())
+    fn required_image_size(&self) -> u64 {
+        let inodes = self.required_inodes();
+        let content = (self.bytes as f64 * IMAGE_SIZE_OVERHEAD) as u64 + inodes * INODE_SIZE;
+        // ext4 cannot hold more inodes than blocks.
+        let for_inodes = inodes * BLOCK_SIZE + inodes * BLOCK_SIZE / 8;
+        content.max(for_inodes).max(MIN_IMAGE_SIZE)
+    }
 }
 
-fn required_ext4_image_size(rootfs_path: &Path) -> anyhow::Result<u64> {
-    let size = calculate_dir_size(rootfs_path)?;
-    Ok(std::cmp::max(
-        (size as f64 * IMAGE_SIZE_OVERHEAD) as u64,
-        MIN_IMAGE_SIZE,
-    ))
+/// Inode count for an image: what the tree needs, or the usual ext4 density
+/// (one inode per 16 KiB) when the image is larger than that.
+fn inode_count(usage: &TreeUsage, image_size: u64) -> u64 {
+    usage.required_inodes().max(image_size / (16 * 1024))
 }
 
-pub(crate) fn resolve_ext4_image_size(
-    rootfs_path: &Path,
-    requested_size: Option<u64>,
-) -> anyhow::Result<u64> {
-    let required_size = required_ext4_image_size(rootfs_path)?;
+fn resolve_ext4_image_size(usage: &TreeUsage, requested_size: Option<u64>) -> anyhow::Result<u64> {
+    let required_size = usage.required_image_size();
     match requested_size {
         Some(size) if size < required_size => anyhow::bail!(
             "requested disk size {} bytes is too small; need at least {} bytes",
@@ -89,64 +203,49 @@ pub(crate) fn resolve_ext4_image_size(
     }
 }
 
-/// Create an ext4 block image from a rootfs directory.
+/// Create an ext4 block image from a rootfs directory. Neither the image nor
+/// its mount point is left behind on failure.
 pub fn create_ext4_image(
     image_path: &Path,
     rootfs_path: &Path,
     inject_mycelium: bool,
     requested_size: Option<u64>,
 ) -> anyhow::Result<()> {
-    let size = resolve_ext4_image_size(rootfs_path, requested_size)?;
+    let usage = tree_usage(rootfs_path)
+        .with_context(|| format!("failed to measure rootfs {}", rootfs_path.display()))?;
+    let size = resolve_ext4_image_size(&usage, requested_size)?;
 
-    info!(image = %image_path.display(), size = size, "Creating ext4 block image");
+    info!(image = %image_path.display(), size = size, inodes = usage.inodes, "Creating ext4 block image");
 
-    create_empty_ext4_image(image_path, size, "rootfs")?;
+    format_ext4_image(image_path, size, "rootfs", Some(inode_count(&usage, size)))?;
 
-    // Mount and copy rootfs
-    let mount_point = image_path.with_extension("mnt");
-    std::fs::create_dir_all(&mount_point)?;
-
-    let output = Command::new("mount")
-        .args(["-o", "loop"])
-        .arg(image_path)
-        .arg(&mount_point)
-        .output()?;
-    if !output.status.success() {
-        std::fs::remove_file(image_path)?;
-        anyhow::bail!(
-            "mount failed (try running with sudo/doas): {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let build_result = (|| -> anyhow::Result<()> {
-        // RAII guard ensures umount + cleanup even on panic/early return
-        let _guard = MountGuard {
-            mount_point: mount_point.clone(),
-        };
-
-        // Copy rootfs contents (cp -a preserves permissions/symlinks/devices)
-        let cp_output = Command::new("cp")
-            .arg("-a")
-            .arg(format!("{}/.", rootfs_path.display()))
-            .arg(format!("{}/", mount_point.display()))
-            .output()?;
-
-        if !cp_output.status.success() {
-            anyhow::bail!("cp failed: {}", String::from_utf8_lossy(&cp_output.stderr));
-        }
-
-        try_inject_guest_bootstrap(&mount_point, inject_mycelium)
-    })();
-
-    if let Err(e) = build_result {
+    if let Err(e) = fill_image(image_path, rootfs_path, inject_mycelium) {
         let _ = std::fs::remove_file(image_path);
         return Err(e);
     }
 
-    // _guard handles umount + cleanup on drop
     info!(image = %image_path.display(), "Block image created");
     Ok(())
+}
+
+fn fill_image(image_path: &Path, rootfs_path: &Path, inject_mycelium: bool) -> anyhow::Result<()> {
+    let image = MountedImage::mount(image_path)?;
+
+    // Copy rootfs contents (cp -a preserves permissions/symlinks/devices)
+    let output = Command::new("cp")
+        .arg("-a")
+        .arg(format!("{}/.", rootfs_path.display()))
+        .arg(format!("{}/", image.mount_point.display()))
+        .output()
+        .context("failed to run cp")?;
+    if !output.status.success() {
+        anyhow::bail!("cp failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    try_inject_guest_bootstrap(&image.mount_point, inject_mycelium)?;
+
+    // An image that did not unmount cleanly must not be used as a base.
+    image.unmount()
 }
 
 /// Inject guest runtime binaries into a rootfs tree.
@@ -522,41 +621,29 @@ fn read_kernel_module(plain: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-fn calculate_dir_size(path: &Path) -> anyhow::Result<u64> {
-    let mut size = 0u64;
-    for entry in walkdir(path)? {
-        if let Ok(meta) = std::fs::metadata(&entry) {
-            if meta.is_file() {
-                size += meta.len();
+/// Measure a tree as `cp -a` will copy it: symlinks are entries of their own
+/// and hard links to the same file count once.
+fn tree_usage(root: &Path) -> std::io::Result<TreeUsage> {
+    let mut usage = TreeUsage::default();
+    let mut linked = HashSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            // Does not follow symlinks.
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.nlink() > 1 && !linked.insert((meta.dev(), meta.ino())) {
+                continue;
             }
+            usage.inodes += 1;
+            // Count at least a block per inode for directories, long symlinks
+            // and extended attributes.
+            usage.bytes += meta.len().div_ceil(BLOCK_SIZE).max(1) * BLOCK_SIZE;
         }
     }
-    Ok(size)
-}
-
-fn walkdir(path: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
-    let mut files = Vec::new();
-    fn walk(path: &Path, files: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
-        if path.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                let entry = entry?;
-                let ft = entry.file_type()?;
-                // Skip symlinks to avoid infinite loops
-                if ft.is_symlink() {
-                    continue;
-                }
-                let path = entry.path();
-                if ft.is_dir() {
-                    walk(&path, files)?;
-                } else {
-                    files.push(path);
-                }
-            }
-        }
-        Ok(())
-    }
-    walk(path, &mut files)?;
-    Ok(files)
+    Ok(usage)
 }
 
 #[cfg(test)]
@@ -765,5 +852,112 @@ mod tests {
         let zst = zstd::stream::encode_all(&b"zst"[..], 0).unwrap();
         std::fs::write(f.helpers.join("a.ko.zst"), zst).unwrap();
         assert_eq!(read_kernel_module(&plain).unwrap().unwrap(), b"zst");
+    }
+
+    #[test]
+    fn a_mount_point_that_still_has_content_is_never_emptied() {
+        let f = fixture();
+        std::fs::write(f.host.join("data"), b"image content").unwrap();
+        assert!(remove_mount_point(&f.host).is_err());
+
+        // Not a mount, so umount fails like it would for a busy one.
+        let image = MountedImage {
+            mount_point: f.host.clone(),
+            mounted: true,
+        };
+        assert!(image.unmount().is_err());
+        assert_eq!(
+            std::fs::read(f.host.join("data")).unwrap(),
+            b"image content"
+        );
+    }
+
+    #[test]
+    fn tree_usage_counts_inodes_and_rounds_to_blocks() {
+        let f = fixture();
+        std::fs::create_dir(f.rootfs.join("d")).unwrap();
+        std::fs::write(f.rootfs.join("d/one"), b"1").unwrap();
+        std::fs::write(f.rootfs.join("d/big"), vec![0; 4097]).unwrap();
+        std::fs::hard_link(f.rootfs.join("d/big"), f.rootfs.join("link")).unwrap();
+        symlink("/nonexistent", f.rootfs.join("sym")).unwrap();
+
+        let dir_blocks = std::fs::metadata(f.rootfs.join("d"))
+            .unwrap()
+            .len()
+            .div_ceil(BLOCK_SIZE)
+            .max(1);
+        assert_eq!(
+            tree_usage(&f.rootfs).unwrap(),
+            TreeUsage {
+                bytes: (dir_blocks + 1 + 2 + 1) * BLOCK_SIZE,
+                inodes: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn requested_size_must_fit_the_tree() {
+        let usage = TreeUsage::default();
+        assert_eq!(
+            resolve_ext4_image_size(&usage, None).unwrap(),
+            MIN_IMAGE_SIZE
+        );
+        assert!(resolve_ext4_image_size(&usage, Some(MIN_IMAGE_SIZE - 1)).is_err());
+        assert_eq!(
+            resolve_ext4_image_size(&usage, Some(MIN_IMAGE_SIZE * 2)).unwrap(),
+            MIN_IMAGE_SIZE * 2
+        );
+    }
+
+    /// Formats real (sparse) images; needs no root, only e2fsprogs.
+    #[test]
+    fn formatted_images_have_room_for_every_inode() {
+        let (Some(_), Some(dumpe2fs)) = (
+            find_command("mkfs.ext4", &["/usr/sbin/mkfs.ext4"]),
+            find_command("dumpe2fs", &["/usr/sbin/dumpe2fs"]),
+        ) else {
+            return;
+        };
+        let f = fixture();
+        let image = f.host.join("image");
+        for inodes in [10, 100_000, 1_000_000] {
+            // The worst case: nothing but tiny files.
+            let usage = TreeUsage {
+                bytes: inodes * BLOCK_SIZE,
+                inodes,
+            };
+            let size = resolve_ext4_image_size(&usage, None).unwrap();
+            format_ext4_image(&image, size, "rootfs", Some(inode_count(&usage, size))).unwrap();
+
+            let output = Command::new(&dumpe2fs)
+                .arg("-h")
+                .arg(&image)
+                .output()
+                .unwrap();
+            let header = String::from_utf8_lossy(&output.stdout).into_owned();
+            let field = |name: &str| -> u64 {
+                header
+                    .lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
+            };
+            assert!(field("Free inodes:") > inodes);
+            assert!(field("Free blocks:") * field("Block size:") > usage.bytes);
+        }
+    }
+
+    #[test]
+    fn a_failed_build_leaves_nothing_behind() {
+        if crate::permissions::is_root() {
+            return;
+        }
+        // Without root the loop mount fails after the image was formatted.
+        let f = fixture();
+        let image = f.host.join(".rootfs.ext4.img.tmp-1");
+        assert!(create_ext4_image(&image, &f.rootfs, false, None).is_err());
+        assert_eq!(std::fs::read_dir(&f.host).unwrap().count(), 0);
     }
 }
