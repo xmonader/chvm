@@ -1,22 +1,28 @@
 use nix::mount::{mount, MsFlags};
 
+/// Mount the pseudo filesystems. Fails if one of /proc, /sys and /dev, without
+/// which nothing else works, cannot be mounted; the others only get a warning.
 pub fn mount_essential() -> Result<(), Box<dyn std::error::Error>> {
+    let none = MsFlags::empty();
+    let shm = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
     let mounts = [
-        ("proc", "/proc", "proc", MsFlags::empty(), ""),
-        ("sysfs", "/sys", "sysfs", MsFlags::empty(), ""),
-        ("devtmpfs", "/dev", "devtmpfs", MsFlags::empty(), ""),
+        ("proc", "/proc", "proc", none, "", true),
+        ("sysfs", "/sys", "sysfs", none, "", true),
+        ("devtmpfs", "/dev", "devtmpfs", none, "", true),
         (
             "devpts",
             "/dev/pts",
             "devpts",
-            MsFlags::empty(),
+            none,
             "gid=5,mode=620",
+            false,
         ),
-        ("tmpfs", "/tmp", "tmpfs", MsFlags::empty(), ""),
-        ("tmpfs", "/run", "tmpfs", MsFlags::empty(), ""),
+        ("tmpfs", "/dev/shm", "tmpfs", shm, "mode=1777", false),
+        ("tmpfs", "/tmp", "tmpfs", none, "", false),
+        ("tmpfs", "/run", "tmpfs", none, "", false),
     ];
 
-    for (source, target, fstype, flags, data) in mounts {
+    for (source, target, fstype, flags, data, required) in mounts {
         if let Err(e) = std::fs::create_dir_all(target) {
             eprintln!("[init] Warning: Failed to create mount target {target}: {e}");
         }
@@ -25,6 +31,7 @@ pub fn mount_essential() -> Result<(), Box<dyn std::error::Error>> {
         match mount(Some(source), target, Some(fstype), flags, data_opt) {
             Ok(()) => {}
             Err(nix::errno::Errno::EBUSY) => {} // Already mounted
+            Err(e) if required => return Err(format!("mounting {target}: {e}").into()),
             Err(e) => eprintln!("[init] Warning: Failed to mount {target}: {e}"),
         }
     }
