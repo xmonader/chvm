@@ -1,5 +1,6 @@
 // NOTE: Keep in sync with chvm-lib/src/vsock/protocol.rs
 // (chvm-init is a separate guest binary and can't depend on chvm-lib).
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const VSOCK_PORT_EXEC: u32 = 1024;
@@ -9,10 +10,41 @@ const VSOCK_CID_ANY: u32 = 0xFFFFFFFF;
 /// Cap on concurrent handler threads so a connection flood can't exhaust guest
 /// memory by spawning unbounded threads. Shared across the exec/shell servers.
 const MAX_ACTIVE_HANDLERS: usize = 64;
+/// Extra handlers that may only turn the client away with an error, or accept
+/// a shutdown request.
+const RESERVED_HANDLERS: usize = 8;
 static ACTIVE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
 
+/// A claim on one handler slot, released on drop so that neither a panic nor
+/// a failure to start the handler can leak it.
+struct Slot {
+    overloaded: bool,
+}
+
+impl Slot {
+    fn claim() -> Option<Self> {
+        let before = ACTIVE_HANDLERS.fetch_add(1, Ordering::AcqRel);
+        if before >= MAX_ACTIVE_HANDLERS + RESERVED_HANDLERS {
+            ACTIVE_HANDLERS.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self {
+            overloaded: before >= MAX_ACTIVE_HANDLERS,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        ACTIVE_HANDLERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A connection handler; the flag says the server is over its session limit.
+type Handler = fn(OwnedFd, bool);
+
 /// Run a vsock server on the given port, dispatching connections to handler.
-fn run_server(port: u32, name: &str, handler: fn(i32)) {
+fn run_server(port: u32, name: &str, handler: Handler) {
     let fd = match create_vsock_listener(port) {
         Ok(fd) => fd,
         Err(e) => {
@@ -38,16 +70,14 @@ fn run_server(port: u32, name: &str, handler: fn(i32)) {
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
-        // Refuse the connection if too many handlers are already in flight.
-        if ACTIVE_HANDLERS.load(Ordering::Acquire) >= MAX_ACTIVE_HANDLERS {
+        let conn = unsafe { OwnedFd::from_raw_fd(conn_fd) };
+        let Some(slot) = Slot::claim() else {
             eprintln!("[init] {name}: handler limit reached, dropping connection");
-            unsafe { libc::close(conn_fd) };
             continue;
-        }
-        ACTIVE_HANDLERS.fetch_add(1, Ordering::AcqRel);
+        };
         std::thread::spawn(move || {
-            handler(conn_fd);
-            ACTIVE_HANDLERS.fetch_sub(1, Ordering::AcqRel);
+            handler(conn, slot.overloaded);
+            drop(slot);
         });
     }
 }
@@ -100,5 +130,28 @@ fn create_vsock_listener(port: u32) -> Result<i32, String> {
         }
 
         Ok(fd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_are_released_on_panic_and_bounded() {
+        let result = std::thread::spawn(|| {
+            let _slot = Slot::claim().unwrap();
+            panic!("handler bug");
+        })
+        .join();
+        assert!(result.is_err());
+        assert_eq!(ACTIVE_HANDLERS.load(Ordering::Acquire), 0);
+
+        let slots: Vec<_> = std::iter::from_fn(Slot::claim).collect();
+        assert_eq!(slots.len(), MAX_ACTIVE_HANDLERS + RESERVED_HANDLERS);
+        assert!(!slots[MAX_ACTIVE_HANDLERS - 1].overloaded);
+        assert!(slots[MAX_ACTIVE_HANDLERS].overloaded);
+        drop(slots);
+        assert_eq!(ACTIVE_HANDLERS.load(Ordering::Acquire), 0);
     }
 }

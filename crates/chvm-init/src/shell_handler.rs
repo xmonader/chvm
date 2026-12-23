@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -82,8 +82,12 @@ impl ResizeParser {
     }
 }
 
-pub fn handle_shell(fd: i32) {
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+pub fn handle_shell(conn: OwnedFd, overloaded: bool) {
+    let file = std::fs::File::from(conn);
+    if overloaded {
+        let _ = writeln!(&file, "too many exec/attach sessions in this VM\r");
+        return;
+    }
 
     // Find a shell
     let shell = ["/bin/bash", "/bin/ash", "/bin/sh"]
