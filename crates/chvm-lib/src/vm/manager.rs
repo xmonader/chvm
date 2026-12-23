@@ -202,7 +202,6 @@ impl VmManager {
             // We have the lock, so whoever was starting it is gone.
             info!(vm_id = %vm_id, "Cleaning up after an interrupted start");
             let vm_dir = self.paths.vm_dir(vm_id);
-            state.start_in_progress = true;
             let interrupted = ChvmError::Other("interrupted".into());
             self.fail_start(&mut state, &vm_dir, &interrupted).await;
             return Ok(true);

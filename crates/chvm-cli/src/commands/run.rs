@@ -1,9 +1,15 @@
 use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
+
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::cli::RunArgs;
 use crate::commands::build_create_options;
 use crate::commands::console_log::ConsoleLog;
+use chvm_lib::error::ChvmError;
+use chvm_lib::hypervisor::process::{log_tail, STDERR_LOG, VMM_LOG};
+use chvm_lib::vm::manager::DEFAULT_STOP_TIMEOUT;
 use chvm_lib::vm::state::{RuntimeState, VmState};
 use chvm_lib::vm::VmManager;
 
@@ -11,6 +17,7 @@ use chvm_lib::vm::VmManager;
 pub const EXIT_CHVM_FAILED: i32 = 125;
 /// The workload was killed before it could report a code (128 + SIGKILL).
 const EXIT_KILLED: i32 = 137;
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Returns the exit code of the workload, or 0 with `--detach`.
 pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<i32> {
@@ -20,8 +27,16 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
     let state = manager.create(opts).await?;
     println!("{}", state.id);
 
+    // From here on Ctrl-C must not end chvm before the VM. During the start it
+    // is only remembered: an interrupted start would have to be undone.
+    let mut signals = StopSignals::new()?;
+    let vm_dir = manager.paths.vm_dir(&state.id);
+
     // Start VM
     if let Err(e) = manager.start(&state.id).await {
+        // The error has the output of the hypervisor, but not of the guest,
+        // which is about to be deleted.
+        eprint_tails(&vm_dir, &["console.log"]);
         if let Err(remove_err) = manager.remove(&state.id, true).await {
             eprintln!("Warning: Failed to clean up VM after start failure: {remove_err}");
         }
@@ -33,23 +48,35 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
         return Ok(0);
     }
 
+    let pid = manager.state_store.get(&state.id)?.vmm_pid;
     let mut log = ConsoleLog::of(manager, &state);
     let ended = loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let stop = tokio::select! {
+            () = tokio::time::sleep(POLL_INTERVAL) => false,
+            () = signals.next() => true,
+        };
+        show_new(&mut log);
+        if stop {
+            stop_vm(manager, &state, &mut log, &mut signals).await;
+        }
         // Only this VM is ours to look after.
         match manager.refresh_vm(&state.id).await {
-            Ok(Some(s)) if s.status == VmState::Running => {}
+            Ok(Some(s)) if s.status == VmState::Running => {
+                if s.vmm_pid != pid {
+                    anyhow::bail!("container {} was restarted by another chvm", state.name);
+                }
+            }
             Ok(ended) => break ended,
             Err(e) => eprintln!("Warning: Failed to refresh VM status: {e}"),
         }
     };
 
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(&log.read_new()?);
-    let _ = stdout.write_all(&log.finish());
-    let _ = stdout.flush();
-    drop(stdout);
+    show_new(&mut log);
+    show(&log.finish());
 
+    if ended.as_ref().is_some_and(|s| s.status == VmState::Failed) {
+        eprint_tails(&vm_dir, &[STDERR_LOG, VMM_LOG]);
+    }
     // Remove if --rm
     if args.rm && ended.is_some() {
         if let Err(e) = manager.remove(&state.id, true).await {
@@ -57,6 +84,80 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
         }
     }
     exit_code(ended.as_ref())
+}
+
+/// Stop the VM gracefully, showing what it still prints, or by force on a
+/// second signal.
+async fn stop_vm(
+    manager: &mut VmManager,
+    state: &RuntimeState,
+    log: &mut ConsoleLog,
+    signals: &mut StopSignals,
+) {
+    eprintln!("Stopping {} (interrupt again to force)", state.name);
+    let graceful = {
+        let mut stop = std::pin::pin!(manager.stop(&state.id, DEFAULT_STOP_TIMEOUT));
+        loop {
+            tokio::select! {
+                result = &mut stop => break Some(result),
+                () = signals.next() => break None,
+                () = tokio::time::sleep(POLL_INTERVAL) => show_new(log),
+            }
+        }
+    };
+    let result = match graceful {
+        Some(result) => result,
+        None => manager.stop(&state.id, Duration::ZERO).await,
+    };
+    match result {
+        // It may have ended by itself meanwhile.
+        Ok(()) | Err(ChvmError::VmNotRunning) => {}
+        Err(e) => eprintln!("Warning: Failed to stop {}: {e}", state.name),
+    }
+}
+
+/// SIGINT and SIGTERM, caught for as long as this exists.
+struct StopSignals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl StopSignals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+        }
+    }
+}
+
+fn show_new(log: &mut ConsoleLog) {
+    match log.read_new() {
+        Ok(data) => show(&data),
+        Err(e) => eprintln!("Warning: Failed to read the console log: {e}"),
+    }
+}
+
+/// Our reader may be gone, but the VM still has to be looked after.
+fn show(data: &[u8]) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(data).and_then(|()| stdout.flush());
+}
+
+fn eprint_tails(vm_dir: &Path, logs: &[&str]) {
+    for name in logs {
+        let tail = log_tail(&vm_dir.join(name));
+        if !tail.is_empty() {
+            eprintln!("{}", tail.trim_start());
+        }
+    }
 }
 
 /// The exit code for a VM that has ended; `None` if it was removed meanwhile.
@@ -72,5 +173,28 @@ fn exit_code(ended: Option<&RuntimeState>) -> anyhow::Result<i32> {
         }
         // Forced to stop by another chvm.
         _ => Ok(EXIT_KILLED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn signals_are_caught_and_remembered_until_asked_for() {
+        let mut signals = StopSignals::new().unwrap();
+        for signal in ["-INT", "-TERM"] {
+            let own_pid = std::process::id().to_string();
+            let kill = std::process::Command::new("kill")
+                .args([signal, &own_pid])
+                .status();
+            assert!(kill.unwrap().success());
+            signals.next().await;
+        }
+    }
+
+    #[test]
+    fn a_removed_vm_counts_as_killed() {
+        assert_eq!(exit_code(None).unwrap(), EXIT_KILLED);
     }
 }
