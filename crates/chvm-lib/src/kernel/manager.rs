@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use flate2::read::GzDecoder;
 use tracing::info;
 
-use super::extract::extract_vmlinux;
+use super::extract::{extract_vmlinux, validate_bootable_kernel};
 use crate::error::{ChvmError, Result};
+
+/// Name of the symlink that designates the default kernel.
+const DEFAULT_KERNEL: &str = "vmlinux";
 
 /// Kernel capability information.
 #[derive(Debug, Clone)]
@@ -118,6 +121,11 @@ impl KernelManager {
                 continue;
             }
 
+            // Staging files of an interrupted extraction or default change.
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+
             let path = entry.path();
             let is_symlink = ft.is_symlink();
 
@@ -144,16 +152,44 @@ impl KernelManager {
         Ok(kernels)
     }
 
-    /// Set the default kernel by creating a symlink.
+    /// Make `kernel_name`, a kernel in the kernel directory, the default by
+    /// atomically pointing the `vmlinux` symlink at it.
     pub fn set_default(&self, kernel_name: &str) -> Result<()> {
-        let kernel_path = self.kernel_dir.join(kernel_name);
-        if !kernel_path.exists() {
-            return Err(ChvmError::KernelNotFound(kernel_name.to_string()));
+        if kernel_name == DEFAULT_KERNEL {
+            return Err(ChvmError::Other(format!(
+                "'{DEFAULT_KERNEL}' is the default link itself; name the kernel it should point to"
+            )));
+        }
+        if kernel_name.is_empty() || kernel_name.starts_with('.') || kernel_name.contains('/') {
+            return Err(ChvmError::Other(format!(
+                "invalid kernel name '{kernel_name}': expected the name of a file in {}",
+                self.kernel_dir.display()
+            )));
         }
 
-        let symlink_path = self.kernel_dir.join("vmlinux");
-        let _ = std::fs::remove_file(&symlink_path);
-        std::os::unix::fs::symlink(kernel_name, &symlink_path)?;
+        let target = validate_bootable_kernel(&self.kernel_dir.join(kernel_name))?;
+
+        // Replacing a real file here would delete a kernel, and possibly the
+        // very one `kernel_name` links to.
+        let link = self.kernel_dir.join(DEFAULT_KERNEL);
+        if std::fs::symlink_metadata(&link).is_ok_and(|m| !m.is_symlink()) {
+            return Err(ChvmError::Other(format!(
+                "{} is a kernel, not a link to one; rename it first (for example to \
+                 vmlinux-custom)",
+                link.display()
+            )));
+        }
+
+        let staged = self
+            .kernel_dir
+            .join(format!(".{DEFAULT_KERNEL}.tmp-{}", std::process::id()));
+        let _ = std::fs::remove_file(&staged);
+        std::os::unix::fs::symlink(kernel_name, &staged)?;
+        if let Err(e) = std::fs::rename(&staged, &link) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e.into());
+        }
+        info!(kernel = %target.display(), "Default kernel set");
         Ok(())
     }
 
@@ -419,5 +455,65 @@ mod tests {
         std::fs::write(&kernel, b"kernel").unwrap();
 
         assert!(manager.kernel_supports_virtiofs_root(&kernel));
+    }
+
+    const ELF: &[u8] = b"\x7fELF kernel";
+
+    /// A kernel directory holding ELF files with the given names.
+    fn kernel_dir(names: &[&str]) -> (tempfile::TempDir, KernelManager) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            std::fs::write(dir.path().join(name), ELF).unwrap();
+        }
+        let manager = KernelManager::new(dir.path());
+        (dir, manager)
+    }
+
+    #[test]
+    fn set_default_links_atomically_and_can_be_changed() {
+        let (dir, manager) = kernel_dir(&["vmlinux-a", "vmlinux-b"]);
+        for name in ["vmlinux-a", "vmlinux-b"] {
+            manager.set_default(name).unwrap();
+            let link = std::fs::read_link(dir.path().join("vmlinux")).unwrap();
+            assert_eq!(link, Path::new(name));
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn set_default_rejects_bad_targets_and_keeps_the_current_default() {
+        let (dir, manager) = kernel_dir(&["vmlinux-a"]);
+        std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
+        manager.set_default("vmlinux-a").unwrap();
+
+        for bad in [
+            "vmlinux",
+            "",
+            ".",
+            "..",
+            "../vmlinux-a",
+            "/bin/sh",
+            "notes.txt",
+            "missing",
+        ] {
+            assert!(manager.set_default(bad).is_err(), "{bad:?}");
+            let link = std::fs::read_link(dir.path().join("vmlinux")).unwrap();
+            assert_eq!(link, Path::new("vmlinux-a"));
+        }
+    }
+
+    #[test]
+    fn set_default_does_not_delete_a_real_default_kernel() {
+        let (dir, manager) = kernel_dir(&["vmlinux", "vmlinux-a"]);
+        assert!(manager.set_default("vmlinux-a").is_err());
+        assert_eq!(std::fs::read(dir.path().join("vmlinux")).unwrap(), ELF);
+    }
+
+    #[test]
+    fn staging_files_are_not_listed() {
+        let (_dir, manager) = kernel_dir(&["vmlinux-a", ".vmlinux.tmp-1", ".tmpXyz"]);
+        let kernels = manager.list_kernels().unwrap();
+        assert_eq!(kernels.len(), 1);
+        assert_eq!(kernels[0].name, "vmlinux-a");
     }
 }
