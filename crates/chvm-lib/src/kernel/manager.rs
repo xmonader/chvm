@@ -1,12 +1,24 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use flate2::read::GzDecoder;
-use tracing::info;
+use tracing::{info, warn};
 
+use super::extract::{extract_vmlinux, validate_bootable_kernel};
 use crate::error::{ChvmError, Result};
+
+/// Name of the symlink that designates the default kernel.
+const DEFAULT_KERNEL: &str = "vmlinux";
+
+/// Whether a kernel can run a VM, as far as we can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Suitability {
+    Suitable,
+    Unsuitable,
+    /// Its config could not be found and its name says nothing.
+    Unknown,
+}
 
 /// Kernel capability information.
 #[derive(Debug, Clone)]
@@ -52,49 +64,49 @@ impl KernelManager {
             )));
         }
 
-        // For mycelium, prefer kernel with IPv6 + TUN
-        if network_mode == "mycelium" {
-            let default = self.kernel_dir.join("vmlinux");
-            if default.exists() && self.kernel_supports_runtime(&default, true) {
+        let mycelium = network_mode == "mycelium";
+
+        // The default is the user's explicit choice. Only pass over it when it
+        // is known not to work, not when that merely cannot be determined.
+        let default = self.kernel_dir.join(DEFAULT_KERNEL);
+        if default.exists() {
+            if self.kernel_suitability(&default, mycelium) != Suitability::Unsuitable {
                 return Ok(default.to_string_lossy().to_string());
             }
+            warn!(
+                kernel = %default.display(),
+                network_mode,
+                "Default kernel lacks features this VM needs, looking for another"
+            );
+        }
 
-            let mycelium_kernel = self.kernel_dir.join("vmlinux-mycelium");
-            if mycelium_kernel.exists() {
-                return Ok(mycelium_kernel.to_string_lossy().to_string());
-            }
+        let mut candidates = Vec::new();
+        if mycelium {
+            candidates.push(self.kernel_dir.join("vmlinux-mycelium"));
+        }
+        candidates.extend(custom_kernels_newest_first(&kernels));
+        if mycelium {
+            candidates.push(self.kernel_dir.join("vmlinux-host"));
+        }
+        if let Some(kernel) = candidates.iter().find(|path| {
+            path.exists() && self.kernel_suitability(path, mycelium) != Suitability::Unsuitable
+        }) {
+            return Ok(kernel.to_string_lossy().to_string());
+        }
 
-            if let Some(custom) = self.find_custom_kernel(&kernels) {
-                return Ok(custom.to_string_lossy().to_string());
-            }
-
-            let host_kernel = self.kernel_dir.join("vmlinux-host");
-            if host_kernel.exists() {
-                return Ok(host_kernel.to_string_lossy().to_string());
-            }
-
-            // Try to extract host kernel
+        if mycelium {
             if let Ok(path) = self.extract_host_kernel() {
                 return Ok(path);
             }
         }
 
-        // Default: vmlinux symlink or first available
-        let default = self.kernel_dir.join("vmlinux");
-        if default.exists() && self.kernel_supports_runtime(&default, false) {
-            return Ok(default.to_string_lossy().to_string());
-        }
-
-        if let Some(custom) = self.find_custom_kernel(&kernels) {
-            return Ok(custom.to_string_lossy().to_string());
-        }
-
+        // Nothing better: let the user's default, or whatever there is, try.
         if default.exists() {
             return Ok(default.to_string_lossy().to_string());
         }
-
         kernels
-            .first()
+            .iter()
+            .find(|k| k.path.exists())
             .map(|k| k.path.to_string_lossy().to_string())
             .ok_or_else(|| ChvmError::KernelNotFound("no suitable kernel found".into()))
     }
@@ -115,6 +127,11 @@ impl KernelManager {
                 Err(_) => continue,
             };
             if ft.is_dir() {
+                continue;
+            }
+
+            // Staging files of an interrupted extraction or default change.
+            if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
 
@@ -141,26 +158,56 @@ impl KernelManager {
             });
         }
 
+        kernels.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(kernels)
     }
 
-    /// Set the default kernel by creating a symlink.
+    /// Make `kernel_name`, a kernel in the kernel directory, the default by
+    /// atomically pointing the `vmlinux` symlink at it.
     pub fn set_default(&self, kernel_name: &str) -> Result<()> {
-        let kernel_path = self.kernel_dir.join(kernel_name);
-        if !kernel_path.exists() {
-            return Err(ChvmError::KernelNotFound(kernel_name.to_string()));
+        if kernel_name == DEFAULT_KERNEL {
+            return Err(ChvmError::Other(format!(
+                "'{DEFAULT_KERNEL}' is the default link itself; name the kernel it should point to"
+            )));
+        }
+        if kernel_name.is_empty() || kernel_name.starts_with('.') || kernel_name.contains('/') {
+            return Err(ChvmError::Other(format!(
+                "invalid kernel name '{kernel_name}': expected the name of a file in {}",
+                self.kernel_dir.display()
+            )));
         }
 
-        let symlink_path = self.kernel_dir.join("vmlinux");
-        let _ = std::fs::remove_file(&symlink_path);
-        std::os::unix::fs::symlink(kernel_name, &symlink_path)?;
+        let target = validate_bootable_kernel(&self.kernel_dir.join(kernel_name))?;
+
+        // Replacing a real file here would delete a kernel, and possibly the
+        // very one `kernel_name` links to.
+        let link = self.kernel_dir.join(DEFAULT_KERNEL);
+        if std::fs::symlink_metadata(&link).is_ok_and(|m| !m.is_symlink()) {
+            return Err(ChvmError::Other(format!(
+                "{} is a kernel, not a link to one; rename it first (for example to \
+                 vmlinux-custom)",
+                link.display()
+            )));
+        }
+
+        let staged = self
+            .kernel_dir
+            .join(format!(".{DEFAULT_KERNEL}.tmp-{}", std::process::id()));
+        let _ = std::fs::remove_file(&staged);
+        std::os::unix::fs::symlink(kernel_name, &staged)?;
+        if let Err(e) = std::fs::rename(&staged, &link) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e.into());
+        }
+        info!(kernel = %target.display(), "Default kernel set");
         Ok(())
     }
 
     /// Extract vmlinux from the running host's kernel.
     pub fn extract_host_kernel(&self) -> Result<String> {
-        let uname = Command::new("uname").arg("-r").output()?;
-        let version = String::from_utf8_lossy(&uname.stdout).trim().to_string();
+        let version = running_kernel_release().ok_or_else(|| {
+            ChvmError::KernelNotFound("could not determine the running kernel's version".into())
+        })?;
 
         let possible_paths = [
             format!("/boot/vmlinuz-{version}"),
@@ -183,22 +230,11 @@ impl KernelManager {
         std::fs::create_dir_all(&self.kernel_dir)?;
         let dest = self.kernel_dir.join("vmlinux-host");
 
-        extract_vmlinux(kernel_image, &dest)?;
-
-        // Verify
-        let meta = std::fs::metadata(&dest)?;
-        if meta.len() < 1_000_000 {
-            let _ = std::fs::remove_file(&dest);
-            return Err(ChvmError::KernelNotFound(format!(
-                "extracted kernel too small ({} bytes)",
-                meta.len()
-            )));
-        }
-
+        extract_vmlinux(Path::new(kernel_image), &dest)?;
         Ok(dest.to_string_lossy().to_string())
     }
 
-    /// Detect kernel capabilities by checking embedded config.
+    /// Detect kernel capabilities from the kernel's build config, if found.
     pub fn detect_capabilities(&self, kernel_path: &Path) -> Option<KernelCapabilities> {
         let config = extract_kernel_config(kernel_path)?;
 
@@ -216,7 +252,9 @@ impl KernelManager {
         }
 
         let host_kernel = self.kernel_dir.join("vmlinux-host");
-        if host_kernel.exists() {
+        if host_kernel.exists()
+            && self.kernel_suitability(&host_kernel, true) != Suitability::Unsuitable
+        {
             return (true, "Host kernel available for mycelium support.".into());
         }
 
@@ -247,33 +285,25 @@ impl KernelManager {
         )
     }
 
-    fn kernel_supports_runtime(&self, path: &Path, require_mycelium: bool) -> bool {
+    fn kernel_suitability(&self, path: &Path, mycelium: bool) -> Suitability {
         if let Some(caps) = self.detect_capabilities(path) {
-            let has_core = caps.has_vsock && caps.has_virtio_block;
-            return if require_mycelium {
-                has_core && caps.has_ipv6 && caps.has_tun
+            let core = caps.has_vsock && caps.has_virtio_block;
+            return if core && (!mycelium || (caps.has_ipv6 && caps.has_tun)) {
+                Suitability::Suitable
             } else {
-                has_core
+                Suitability::Unsuitable
             };
         }
 
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let name = resolved
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-
+        let name = resolved_name(path);
         if name.contains("chvm") {
-            return true;
+            Suitability::Suitable
+        } else if name.contains("firecracker") {
+            // Built without the vsock and virtio drivers chvm relies on.
+            Suitability::Unsuitable
+        } else {
+            Suitability::Unknown
         }
-        if name.contains("firecracker") {
-            return false;
-        }
-        if name.contains("host") {
-            return false;
-        }
-
-        false
     }
 
     pub fn kernel_supports_virtiofs_root(&self, path: &Path) -> bool {
@@ -281,54 +311,126 @@ impl KernelManager {
             return caps.can_boot_virtiofs_root;
         }
 
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let name = resolved
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-
-        if name.contains("chvm") {
-            return true;
-        }
-        if name.contains("host") {
-            return false;
-        }
-
-        false
-    }
-
-    fn find_custom_kernel(&self, kernels: &[KernelInfo]) -> Option<PathBuf> {
-        let mut candidates: Vec<&KernelInfo> = kernels
-            .iter()
-            .filter(|kernel| kernel.name.starts_with("vmlinux-chvm"))
-            .collect();
-        candidates.sort_by(|a, b| a.name.cmp(&b.name));
-        candidates.last().map(|kernel| kernel.path.clone())
+        resolved_name(path).contains("chvm")
     }
 }
 
+/// File name of a kernel after following links.
+fn resolved_name(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Kernels built by scripts/build-kernel.sh, `vmlinux-chvm-<version>`.
+fn custom_kernels_newest_first(kernels: &[KernelInfo]) -> Vec<PathBuf> {
+    let mut custom: Vec<_> = kernels
+        .iter()
+        .filter_map(|k| {
+            let version = k.name.strip_prefix("vmlinux-chvm")?;
+            Some((version_key(version), &k.name, &k.path))
+        })
+        .collect();
+    custom.sort();
+    custom
+        .into_iter()
+        .rev()
+        .map(|(_, _, path)| path.clone())
+        .collect()
+}
+
+/// Ordering key for `[-]6.6.70[-rcN][-suffix]`: numeric components, then the
+/// release candidate number, with a release after all of its candidates.
+fn version_key(version: &str) -> (Vec<u64>, u64) {
+    let version = version.trim_start_matches('-');
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    let (numbers, suffix) = version.split_at(end);
+    let components = numbers.split('.').map_while(|n| n.parse().ok()).collect();
+    let candidate = suffix
+        .strip_prefix("-rc")
+        .and_then(|rc| {
+            let digits = rc.find(|c: char| !c.is_ascii_digit()).unwrap_or(rc.len());
+            rc[..digits].parse().ok()
+        })
+        .unwrap_or(u64::MAX);
+    (components, candidate)
+}
+
 fn extract_kernel_config(kernel_path: &Path) -> Option<HashMap<String, String>> {
-    // Try embedded IKCONFIG
     let data = std::fs::read(kernel_path).ok()?;
-    let magic_start = b"IKCFG_ST";
-    let magic_end = b"IKCFG_ED";
+    embedded_config(&data)
+        .or_else(|| {
+            host_config(
+                kernel_release(&data)?,
+                &running_kernel_release()?,
+                Path::new("/"),
+            )
+        })
+        .map(|config| parse_kernel_config(&config))
+}
 
-    let start = data
-        .windows(magic_start.len())
-        .position(|w| w == magic_start)?
-        + magic_start.len();
+/// The config a CONFIG_IKCONFIG kernel carries.
+fn embedded_config(data: &[u8]) -> Option<String> {
+    let start = find(data, b"IKCFG_ST")? + b"IKCFG_ST".len();
+    let end = start + find(&data[start..], b"IKCFG_ED")?;
+    let mut config = String::new();
+    GzDecoder::new(&data[start..end])
+        .read_to_string(&mut config)
+        .ok()?;
+    Some(config)
+}
 
-    let end = data[start..]
-        .windows(magic_end.len())
-        .position(|w| w == magic_end)?
-        + start;
+/// The host's copy of the config of kernel `release`. Distribution kernels
+/// usually have no embedded config, so this is what describes a kernel
+/// extracted from the host. Going by the release in the kernel itself keeps a
+/// config from being used for another kernel, e.g. after a host upgrade.
+fn host_config(release: &str, running_release: &str, root: &Path) -> Option<String> {
+    if release == running_release {
+        if let Ok(file) = std::fs::File::open(root.join("proc/config.gz")) {
+            let mut config = String::new();
+            if GzDecoder::new(file).read_to_string(&mut config).is_ok() {
+                return Some(config);
+            }
+        }
+    }
+    std::fs::read_to_string(root.join(format!("boot/config-{release}"))).ok()
+}
 
-    let config_data = &data[start..end];
-    let mut decoder = GzDecoder::new(config_data);
-    let mut decompressed = String::new();
-    decoder.read_to_string(&mut decompressed).ok()?;
+/// Release (`uname -r`) from the `Linux version <release> (...` banner.
+fn kernel_release(data: &[u8]) -> Option<&str> {
+    const BANNER: &[u8] = b"Linux version ";
+    let mut rest = data;
+    while let Some(at) = find(rest, BANNER) {
+        rest = &rest[at + BANNER.len()..];
+        let head = &rest[..rest.len().min(128)];
+        let Some(end) = head.iter().position(|&b| b == b' ') else {
+            continue;
+        };
+        // Other strings match too (e.g. a "%s" format), and the release ends
+        // up in a file name.
+        if head[0].is_ascii_digit()
+            && head[..end]
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b"._-+~".contains(&b))
+        {
+            return std::str::from_utf8(&head[..end]).ok();
+        }
+    }
+    None
+}
 
-    Some(parse_kernel_config(&decompressed))
+pub(super) fn running_kernel_release() -> Option<String> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    Some(release.trim().to_string()).filter(|r| !r.is_empty())
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn parse_kernel_config(data: &str) -> HashMap<String, String> {
@@ -373,98 +475,6 @@ fn kernel_capabilities_from_config(config: &HashMap<String, String>) -> KernelCa
             .map(|v| v == "y" || v == "m")
             .unwrap_or(false),
     }
-}
-
-fn extract_vmlinux(src: &str, dest: &Path) -> Result<()> {
-    let data = std::fs::read(src)?;
-
-    let elf_magic = [0x7f, 0x45, 0x4c, 0x46]; // "\x7fELF"
-
-    // Check if already ELF
-    if data.len() > 4 && data[..4] == elf_magic {
-        std::fs::write(dest, &data)?;
-        return Ok(());
-    }
-
-    // Try using the system's extract-vmlinux script (most reliable)
-    if let Ok(uname) = Command::new("uname").arg("-r").output() {
-        let version = String::from_utf8_lossy(&uname.stdout).trim().to_string();
-        let script = format!("/usr/src/linux-headers-{version}/scripts/extract-vmlinux");
-        if Path::new(&script).exists() {
-            let output = Command::new("bash").arg(&script).arg(src).output()?;
-            if output.status.success() && output.stdout.len() > 4 && output.stdout[..4] == elf_magic
-            {
-                std::fs::write(dest, &output.stdout)?;
-                return Ok(());
-            }
-        }
-    }
-
-    // Find gzip compressed ELF
-    let gzip_magic = [0x1f, 0x8b];
-    for i in 0..data.len().saturating_sub(2) {
-        if data[i] == gzip_magic[0] && data[i + 1] == gzip_magic[1] {
-            let mut decoder = GzDecoder::new(&data[i..]);
-            let mut decompressed = Vec::new();
-            if decoder.read_to_end(&mut decompressed).is_ok()
-                && decompressed.len() > 4
-                && decompressed[..4] == elf_magic
-            {
-                std::fs::write(dest, &decompressed)?;
-                return Ok(());
-            }
-        }
-    }
-
-    // Try finding compressed streams within the bzImage and decompressing them
-    let magic_bytes: &[(&str, &[u8])] = &[
-        ("zstd", &[0x28, 0xb5, 0x2f, 0xfd]),
-        ("lz4", &[0x02, 0x21, 0x4c, 0x18]),
-        ("xz", &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]),
-    ];
-
-    for (tool, magic) in magic_bytes {
-        for i in 0..data.len().saturating_sub(magic.len()) {
-            if data[i..i + magic.len()] == **magic
-                && try_decompress_with_tool(&data[i..], dest, tool)?
-            {
-                return Ok(());
-            }
-        }
-    }
-
-    Err(ChvmError::KernelNotFound(
-        "could not extract vmlinux from kernel image".into(),
-    ))
-}
-
-fn try_decompress_with_tool(data: &[u8], dest: &Path, tool: &str) -> Result<bool> {
-    if Command::new("which")
-        .arg(tool)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        let tmp = tempfile::NamedTempFile::new()?;
-        std::fs::write(tmp.path(), data)?;
-
-        let output = Command::new(tool)
-            .args(["-d", "-c"])
-            .arg(tmp.path())
-            .output()?;
-
-        // Success is judged by the ELF magic, not the exit status: the
-        // compressed vmlinux frame is followed by bzImage setup data in the
-        // same buffer, so the tools exit nonzero ("unsupported format")
-        // after decoding it correctly (zstd does this on Ubuntu 24.04
-        // kernels, making extract-host fail despite a valid vmlinux).
-        let elf_magic = [0x7f, 0x45, 0x4c, 0x46];
-        if output.stdout.len() > 4 && output.stdout[..4] == elf_magic {
-            std::fs::write(dest, &output.stdout)?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -518,55 +528,154 @@ mod tests {
         assert!(manager.kernel_supports_virtiofs_root(&kernel));
     }
 
-    #[test]
-    fn tool_decompress_accepts_vmlinux_with_trailing_bzimage_data() {
-        if Command::new("which")
-            .arg("zstd")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-        {
-            eprintln!("zstd CLI not available — skipping");
-            return;
+    const ELF: &[u8] = b"\x7fELF kernel";
+
+    /// A kernel directory holding ELF files with the given names.
+    fn kernel_dir(names: &[&str]) -> (tempfile::TempDir, KernelManager) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            std::fs::write(dir.path().join(name), ELF).unwrap();
         }
+        let manager = KernelManager::new(dir.path());
+        (dir, manager)
+    }
 
-        // Fake vmlinux: ELF magic + payload, zstd-compressed, followed by
-        // trailing garbage that stands in for bzImage setup data. The zstd CLI
-        // decodes the frame but exits nonzero on the trailing data — exactly
-        // what Ubuntu 24.04 kernels produce and what extract-host must accept.
-        let mut vmlinux = vec![0x7f, 0x45, 0x4c, 0x46];
-        vmlinux.extend_from_slice(&[0x42; 4096]);
-        let mut compressed = zstd::encode_all(&vmlinux[..], 3).unwrap();
-        compressed.extend_from_slice(&[0x00; 1024]);
-
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("bzimage-tail");
-        let dest = tmp.path().join("vmlinux");
-        std::fs::write(&src, &compressed).unwrap();
-
-        assert!(try_decompress_with_tool(&std::fs::read(&src).unwrap(), &dest, "zstd").unwrap());
-        let extracted = std::fs::read(&dest).unwrap();
-        assert_eq!(extracted, vmlinux);
+    /// A kernel image with an embedded config.
+    fn kernel_with_config(config: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        encoder.write_all(config.as_bytes()).unwrap();
+        [ELF, b"IKCFG_ST", &encoder.finish().unwrap(), b"IKCFG_ED"].concat()
     }
 
     #[test]
-    fn tool_decompress_rejects_garbage() {
-        if Command::new("which")
-            .arg("zstd")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-        {
-            eprintln!("zstd CLI not available — skipping");
-            return;
+    fn set_default_links_atomically_and_can_be_changed() {
+        let (dir, manager) = kernel_dir(&["vmlinux-a", "vmlinux-b"]);
+        for name in ["vmlinux-a", "vmlinux-b"] {
+            manager.set_default(name).unwrap();
+            let link = std::fs::read_link(dir.path().join("vmlinux")).unwrap();
+            assert_eq!(link, Path::new(name));
         }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 
-        let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("vmlinux");
+    #[test]
+    fn set_default_rejects_bad_targets_and_keeps_the_current_default() {
+        let (dir, manager) = kernel_dir(&["vmlinux-a"]);
+        std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
+        manager.set_default("vmlinux-a").unwrap();
 
-        assert!(
-            !try_decompress_with_tool(&[0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3], &dest, "zstd").unwrap()
-        );
-        assert!(!dest.exists());
+        for bad in [
+            "vmlinux",
+            "",
+            ".",
+            "..",
+            "../vmlinux-a",
+            "/bin/sh",
+            "notes.txt",
+            "missing",
+        ] {
+            assert!(manager.set_default(bad).is_err(), "{bad:?}");
+            let link = std::fs::read_link(dir.path().join("vmlinux")).unwrap();
+            assert_eq!(link, Path::new("vmlinux-a"));
+        }
+    }
+
+    #[test]
+    fn set_default_does_not_delete_a_real_default_kernel() {
+        let (dir, manager) = kernel_dir(&["vmlinux", "vmlinux-a"]);
+        assert!(manager.set_default("vmlinux-a").is_err());
+        assert_eq!(std::fs::read(dir.path().join("vmlinux")).unwrap(), ELF);
+    }
+
+    #[test]
+    fn explicit_default_wins_when_its_config_is_unknown() {
+        let (dir, manager) = kernel_dir(&["vmlinux-mine", "vmlinux-chvm-6.6.70"]);
+        manager.set_default("vmlinux-mine").unwrap();
+        let default = dir.path().join("vmlinux").to_string_lossy().to_string();
+        for mode in ["tap", "mycelium"] {
+            assert_eq!(manager.select_kernel(mode).unwrap(), default);
+        }
+    }
+
+    #[test]
+    fn default_known_to_lack_drivers_is_passed_over() {
+        let (dir, manager) = kernel_dir(&["vmlinux-chvm-6.6.70"]);
+        let core = "CONFIG_VIRTIO_BLK=y\nCONFIG_VSOCKETS=y\n";
+        std::fs::write(dir.path().join("vmlinux-mine"), kernel_with_config(core)).unwrap();
+        manager.set_default("vmlinux-mine").unwrap();
+
+        assert!(manager.select_kernel("tap").unwrap().ends_with("/vmlinux"));
+        // No IPv6 and TUN.
+        assert!(manager
+            .select_kernel("mycelium")
+            .unwrap()
+            .ends_with("/vmlinux-chvm-6.6.70"));
+    }
+
+    #[test]
+    fn newest_custom_kernel_is_chosen_numerically() {
+        let (_dir, manager) =
+            kernel_dir(&["vmlinux-chvm-6.6.9", "vmlinux-chvm-6.6.70", "vmlinux-chvm"]);
+        assert!(manager
+            .select_kernel("tap")
+            .unwrap()
+            .ends_with("/vmlinux-chvm-6.6.70"));
+    }
+
+    #[test]
+    fn versions_order_numerically_with_candidates_before_releases() {
+        let ascending = [
+            "",
+            "-5.15",
+            "-6.6.9",
+            "-6.6.70",
+            "-6.10-rc2",
+            "-6.10-rc10",
+            "-6.10",
+            "-6.10.1",
+        ];
+        for pair in ascending.windows(2) {
+            assert!(version_key(pair[0]) < version_key(pair[1]), "{pair:?}");
+        }
+        assert_eq!(version_key("-6.6.70-test"), version_key("-6.6.70"));
+    }
+
+    #[test]
+    fn staging_files_are_not_listed() {
+        let (_dir, manager) = kernel_dir(&["vmlinux-a", ".vmlinux.tmp-1", ".tmpXyz"]);
+        let kernels = manager.list_kernels().unwrap();
+        assert_eq!(kernels.len(), 1);
+        assert_eq!(kernels[0].name, "vmlinux-a");
+    }
+
+    #[test]
+    fn release_is_read_from_the_kernel_banner() {
+        let image = b"\x7fELF..Linux version %s (%s)\0..Linux version 6.8.0-137-generic (buildd@x)";
+        assert_eq!(kernel_release(image), Some("6.8.0-137-generic"));
+        assert_eq!(kernel_release(b"Linux version 6/../../etc x"), None);
+        assert_eq!(kernel_release(b"Linux version "), None);
+        assert_eq!(kernel_release(b"no banner"), None);
+    }
+
+    #[test]
+    fn host_config_matches_the_kernel_release() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("proc")).unwrap();
+        std::fs::create_dir_all(root.path().join("boot")).unwrap();
+        std::fs::write(root.path().join("boot/config-6.8.0-1"), "OLD=y").unwrap();
+
+        // An upgraded host still describes the previously extracted kernel.
+        let config = |release| host_config(release, "6.8.0-2", root.path());
+        assert_eq!(config("6.8.0-1").as_deref(), Some("OLD=y"));
+        assert_eq!(config("6.8.0-2"), None);
+
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        encoder.write_all(b"RUNNING=y").unwrap();
+        let gz = encoder.finish().unwrap();
+        std::fs::write(root.path().join("proc/config.gz"), gz).unwrap();
+        assert_eq!(config("6.8.0-2").as_deref(), Some("RUNNING=y"));
+        assert_eq!(config("6.8.0-1").as_deref(), Some("OLD=y"));
     }
 }
