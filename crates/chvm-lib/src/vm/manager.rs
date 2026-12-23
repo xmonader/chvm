@@ -34,6 +34,8 @@ const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the VMM may take to exit after it has agreed to, or on SIGTERM.
 const VMM_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TERM_TIMEOUT: Duration = Duration::from_secs(3);
+/// As long as any address given to a VM.
+const LONGEST_ADDRESS: &str = "192.168.200.254/24";
 /// How long a killed process may take to disappear.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -421,6 +423,7 @@ impl VmManager {
         self.setup_network(state, vm_dir).await?;
 
         self.prepare_volumes(state, vm_dir).await?;
+        hypervisor::cmdline::check_length(&state.vm_config.kernel.cmdline)?;
 
         self.boot(state, vm_dir, &ch_bin).await
     }
@@ -905,7 +908,9 @@ impl VmManager {
         }
         builder = builder.storage_backend(storage_backend);
 
-        Ok(builder.build(&self.config))
+        let vm_config = builder.build(&self.config);
+        hypervisor::cmdline::check_length(&expected_cmdline(&vm_config))?;
+        Ok(vm_config)
     }
 
     fn resolve_kernel_path(&self, preferred: Option<&str>, network_mode: &str) -> Result<String> {
@@ -1064,37 +1069,13 @@ impl VmManager {
         state.vm_config.network.ip_address = result.ip_address.clone();
         state.vm_config.network.gateway = result.gateway.clone();
 
-        // Update kernel cmdline with network info
-        if let Some(ref ip) = result.ip_address {
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.ip={}", ip));
-        }
-        if let Some(ref gw) = result.gateway {
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.gw={}", gw));
-        }
-        let dns_servers = crate::utils::discover_host_dns_servers();
-        if !dns_servers.is_empty() {
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.dns={}", dns_servers.join(",")));
-        }
-        if result.mycelium_enabled && !result.mycelium_peers.is_empty() {
-            let peers_str = result.mycelium_peers.join(",");
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.mycelium_peer={}", peers_str));
-        }
+        let peers = Some(result.mycelium_peers.as_slice()).filter(|_| result.mycelium_enabled);
+        let params = network_params(
+            result.ip_address.as_deref(),
+            result.gateway.as_deref(),
+            peers.unwrap_or_default(),
+        );
+        state.vm_config.kernel.cmdline.push_str(&params);
 
         // Persist the ownership record and the reserved IP before releasing the allocation lock so concurrent
         // starts cannot pick the same address.
@@ -1228,7 +1209,7 @@ impl VmManager {
     async fn prepare_volumes(&self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
         let mut records = Vec::new();
         for (i, mount) in state.vm_config.mounts.iter_mut().enumerate() {
-            let tag = format!("mount{i}");
+            let tag = volume_tag(i);
             let volume = storage::virtiofs::prepare_volume(
                 Path::new(&mount.source),
                 mount.read_only,
@@ -1639,6 +1620,49 @@ fn signal_vmm(pid: i32, api_socket: &str, signal: Signal) {
     if is_vmm(pid, api_socket) {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
     }
+}
+
+fn volume_tag(index: usize) -> String {
+    format!("mount{index}")
+}
+
+/// Kernel parameters for the guest's network, each with a space before it.
+fn network_params(ip: Option<&str>, gateway: Option<&str>, peers: &[String]) -> String {
+    let dns = crate::utils::discover_host_dns_servers();
+    [
+        ("ip", ip.unwrap_or_default()),
+        ("gw", gateway.unwrap_or_default()),
+        ("dns", &dns.join(",")),
+        ("mycelium_peer", &peers.join(",")),
+    ]
+    .iter()
+    .filter(|(_, value)| !value.is_empty())
+    .map(|(name, value)| format!(" chvm.{name}={value}"))
+    .collect()
+}
+
+/// The kernel command line `config` will about have once started, for refusing
+/// at creation what could never start.
+fn expected_cmdline(config: &VmConfig) -> String {
+    let mut cmdline = config.kernel.cmdline.clone();
+    let mode = config.network.mode;
+    if mode != NetworkMode::None {
+        let peers = Some(config.network.mycelium_peers.as_slice())
+            .filter(|_| mode == NetworkMode::Mycelium);
+        cmdline.push_str(&network_params(
+            Some(LONGEST_ADDRESS),
+            Some(network::bridge::GATEWAY),
+            peers.unwrap_or_default(),
+        ));
+    }
+    let mounts: Vec<_> = (config.mounts.iter().enumerate())
+        .map(|(i, mount)| (volume_tag(i), mount.target.clone()))
+        .collect();
+    for param in hypervisor::cmdline::mount_params(&mounts) {
+        cmdline.push(' ');
+        cmdline.push_str(&param);
+    }
+    cmdline
 }
 
 /// Make a guest kernel panic end the VM. By default the kernel would hang, and
@@ -3075,6 +3099,15 @@ mod tests {
         manager.state_store.create(&created).unwrap();
         assert_eq!(manager.prune().await.unwrap().len(), 3);
         assert_eq!(manager.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_refuses_what_does_not_fit_the_kernel_cmdline() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.env = vec![format!("DATA={}", "x".repeat(2000))];
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("limited to 2047"), "{err}");
+        assert!(manager.list().is_empty());
     }
 
     #[test]

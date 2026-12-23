@@ -1,5 +1,7 @@
 use base64::Engine;
 
+use crate::error::{ChvmError, Result};
+
 /// Builder for constructing kernel command line strings.
 ///
 /// Passes configuration to guest init via `chvm.*` kernel parameters.
@@ -84,6 +86,31 @@ impl KernelCmdlineBuilder {
     pub fn build(self) -> String {
         self.parts.join(" ")
     }
+}
+
+/// The most the kernel takes: COMMAND_LINE_SIZE is 2048 on x86 and arm64,
+/// with the terminating NUL. It silently ignores the rest.
+pub const MAX_LEN: usize = 2047;
+
+/// Fail if the kernel would cut `cmdline` off.
+pub fn check_length(cmdline: &str) -> Result<()> {
+    if cmdline.len() <= MAX_LEN {
+        return Ok(());
+    }
+    let size_of = |name: &str| {
+        cmdline
+            .split_whitespace()
+            .find(|param| param.starts_with(name))
+            .map_or(0, str::len)
+    };
+    Err(ChvmError::ConfigError(format!(
+        "the configuration of the VM takes {} bytes, but the kernel command line is limited to \
+         {MAX_LEN}: shorten the command ({} bytes encoded) or environment ({} bytes encoded), \
+         for example by moving them to a file in a volume",
+        cmdline.len(),
+        size_of("chvm.cmd="),
+        size_of("chvm.env="),
+    )))
 }
 
 /// Parameters telling guest init where to mount volumes, given as
@@ -269,5 +296,14 @@ mod tests {
     fn test_default_builder() {
         let builder = KernelCmdlineBuilder::default();
         assert_eq!(builder.build(), "");
+    }
+
+    #[test]
+    fn a_cmdline_the_kernel_would_cut_off_is_an_error() {
+        check_length(&"x".repeat(2047)).unwrap();
+        let err = check_length(&format!("chvm.env={}", "x".repeat(2039))).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("takes 2048 bytes"), "{err}");
+        assert!(err.contains("limited to 2047"), "{err}");
     }
 }
