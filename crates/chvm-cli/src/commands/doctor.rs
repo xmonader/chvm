@@ -1,15 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::process::Command;
 
 use crate::cli::DoctorArgs;
 use chvm_lib::config::Config;
 use chvm_lib::hypervisor::process::find_ch_binary;
-use chvm_lib::network::bridge;
+use chvm_lib::network::exec::{
+    device_exists, ebtables_available, list_rules, remove_device, remove_rule, Removal,
+};
+use chvm_lib::network::gc::{try_vm_op_lock, VmOpLock};
+use chvm_lib::network::rules::{stale_ips, tap_device_name};
+use chvm_lib::network::{teardown_owned, TeardownOutcome};
 use chvm_lib::paths::Paths;
-use chvm_lib::vm::state::VmState;
+use chvm_lib::utils::FileLock;
+use chvm_lib::vm::manager::StateStore;
+use chvm_lib::vm::state::{RuntimeState, VmState};
 use chvm_lib::vm::VmManager;
-
-const ID_PREFIX_LEN: usize = 8;
 
 pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
     println!("CHVM Doctor - System Check\n");
@@ -100,6 +106,20 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
         println!("NOT FOUND (needed for TAP networking)");
     }
 
+    print!("ebtables: ");
+    if ebtables_available() {
+        println!("OK");
+    } else {
+        println!("NOT FOUND (guests can spoof each other's addresses without it)");
+    }
+
+    if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables")
+        .is_ok_and(|v| v.trim() == "1")
+    {
+        println!("bridge-nf-call-iptables: NOTE - enabled (usually by Docker)");
+        println!("  VMs cannot reach each other's published ports through the host.");
+    }
+
     // Check ip command
     print!("ip command: ");
     if which::which("ip").is_ok() {
@@ -107,6 +127,17 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
     } else {
         println!("NOT FOUND (needed for networking)");
         all_ok = false;
+    }
+
+    // Older chvm versions set this globally. It is not ours to reset: another
+    // tool may rely on it by now.
+    if std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/route_localnet")
+        .is_ok_and(|v| v.trim() == "1")
+    {
+        println!("route_localnet: WARN - enabled on all interfaces");
+        println!("  This can expose loopback-only services to the local network, and may have");
+        println!("  been set by an older chvm. Unless another tool needs it:");
+        println!("  sysctl -w net.ipv4.conf.all.route_localnet=0");
     }
 
     // Check /dev/kvm
@@ -136,7 +167,7 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
 
     if args.gc {
         println!("\n--- Garbage Collection ---\n");
-        gc_cleanup().await?;
+        gc_cleanup(args.dry_run).await?;
     }
 
     // Non-zero exit so `chvm doctor && deploy` doesn't proceed on a broken host.
@@ -147,78 +178,113 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn gc_cleanup() -> anyhow::Result<()> {
+/// VMs sorted by whether garbage collection may touch their resources.
+struct GcScope {
+    /// Not running, and their operation lock is held by us.
+    idle: Vec<RuntimeState>,
+    /// Running, or being started/stopped/removed by another chvm.
+    live: Vec<RuntimeState>,
+    /// Keeps `idle` idle for as long as the scope exists.
+    locks: HashMap<String, VmOpLock>,
+}
+
+impl GcScope {
+    fn build(store: &mut StateStore, vms_dir: &Path, dry_run: bool) -> anyhow::Result<Self> {
+        let mut locks = HashMap::new();
+        for state in store.list() {
+            if is_running(state, dry_run) {
+                continue;
+            }
+            match try_vm_op_lock(vms_dir, &state.id)? {
+                Some(lock) => {
+                    locks.insert(state.id.clone(), lock);
+                }
+                None => println!(
+                    "Skipping VM {} ({}): another chvm operation is in progress",
+                    state.name, state.id
+                ),
+            }
+        }
+
+        // States read before their lock was taken may be outdated by now.
+        store.reload()?;
+        let (idle, live) = store
+            .list()
+            .into_iter()
+            .cloned()
+            .partition(|s| locks.contains_key(&s.id) && !is_running(s, dry_run));
+        Ok(Self { idle, live, locks })
+    }
+}
+
+/// A real run reconciles crashed VMs first, so there `Running` is taken at
+/// face value. A dry run changes nothing and has to look at the process.
+fn is_running(state: &RuntimeState, dry_run: bool) -> bool {
+    state.status == VmState::Running && (!dry_run || vmm_alive(state))
+}
+
+fn vmm_alive(state: &RuntimeState) -> bool {
+    let Some(socket) = state.vm_config.api_socket_path() else {
+        return false;
+    };
+    state.vmm_pid > 0
+        && std::fs::read(format!("/proc/{}/cmdline", state.vmm_pid)).is_ok_and(|raw| {
+            let cmdline = String::from_utf8_lossy(&raw);
+            cmdline.contains("cloud-hypervisor") && cmdline.contains(&socket)
+        })
+}
+
+fn vm_ip(state: &RuntimeState) -> Option<&str> {
+    state
+        .network_state
+        .as_ref()
+        .and_then(|ns| ns.ip_address.as_deref())
+        .or(state.vm_config.network.ip_address.as_deref())
+}
+
+async fn gc_cleanup(dry_run: bool) -> anyhow::Result<()> {
     let paths = Paths::resolve();
-    paths.ensure_dirs()?;
+    if !dry_run {
+        paths.ensure_dirs()?;
+    }
     let vms_dir = paths.vms.clone();
     let base_dir = paths.base.clone();
-    let config = Config::load(&paths.config_file)?;
-    let mut manager = VmManager::new(config, paths)?;
+    if !vms_dir.exists() {
+        println!("No VMs, nothing to clean up");
+        return Ok(());
+    }
 
-    // Level 1: Detect crashed VMs and clean up their resources via refresh_status
-    let running_before: Vec<String> = manager
+    // Level 1: crashed VMs. Counted before a VmManager exists, because merely
+    // constructing one reconciles them. For that reason a dry run must not
+    // construct one at all.
+    let mut store = StateStore::new(&vms_dir)?;
+    let crashed = store
         .list()
         .iter()
-        .filter(|s| s.status == VmState::Running)
-        .map(|s| s.id.clone())
-        .collect();
-
-    manager.refresh_status().await?;
-
-    let running_after: Vec<String> = manager
-        .list()
-        .iter()
-        .filter(|s| s.status == VmState::Running)
-        .map(|s| s.id.clone())
-        .collect();
-
-    let cleaned = running_before.len().saturating_sub(running_after.len());
-    if cleaned > 0 {
-        println!("Cleaned up {} crashed VM(s)", cleaned);
-    } else {
-        println!("No crashed VMs found");
+        .filter(|s| s.status == VmState::Running && !vmm_alive(s))
+        .count();
+    if !dry_run {
+        let mut manager = VmManager::new(Config::load(&paths.config_file)?, paths)?;
+        manager.refresh_status().await?;
+        store.reload()?;
+    }
+    match (crashed, dry_run) {
+        (0, _) => println!("No crashed VMs found"),
+        (n, false) => println!("Cleaned up {n} crashed VM(s)"),
+        (n, true) => println!("Would clean up {n} crashed VM(s)"),
     }
 
     // Level 2: Only remove resources we can tie to CHVM state on disk.
-    let running_prefixes: HashSet<String> = running_after
-        .iter()
-        .map(|id| id[..std::cmp::min(ID_PREFIX_LEN, id.len())].to_string())
-        .collect();
-
-    let stale_tap_devices: HashSet<String> = manager
-        .list()
-        .iter()
-        .filter(|s| s.status != VmState::Running)
-        .filter_map(|s| {
-            s.network_state
-                .as_ref()
-                .and_then(|ns| ns.tap_device.as_ref())
-                .cloned()
-        })
-        .collect();
-
-    let stale_ips: HashSet<String> = manager
-        .list()
-        .iter()
-        .filter(|s| s.status != VmState::Running)
-        .filter_map(|s| {
-            s.network_state
-                .as_ref()
-                .and_then(|ns| ns.ip_address.as_ref())
-                .map(|ip| ip.split('/').next().unwrap_or(ip).to_string())
-        })
-        .collect();
-
-    gc_orphaned_tap_devices(&running_prefixes, &stale_tap_devices);
-    gc_orphaned_iptables_rules(&stale_ips);
-
-    let running_ids: HashSet<String> = running_after.iter().cloned().collect();
-    gc_orphaned_virtiofsd(&vms_dir, &running_ids);
+    let scope = GcScope::build(&mut store, &vms_dir, dry_run)?;
+    if let Err(e) = gc_network(&mut store, &scope, &vms_dir, dry_run) {
+        eprintln!("Warning: Network cleanup incomplete: {e}");
+    }
+    gc_orphaned_virtiofsd(&mut store, &scope, &vms_dir, dry_run);
 
     // Reconcile ownership: under sudo/doas, root-owned files accumulate in the
     // user's data dir and lock out non-root read commands. Hand the whole tree
     // back to the invoking user (no-op when not running under sudo/doas).
-    if chvm_lib::paths::invoker_ids().is_some() {
+    if !dry_run && chvm_lib::paths::invoker_ids().is_some() {
         print!("Reconciling data directory ownership ... ");
         chvm_lib::paths::chown_tree_to_invoker(&base_dir);
         println!("done");
@@ -227,16 +293,151 @@ async fn gc_cleanup() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn gc_network(
+    store: &mut StateStore,
+    scope: &GcScope,
+    vms_dir: &Path,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let mut report = GcReport {
+        dry_run,
+        resources: 0,
+    };
+
+    // Exact: whatever each idle VM is on record as owning.
+    for state in &scope.idle {
+        let Some(ownership) = &state.network_ownership else {
+            continue;
+        };
+        if dry_run {
+            for tap in ownership.tap_device.iter().filter(|t| device_exists(t)) {
+                report.resource(&format!("TAP device {tap}"), &state.name);
+            }
+            for rule in &ownership.iptables_rules {
+                report.resource(rule, &state.name);
+            }
+            continue;
+        }
+        let outcome = teardown_owned(&state.id, ownership);
+        report.outcome(&outcome, &state.name);
+        let mut updated = state.clone();
+        updated.network_ownership = outcome.remaining;
+        store.save(&updated)?;
+    }
+
+    // Unrecorded: TAPs and tagged rules of an interrupted start.
+    let live_taps: HashSet<String> = scope.live.iter().map(|s| tap_device_name(&s.id)).collect();
+    let listed = list_rules()?;
+    for state in &scope.idle {
+        if dry_run && state.network_ownership.is_some() {
+            continue; // already reported from the record
+        }
+        let tap = tap_device_name(&state.id);
+        if device_exists(&tap) && !live_taps.contains(&tap) {
+            report.remove(&format!("TAP device {tap}"), &state.name, || {
+                remove_device(&tap)
+            });
+        }
+        for rule in listed.iter().filter(|r| r.belongs_to(&state.id)) {
+            let command = rule.delete_command();
+            report.remove(&command.to_string(), &state.name, || remove_rule(&command));
+        }
+    }
+
+    // Heuristic: untagged rules of VMs started by a chvm that predates tagging
+    // can only be matched by address. No address may be handed out meanwhile.
+    let _allocation = FileLock::exclusive(&vms_dir.join(".network-allocation"))?;
+    store.reload()?;
+    let idle: HashSet<&str> = scope.idle.iter().map(|s| s.id.as_str()).collect();
+    let states = store.list();
+    let stale = stale_ips(
+        scope.idle.iter().filter_map(vm_ip),
+        states
+            .iter()
+            .filter(|s| !idle.contains(s.id.as_str()))
+            .filter_map(|s| vm_ip(s)),
+    );
+    for rule in &listed {
+        if rule.legacy_guest_ip().is_some_and(|ip| stale.contains(ip)) {
+            let command = rule.delete_command();
+            report.remove(&command.to_string(), "untagged, by address", || {
+                remove_rule(&command)
+            });
+        }
+    }
+
+    // Tagged for a VM we have no state of: possibly another CHVM_HOME's.
+    let unknown: BTreeSet<&str> = listed
+        .iter()
+        .filter_map(|r| r.tagged_vm_id())
+        .filter(|id| !states.iter().any(|s| s.id == *id))
+        .collect();
+    for id in unknown {
+        println!("Note: leaving firewall rules of unknown VM {id} (another CHVM_HOME?)");
+    }
+
+    if report.resources == 0 {
+        println!("No orphaned TAP devices or iptables rules found");
+    }
+    Ok(())
+}
+
+struct GcReport {
+    dry_run: bool,
+    resources: usize,
+}
+
+impl GcReport {
+    fn resource(&mut self, resource: &str, owner: &str) {
+        self.resources += 1;
+        let verb = if self.dry_run {
+            "Would remove"
+        } else {
+            "Removed"
+        };
+        println!("{verb} {resource} ({owner})");
+    }
+
+    fn failure(&mut self, resource: &str, error: &str) {
+        self.resources += 1;
+        eprintln!("Warning: Failed to remove {resource}: {error}");
+    }
+
+    fn outcome(&mut self, outcome: &TeardownOutcome, owner: &str) {
+        for resource in &outcome.removed {
+            self.resource(resource, owner);
+        }
+        for f in &outcome.failures {
+            self.failure(&f.resource, &f.error);
+        }
+    }
+
+    fn remove(
+        &mut self,
+        resource: &str,
+        owner: &str,
+        remove: impl FnOnce() -> Result<Removal, String>,
+    ) {
+        if self.dry_run {
+            return self.resource(resource, owner);
+        }
+        match remove() {
+            Ok(Removal::Removed) => self.resource(resource, owner),
+            Ok(Removal::Absent) => {}
+            Err(e) => self.failure(resource, &e),
+        }
+    }
+}
+
 /// Kill virtiofsd daemons whose socket lives under our vms dir but whose VM is
 /// no longer running (e.g. leaked by a crash mid-start). A SIGKILL mid-create
 /// can orphan these root-owned daemons; nothing else reaps them.
-fn gc_orphaned_virtiofsd(vms_dir: &std::path::Path, running_ids: &HashSet<String>) {
+fn gc_orphaned_virtiofsd(store: &mut StateStore, scope: &GcScope, vms_dir: &Path, dry_run: bool) {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         eprintln!("Warning: Failed to scan /proc for virtiofsd");
         return;
     };
-    let vms_prefix = format!("{}/", vms_dir.to_string_lossy());
-    let mut killed = 0;
+    let mut found = 0;
 
     for entry in entries.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
@@ -252,170 +453,56 @@ fn gc_orphaned_virtiofsd(vms_dir: &std::path::Path, running_ids: &HashSet<String
         let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             continue;
         };
-        let cmdline = String::from_utf8_lossy(&raw);
-        // Extract the VM id: the path component right after `<vms_dir>/`.
-        let Some(after) = cmdline.split(&vms_prefix).nth(1) else {
+        let Some(vmid) = virtiofsd_vm_id(&String::from_utf8_lossy(&raw), vms_dir) else {
             continue; // not one of ours
         };
-        let vmid = after.split('/').next().unwrap_or("").to_string();
-        if vmid.is_empty() || running_ids.contains(&vmid) {
+
+        // A VM outside the scope may have been created or started since the
+        // scope was built, or have lost its state: decide under its own lock.
+        let _lock = if scope.locks.contains_key(&vmid) {
+            None
+        } else {
+            match try_vm_op_lock(vms_dir, &vmid) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("Warning: Cannot lock VM {vmid}, leaving its virtiofsd: {e}");
+                    continue;
+                }
+            }
+        };
+        if let Err(e) = store.reload() {
+            eprintln!("Warning: Cannot reload VM states, leaving virtiofsd {pid}: {e}");
+            continue;
+        }
+        if store.get(&vmid).is_ok_and(|s| is_running(s, dry_run)) {
+            continue;
+        }
+
+        found += 1;
+        if dry_run {
+            println!("Would kill orphaned virtiofsd (pid {pid}, vm {vmid})");
             continue;
         }
         print!("Killing orphaned virtiofsd (pid {pid}, vm {vmid}) ... ");
         match Command::new("kill").args(["-9", &pid.to_string()]).output() {
-            Ok(out) if out.status.success() => {
-                killed += 1;
-                println!("done");
-            }
+            Ok(out) if out.status.success() => println!("done"),
             Ok(out) => println!("failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
             Err(e) => println!("failed: {e}"),
         }
     }
 
-    if killed == 0 {
+    if found == 0 {
         println!("No orphaned virtiofsd found");
     }
 }
 
-fn gc_orphaned_tap_devices(
-    running_prefixes: &HashSet<String>,
-    stale_tap_devices: &HashSet<String>,
-) {
-    let output = match Command::new("ip").args(["-o", "link", "show"]).output() {
-        Ok(out) => out,
-        Err(e) => {
-            eprintln!("Warning: Failed to list interfaces: {e}");
-            return;
-        }
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut orphaned = Vec::new();
-
-    for line in stdout.lines() {
-        let Some(dev) = extract_link_device_name(line) else {
-            continue;
-        };
-        let Some(prefix) = dev.strip_prefix("tap-") else {
-            continue;
-        };
-        if running_prefixes.contains(prefix) {
-            continue;
-        }
-        if stale_tap_devices.contains(dev) {
-            orphaned.push(dev.to_string());
-        }
-    }
-
-    if orphaned.is_empty() {
-        println!("No orphaned TAP devices found");
-    } else {
-        for dev in &orphaned {
-            print!("Removing orphaned TAP device: {dev} ... ");
-            match Command::new("ip").args(["link", "delete", dev]).output() {
-                Ok(out) if out.status.success() => println!("done"),
-                Ok(out) => println!("failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
-                Err(e) => println!("failed: {e}"),
-            }
-        }
-    }
-}
-
-fn gc_orphaned_iptables_rules(stale_ips: &HashSet<String>) {
-    let output = match Command::new("iptables").args(["-t", "nat", "-S"]).output() {
-        Ok(out) => out,
-        Err(e) => {
-            eprintln!("Warning: Failed to list iptables rules: {e}");
-            return;
-        }
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut removed = 0;
-
-    for line in stdout.lines() {
-        if !line.contains(bridge::SUBNET_PREFIX) {
-            continue;
-        }
-        // Skip the bridge-level rules (subnet-wide MASQUERADE/FORWARD, not per-VM)
-        if line.contains(bridge::DEFAULT_SUBNET) {
-            continue;
-        }
-        if line.starts_with("-P ") {
-            continue;
-        }
-
-        // Extract the per-VM IP from the rule (e.g. 192.168.200.2)
-        let ip = extract_chvm_ip(line);
-        if !ip.as_ref().is_some_and(|ip| stale_ips.contains(ip)) {
-            continue;
-        }
-
-        let delete_rule = line.replacen("-A ", "-D ", 1).replacen("-I ", "-D ", 1);
-        let args: Vec<&str> = delete_rule.split_whitespace().collect();
-
-        let mut cmd_args = vec!["-t", "nat"];
-        cmd_args.extend_from_slice(&args);
-
-        match Command::new("iptables").args(&cmd_args).output() {
-            Ok(out) if out.status.success() => removed += 1,
-            Ok(out) => {
-                eprintln!(
-                    "Warning: Failed to remove iptables rule: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Err(e) => {
-                eprintln!("Warning: Failed to run iptables: {e}");
-            }
-        }
-    }
-
-    if removed > 0 {
-        println!("Removed {} orphaned iptables rule(s)", removed);
-    } else {
-        println!("No orphaned iptables rules found");
-    }
-}
-
-fn extract_link_device_name(line: &str) -> Option<&str> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    Some(
-        parts[1]
-            .trim_end_matches(':')
-            .split('@')
-            .next()
-            .unwrap_or(""),
-    )
-}
-
-/// Extract a chvm-subnet IP (192.168.200.X) from an iptables rule line.
-/// Looks for --to-destination or -d flags containing the subnet prefix.
-fn extract_chvm_ip(line: &str) -> Option<String> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    for (i, part) in parts.iter().enumerate() {
-        // --to-destination 192.168.200.X:PORT or --to-destination 192.168.200.X
-        if *part == "--to-destination" {
-            if let Some(val) = parts.get(i + 1) {
-                let ip = val.split(':').next().unwrap_or(val);
-                if ip.starts_with(bridge::SUBNET_PREFIX) {
-                    return Some(ip.to_string());
-                }
-            }
-        }
-        // -d 192.168.200.X
-        if *part == "-d" {
-            if let Some(val) = parts.get(i + 1) {
-                if val.starts_with(bridge::SUBNET_PREFIX) {
-                    return Some(val.to_string());
-                }
-            }
-        }
-    }
-    None
+/// VM id in a virtiofsd command line: the path component after `<vms_dir>/`.
+fn virtiofsd_vm_id(cmdline: &str, vms_dir: &Path) -> Option<String> {
+    let after = cmdline.split(&format!("{}/", vms_dir.display())).nth(1)?;
+    let id = after.split(['/', '\0']).next()?;
+    // Dot entries in the vms dir are locks, not VMs.
+    (!id.is_empty() && !id.starts_with('.')).then(|| id.to_string())
 }
 
 #[cfg(test)]
@@ -423,56 +510,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_extract_chvm_ip_prerouting_dnat() {
-        let line = "-A PREROUTING -p tcp --dport 8080 -j DNAT --to-destination 192.168.200.2:80";
-        assert_eq!(extract_chvm_ip(line), Some("192.168.200.2".to_string()));
-    }
-
-    #[test]
-    fn test_extract_chvm_ip_output_dnat() {
-        let line =
-            "-A OUTPUT -p tcp -d 127.0.0.1 --dport 8080 -j DNAT --to-destination 192.168.200.5:80";
-        assert_eq!(extract_chvm_ip(line), Some("192.168.200.5".to_string()));
-    }
-
-    #[test]
-    fn test_extract_chvm_ip_postrouting_masquerade() {
-        let line = "-A POSTROUTING -p tcp -d 192.168.200.3 --dport 80 -j MASQUERADE";
-        assert_eq!(extract_chvm_ip(line), Some("192.168.200.3".to_string()));
-    }
-
-    #[test]
-    fn test_extract_chvm_ip_no_match() {
-        let line = "-A PREROUTING -p tcp --dport 8080 -j DNAT --to-destination 10.0.0.1:80";
-        assert_eq!(extract_chvm_ip(line), None);
-    }
-
-    #[test]
-    fn test_extract_chvm_ip_empty_line() {
-        assert_eq!(extract_chvm_ip(""), None);
-    }
-
-    #[test]
-    fn test_extract_chvm_ip_subnet_rule_uses_d_flag() {
-        let line = "-A FORWARD -d 192.168.200.10 -j ACCEPT";
-        assert_eq!(extract_chvm_ip(line), Some("192.168.200.10".to_string()));
-    }
-
-    #[test]
-    fn test_extract_chvm_ip_no_port_in_destination() {
-        let line = "-A PREROUTING -p udp --dport 53 -j DNAT --to-destination 192.168.200.7";
-        assert_eq!(extract_chvm_ip(line), Some("192.168.200.7".to_string()));
-    }
-
-    #[test]
-    fn test_extract_link_device_name_plain() {
-        let line = "2: tap-deadbeef: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500";
-        assert_eq!(extract_link_device_name(line), Some("tap-deadbeef"));
-    }
-
-    #[test]
-    fn test_extract_link_device_name_with_peer_suffix() {
-        let line = "2: tap-deadbeef@if3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500";
-        assert_eq!(extract_link_device_name(line), Some("tap-deadbeef"));
+    fn virtiofsd_vm_id_is_the_component_below_the_vms_dir() {
+        let vms = Path::new("/home/u/.chvm/vms");
+        let id = |cmdline: &str| virtiofsd_vm_id(cmdline, vms);
+        assert_eq!(
+            id("virtiofsd\0--socket-path=/home/u/.chvm/vms/abc123/virtiofs.sock\0"),
+            Some("abc123".into())
+        );
+        assert_eq!(id("virtiofsd\0--socket-path=/run/other.sock\0"), None);
+        assert_eq!(
+            id("virtiofsd\0--socket-path=/home/u/.chvm/vms/.locks/x\0"),
+            None
+        );
+        assert_eq!(id("virtiofsd\0--shared-dir=/home/u/.chvm/vms/\0"), None);
     }
 }
