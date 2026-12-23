@@ -439,6 +439,7 @@ impl VmManager {
         // sees a dead pid with stop_requested set and lands the VM in
         // Stopped instead of Failed.
         state.stop_requested = true;
+        self.state_store.save(state)?;
 
         // Try graceful shutdown via API
         let api_socket = state
@@ -2619,6 +2620,31 @@ mod tests {
                 .await
                 .unwrap_err(),
         );
+    }
+
+    #[tokio::test]
+    async fn the_stop_request_is_on_disk_before_the_vmm_is_told() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
+        let vm_dir = paths.vm_dir("vm-b");
+        let mut vmm = sleeping_vmm(&vm_dir);
+        let mut state = dead_running_state(&tmp, "vm-b", "b");
+        state.vmm_pid = vmm.id() as i32;
+        manager.state_store.create(&state).unwrap();
+
+        let api = tokio::net::UnixListener::bind(vm_dir.join("api.sock")).unwrap();
+        let store = StateStore::new(&paths.vms).unwrap();
+        let seen = tokio::spawn(async move {
+            api.accept().await.unwrap();
+            store.load_state("vm-b").unwrap().stop_requested
+        });
+        let reaper = std::thread::spawn(move || vmm.wait());
+
+        manager.stop("b").await.unwrap();
+        assert!(seen.await.unwrap());
+        reaper.join().unwrap().unwrap();
     }
 
     #[test]
