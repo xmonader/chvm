@@ -11,6 +11,7 @@ mod rootfs;
 mod serial_console;
 mod shell_handler;
 mod signal;
+mod user;
 mod vsock_server;
 
 fn main() {
@@ -117,7 +118,15 @@ fn main() {
 
     // Execute the main process
     println!("[init] Executing: {:?}", config.cmd);
-    let env = helpers::build_env("/root", &config.env);
+    let user = match config.user.as_deref().map(user::resolve).transpose() {
+        Ok(user) => user,
+        Err(e) => {
+            eprintln!("[init] Fatal: {e}");
+            signal::poweroff(signal::EXIT_INIT_FAILED);
+        }
+    };
+    let home = user.as_ref().map_or("/root", |u| u.home.as_str());
+    let env = helpers::build_env(home, &config.env);
     let mut cmd = match helpers::user_command(&config.cmd, &env, &config.working_dir) {
         Ok(cmd) => cmd,
         Err(e) => {
@@ -125,6 +134,10 @@ fn main() {
             signal::poweroff(helpers::spawn_failure_code(&e));
         }
     };
+    if let Some(user) = &user {
+        user.own_stdio();
+        user.apply(&mut cmd);
+    }
     cmd.stdin(std::process::Stdio::inherit());
     cmd.stdout(std::process::Stdio::inherit());
     cmd.stderr(std::process::Stdio::inherit());

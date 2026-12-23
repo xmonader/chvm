@@ -5,6 +5,8 @@
 //! | `chvm.cmd`        | base64 of the arguments, joined by NUL               |
 //! | `chvm.env`        | base64 of `KEY=VALUE` entries, joined by NUL         |
 //! | `chvm.workdir`    | base64 of the path                                   |
+//! | `chvm.user`       | `user[:group]`, each a name or a number, in plain    |
+//! |                   | text; root if absent or empty                        |
 //! | `chvm.mounts_b64` | base64 of `tag=target` records, joined by NUL        |
 //! | `chvm.mounts`     | the same records in plain text, joined by commas;    |
 //! |                   | ignored if `chvm.mounts_b64` is present              |
@@ -20,6 +22,7 @@ pub struct InitConfig {
     pub cmd: Vec<String>,
     pub env: Vec<String>,
     pub working_dir: String,
+    pub user: Option<String>,
     pub mounts: Vec<VolumeMount>,
 }
 
@@ -44,6 +47,7 @@ fn parse(cmdline: &str) -> Result<InitConfig, String> {
         cmd: vec!["/bin/sh".into()],
         env: Vec::new(),
         working_dir: "/".into(),
+        user: None,
         mounts: Vec::new(),
     };
     let mut plain_mounts = None;
@@ -79,6 +83,7 @@ fn parse(cmdline: &str) -> Result<InitConfig, String> {
             "chvm.workdir" => {
                 config.working_dir = decode_base64(value).unwrap_or_else(|| value.to_string())
             }
+            "chvm.user" => config.user = (!value.is_empty()).then(|| value.to_string()),
             "chvm.mounts_b64" => {
                 let records = split_nul(&decode(name, value)?);
                 encoded_mounts = Some(parse_mounts(records.iter().map(String::as_str))?);
@@ -148,6 +153,7 @@ mod tests {
                 cmd: vec!["/bin/sh".into()],
                 env: vec![],
                 working_dir: "/".into(),
+                user: None,
                 mounts: vec![],
             }
         );
@@ -176,6 +182,13 @@ mod tests {
         assert_eq!(config.env, ["A=1", "B=x y"]);
         assert_eq!(config.working_dir, "/a b");
         assert_eq!(parse("chvm.workdir=/a-b").unwrap().working_dir, "/a-b");
+    }
+
+    #[test]
+    fn user() {
+        let user = |line| parse(line).unwrap().user;
+        assert_eq!(user("chvm.user=1000:app").as_deref(), Some("1000:app"));
+        assert_eq!(user("chvm.user="), None);
     }
 
     #[test]
