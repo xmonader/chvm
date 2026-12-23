@@ -207,6 +207,63 @@ pub fn protocol_of(pf: &PortForward) -> String {
     }
 }
 
+/// Comment identifying the rules shared by all VMs on `bridge`.
+fn bridge_tag(bridge: &str) -> String {
+    format!("chvm-bridge:{bridge}")
+}
+
+/// Rules shared by all VMs on `bridge`, in installation order.
+pub fn bridge_rules(bridge: &str) -> Vec<Rule> {
+    let subnet = super::bridge::DEFAULT_SUBNET;
+    let comment = format!("-m comment --comment {}", bridge_tag(bridge));
+    vec![
+        Rule::iptables(
+            "nat",
+            "POSTROUTING",
+            Placement::Append,
+            &format!("-s {subnet} ! -o {bridge} {comment} -j MASQUERADE"),
+        ),
+        // Inserted at the top for priority over Docker's FORWARD chains.
+        Rule::iptables(
+            "filter",
+            "FORWARD",
+            Placement::Insert(1),
+            &format!("-i {bridge} {comment} -j ACCEPT"),
+        ),
+        Rule::iptables(
+            "filter",
+            "FORWARD",
+            Placement::Insert(1),
+            &format!("-o {bridge} {comment} -j ACCEPT"),
+        ),
+    ]
+}
+
+/// Untagged bridge rules of older versions. Only ever deleted.
+pub fn legacy_bridge_rules(bridge: &str) -> Vec<Rule> {
+    let subnet = super::bridge::DEFAULT_SUBNET;
+    vec![
+        Rule::iptables(
+            "nat",
+            "POSTROUTING",
+            Placement::Append,
+            &format!("-s {subnet} ! -o {bridge} -j MASQUERADE"),
+        ),
+        Rule::iptables(
+            "filter",
+            "FORWARD",
+            Placement::Append,
+            &format!("-i {bridge} -j ACCEPT"),
+        ),
+        Rule::iptables(
+            "filter",
+            "FORWARD",
+            Placement::Append,
+            &format!("-o {bridge} -j ACCEPT"),
+        ),
+    ]
+}
+
 /// Host-wide rules that must be in place before any interface gets
 /// `route_localnet`: loopback addresses never legitimately appear on a wire.
 ///
