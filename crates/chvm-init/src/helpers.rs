@@ -58,3 +58,12 @@ pub fn setup_standard_env(cmd: &mut std::process::Command) {
     cmd.env("HOME", "/root");
     cmd.env("TERM", "xterm");
 }
+
+/// Exit code for a command that could not be started, by shell convention:
+/// 127 if it does not exist, 126 if it cannot be executed.
+pub fn spawn_failure_code(e: &std::io::Error) -> i32 {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => 127,
+        _ => 126,
+    }
+}

@@ -29,6 +29,33 @@ use crate::error::{ChvmError, Result};
 /// Byte that detaches from the serial console (Ctrl-Q, minicom-style).
 const EXIT_BYTE: u8 = 0x11;
 
+/// Extract the workload's exit code from a VM's console log.
+///
+/// Guest init writes `CHVM_EXIT_CODE=<n>` (0..=255, 128+signal for a death by
+/// signal) as its last output before powering off. Returns the value of the
+/// last such line; a line must be terminated, and contain nothing else.
+/// `None` means the guest never got that far, e.g. it crashed, was killed, or
+/// has an init that predates the marker.
+///
+/// The workload writes to the same log and can print the marker itself, but
+/// not after init has. Code that must not be fooled should only trust the
+/// result once the VMM has exited on its own.
+pub fn parse_exit_code(console_log: &[u8]) -> Option<i32> {
+    // What follows the last newline is an unterminated line.
+    let end = console_log.iter().rposition(|b| *b == b'\n')?;
+    console_log[..end].rsplit(|b| *b == b'\n').find_map(|line| {
+        let digits = line
+            .strip_suffix(b"\r")
+            .unwrap_or(line)
+            .strip_prefix(b"CHVM_EXIT_CODE=")?;
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let code: u8 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+        Some(code.into())
+    })
+}
+
 /// RAII guard that puts the local terminal into raw mode and restores the
 /// original settings on drop. Returns `None` when stdin is not a TTY.
 struct RawModeGuard {
@@ -162,4 +189,43 @@ pub async fn console(pty_path: &Path) -> Result<()> {
     // _raw_guard is dropped here, restoring terminal settings.
     eprintln!("Disconnected from serial console.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_is_taken_from_the_last_complete_line() {
+        let cases: &[(&[u8], Option<i32>)] = &[
+            (b"", None),
+            (b"no marker\n", None),
+            (b"CHVM_EXIT_CODE=0\n", Some(0)),
+            (b"boot\r\nCHVM_EXIT_CODE=143\r\n", Some(143)),
+            (
+                b"CHVM_EXIT_CODE=1\nCHVM_EXIT_CODE=2\n[ 1.0] reboot: Power down\n",
+                Some(2),
+            ),
+            // Unterminated, so possibly cut short.
+            (b"CHVM_EXIT_CODE=1", None),
+            (b"CHVM_EXIT_CODE=7\nCHVM_EXIT_CODE=1", Some(7)),
+            // Not a line of its own, or not a valid code.
+            (b"x CHVM_EXIT_CODE=1\n", None),
+            (b"CHVM_EXIT_CODE=1 \n", None),
+            (b"CHVM_EXIT_CODE=\n", None),
+            (b"CHVM_EXIT_CODE=+1\n", None),
+            (b"CHVM_EXIT_CODE=256\n", None),
+            // Binary output around the marker.
+            (b"\xff\xfe\x00\nCHVM_EXIT_CODE=5\n\xc3\x28", Some(5)),
+            (b"CHVM_EXIT_CODE=\xff\n", None),
+        ];
+        for (log, expected) in cases {
+            assert_eq!(
+                parse_exit_code(log),
+                *expected,
+                "{:?}",
+                String::from_utf8_lossy(log)
+            );
+        }
+    }
 }

@@ -120,7 +120,10 @@ pub fn handle_exec(conn: OwnedFd, overloaded: bool) {
 
     let mut child = match process::spawn(&mut cmd, Kind::Normal) {
         Ok(child) => child,
-        Err(e) => return send_failure(&mut conn, &format!("failed to start: {e}"), -1),
+        Err(e) => {
+            let code = crate::helpers::spawn_failure_code(&e);
+            return send_failure(&mut conn, &format!("failed to start: {e}"), code);
+        }
     };
 
     let mut streams = Vec::new();
@@ -229,6 +232,14 @@ mod tests {
             assert_eq!(frames[0].0, FRAME_ERROR, "{json}");
             assert_eq!(exit_code(&frames), -1);
         }
+    }
+
+    #[test]
+    fn missing_command_exits_127() {
+        let (mut host, _) = request(r#"{"cmd":["/nonexistent"]}"#, false);
+        let frames = read_frames(&mut host);
+        assert_eq!(frames[0].0, FRAME_ERROR);
+        assert_eq!(exit_code(&frames), 127);
     }
 
     #[test]

@@ -35,7 +35,7 @@ fn main() {
     // Mount essential filesystems (fatal — /proc, /sys, /dev are required)
     if let Err(e) = mounts::mount_essential() {
         eprintln!("[init] Fatal: Failed to mount essential filesystems: {e}");
-        signal::poweroff(1);
+        signal::poweroff(signal::EXIT_INIT_FAILED);
     }
 
     // Create device nodes
@@ -47,7 +47,7 @@ fn main() {
     if rootfs::should_mount_rootfs() {
         if let Err(e) = rootfs::mount_rootfs() {
             eprintln!("[init] Error mounting rootfs: {e}");
-            signal::poweroff(1);
+            signal::poweroff(signal::EXIT_INIT_FAILED);
         }
     } else {
         println!("[init] Rootfs already mounted (block device boot)");
@@ -148,7 +148,7 @@ fn main() {
         }
         Err(e) => {
             eprintln!("[init] Failed to start process: {e}");
-            signal::poweroff(1);
+            signal::poweroff(helpers::spawn_failure_code(&e));
         }
     }
 }

@@ -150,7 +150,11 @@ fn terminate_all_children() {
     wait_for_children(SIGKILL_TIMEOUT);
 }
 
-/// Power off the VM.
+/// Exit code reported when init itself fails before running the workload, as
+/// `docker run` does.
+pub const EXIT_INIT_FAILED: i32 = 125;
+
+/// End all processes, sync, report `exit_code` to the host and power off.
 pub fn poweroff(exit_code: i32) -> ! {
     // kill(-1) below would take down the developer's session.
     if cfg!(test) {
@@ -162,8 +166,6 @@ pub fn poweroff(exit_code: i32) -> ! {
     if SHUTDOWN_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         park();
     }
-
-    println!("[init] Powering off (exit code: {exit_code})...");
 
     // Terminate all child processes before unmounting
     terminate_all_children();
@@ -178,26 +180,49 @@ pub fn poweroff(exit_code: i32) -> ! {
         let _ = nix::mount::umount2(*path, nix::mount::MntFlags::MNT_DETACH);
     }
 
-    // Try ACPI poweroff
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/sys/power/state")
-    {
-        use std::io::Write;
-        println!("[init] Triggering ACPI poweroff...");
-        let _ = f.write_all(b"poweroff");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    // This line also ends whatever unfinished line a process left behind, so
+    // that the marker is on a line of its own.
+    println!("[init] Powering off (exit code: {exit_code})...");
+    announce_exit_code(exit_code);
+    // Nothing init prints reaches the console from here on.
+    kernel_poweroff()
+}
 
-    // Try sysrq poweroff
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/proc/sysrq-trigger")
-    {
-        use std::io::Write;
-        println!("[init] Triggering sysrq poweroff...");
-        let _ = f.write_all(b"o");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+/// The line that tells the host how the workload ended.
+/// NOTE: Keep in sync with parse_exit_code in chvm-lib/src/console/mod.rs
+fn exit_marker(exit_code: i32) -> String {
+    format!("CHVM_EXIT_CODE={}\n", exit_code & 0xff)
+}
+
+/// Write the exit marker as init's last console output, wait until the host
+/// has it, then send stdout and stderr to /dev/null.
+fn announce_exit_code(exit_code: i32) {
+    use std::io::Write;
+
+    // Keeps other init threads from writing in between.
+    let mut stdout = std::io::stdout().lock();
+    let _stderr = std::io::stderr().lock();
+    unsafe {
+        // SYSLOG_ACTION_CONSOLE_LEVEL: only emergencies, so that a kernel
+        // message cannot land in the middle of the line.
+        libc::klogctl(8, std::ptr::null_mut(), 1);
+    }
+    let _ = stdout.write_all(exit_marker(exit_code).as_bytes());
+    let _ = stdout.flush();
+    unsafe {
+        libc::tcdrain(libc::STDOUT_FILENO);
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if null >= 0 {
+            libc::dup2(null, libc::STDOUT_FILENO);
+            libc::dup2(null, libc::STDERR_FILENO);
+        }
+    }
+}
+
+fn kernel_poweroff() -> ! {
+    // Sysrq first; it needs /proc and a kernel with CONFIG_MAGIC_SYSRQ
+    if std::fs::write("/proc/sysrq-trigger", b"o").is_ok() {
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     // Unmount remaining
@@ -205,19 +230,10 @@ pub fn poweroff(exit_code: i32) -> ! {
         let _ = nix::mount::umount2(*path, nix::mount::MntFlags::MNT_DETACH);
     }
 
-    // Reboot syscall with POWER_OFF
-    println!("[init] Triggering reboot syscall poweroff...");
     unsafe {
         libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
     }
-
-    // Should not reach here
-    println!("[init] Power off failed, halting...");
-    loop {
-        unsafe {
-            libc::pause();
-        }
-    }
+    park()
 }
 
 #[cfg(test)]
@@ -225,6 +241,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
+
+    #[test]
+    fn exit_marker_is_one_line_with_a_byte_sized_code() {
+        assert_eq!(exit_marker(0), "CHVM_EXIT_CODE=0\n");
+        assert_eq!(exit_marker(143), "CHVM_EXIT_CODE=143\n");
+        assert_eq!(exit_marker(-1), "CHVM_EXIT_CODE=255\n");
+    }
 
     /// Only one thread should win the shutdown guard.
     #[test]
