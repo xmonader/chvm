@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 
+use chvm_lib::vm::manager::DEFAULT_STOP_TIMEOUT;
+
 fn complete_vm(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return vec![];
@@ -271,6 +273,10 @@ pub struct StopArgs {
     /// Container ID or name
     #[arg(add = ArgValueCompleter::new(complete_vm))]
     pub container: String,
+
+    /// Seconds to let the guest shut down before forcing it; 0 forces it at once
+    #[arg(short, long, value_name = "SECONDS", default_value_t = DEFAULT_STOP_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(..=86400))]
+    pub time: u64,
 }
 
 #[derive(clap::Args)]

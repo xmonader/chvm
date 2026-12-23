@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Utc;
+use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
@@ -25,6 +26,14 @@ pub use crate::vm::store::StateStore;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Stopping and removing wait for a start that is still in progress.
 const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long `stop` lets the guest shut down by default. The guest itself gives
+/// its workload 10 seconds and everything else another 4.
+pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the guest may take to acknowledge a shutdown request.
+const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the VMM may take to exit after it has agreed to, or on SIGTERM.
+const VMM_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const TERM_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a killed process may take to disappear.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -459,7 +468,7 @@ impl VmManager {
         };
         for pid in find_vmms(&socket) {
             warn!(vm_id = %state.id, pid = %pid, "Killing a leftover cloud-hypervisor of this VM");
-            kill_vm_process(pid.as_raw(), &socket);
+            signal_vmm(pid.as_raw(), &socket, Signal::SIGKILL);
             if !wait_until_gone(pid.as_raw(), &socket, KILL_TIMEOUT).await {
                 return Err(ChvmError::ProcessError(format!(
                     "cloud-hypervisor of VM {} is still running and cannot be killed (pid {pid})",
@@ -504,22 +513,26 @@ impl VmManager {
         state.vmm_pid = 0;
     }
 
-    /// Stop a running VM.
-    pub async fn stop(&mut self, id_or_name: &str) -> Result<()> {
+    /// Stop a running VM. The guest gets `timeout` to end its workload and
+    /// power off before it is forced to; with zero it is not even asked.
+    pub async fn stop(&mut self, id_or_name: &str, timeout: Duration) -> Result<()> {
         let vm_id = self.state_store.resolve(id_or_name)?.id.clone();
         let _op = self.state_store.op_lock_within(&vm_id, STOP_LOCK_TIMEOUT)?;
         let mut state = self.state_store.resolve_clone(&vm_id)?;
 
+        if needs_reaping(&state) {
+            self.record_exit(&mut state).await?;
+        }
         if state.status != VmState::Running {
             return Err(ChvmError::VmNotRunning);
         }
 
-        self.stop_running(&mut state).await
+        self.stop_running(&mut state, timeout).await
     }
 
     /// Stop the hypervisor and tear down resources for an already-resolved,
     /// Running VM. Assumes the caller holds the per-VM op lock.
-    async fn stop_running(&mut self, state: &mut RuntimeState) -> Result<()> {
+    async fn stop_running(&mut self, state: &mut RuntimeState, timeout: Duration) -> Result<()> {
         info!(vm_id = %state.id, "Stopping VM");
 
         // Record the user's intent before touching the process: if this chvm
@@ -529,58 +542,21 @@ impl VmManager {
         state.stop_requested = true;
         self.state_store.save(state)?;
 
-        // Try graceful shutdown via API
-        let api_socket = state
-            .vm_config
-            .api_socket_path()
-            .ok_or_else(|| ChvmError::ProcessError("running VM has no API socket path".into()))?;
-
-        if !is_vmm(state.vmm_pid, &api_socket) {
-            debug!(vm_id = %state.id, "VM process already exited");
-        } else if let Err(e) = hypervisor::api::vmm_shutdown(&api_socket).await {
-            warn!(error = %e, "VMM shutdown request failed, killing VM");
-            kill_vm_process(state.vmm_pid, &api_socket);
-        } else {
-            // vmm.shutdown powers off the guest and exits the process; give it a
-            // short window to do so, then SIGKILL as a backstop.
-            wait_for_exit(state.vmm_pid, &api_socket, Duration::from_secs(10)).await;
-        }
-
-        // Confirm the process is actually gone. A SIGKILL is asynchronous — the
-        // kernel needs a moment to tear the process down and have it reaped — so
-        // poll briefly before declaring it stuck, otherwise we'd race the kill
-        // and wrongly mark a cleanly-killed VM as Failed.
-        let died = wait_until_gone(state.vmm_pid, &api_socket, Duration::from_secs(5)).await;
-
-        // Cleanup network
-        if let Err(e) = self.teardown_network(state, true).await {
-            warn!(error = %e, "Failed to teardown network");
-        }
-
-        // Remove stale runtime sockets so a subsequent start doesn't get EADDRINUSE
-        let vm_dir = self.paths.vm_dir(&state.id);
-        self.cleanup_runtime_artifacts(&vm_dir);
-
-        // Cleanup storage (virtiofsd processes, overlays)
-        self.cleanup_storage(state);
-
-        if died {
-            self.transition(state, VmState::Stopped, "stopped by request");
-        } else {
+        if !terminate_vmm(state, timeout).await? {
+            // It still uses the network and storage. The next start or removal
+            // of the VM tries again.
             self.transition(state, VmState::Failed, "vmm did not exit after SIGKILL");
+            state.stopped_at = Some(Utc::now());
+            self.state_store.save(state)?;
+            return Err(ChvmError::ProcessError(format!(
+                "VM {} did not exit after SIGKILL (pid {})",
+                state.id, state.vmm_pid
+            )));
         }
-        state.stopped_at = Some(Utc::now());
-        self.state_store.save(state)?;
 
-        if died {
-            info!(vm_id = %state.id, "VM stopped");
-            Ok(())
-        } else {
-            Err(ChvmError::ProcessError(format!(
-                "VM {} did not exit after SIGKILL",
-                state.id
-            )))
-        }
+        self.record_exit(state).await?;
+        info!(vm_id = %state.id, "VM stopped");
+        Ok(())
     }
 
     /// Remove a VM.
@@ -593,7 +569,7 @@ impl VmManager {
             if !vmm_alive(&state) {
                 self.record_exit(&mut state).await?;
             } else if force {
-                self.stop_running(&mut state).await?;
+                self.stop_running(&mut state, Duration::ZERO).await?;
             } else {
                 return Err(ChvmError::Other(
                     "VM is running, use --force to remove".into(),
@@ -1655,14 +1631,11 @@ fn parse_if_inet6_output(output: &str, iface: &str) -> Option<String> {
     None
 }
 
-/// Kill a VM's hypervisor, but only if `pid` is still that exact VM's
+/// Signal a VM's hypervisor, but only if `pid` is still that exact VM's
 /// cloud-hypervisor (identified by its api-socket), never a recycled PID.
-fn kill_vm_process(pid: i32, api_socket: &str) {
+fn signal_vmm(pid: i32, api_socket: &str, signal: Signal) {
     if is_vmm(pid, api_socket) {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
     }
 }
 
@@ -1709,12 +1682,44 @@ async fn wait_until_gone(pid: i32, api_socket: &str, timeout: Duration) -> bool 
     }
 }
 
-/// Wait for a VM to exit gracefully; SIGKILL it if it doesn't within `timeout`.
-async fn wait_for_exit(pid: i32, api_socket: &str, timeout: Duration) {
-    if wait_until_gone(pid, api_socket, timeout).await {
-        return;
+/// End a VM's hypervisor, ever less gently. Returns whether it is gone.
+async fn terminate_vmm(state: &RuntimeState, timeout: Duration) -> Result<bool> {
+    let (Some(api_socket), Some(vsock)) = (
+        state.vm_config.api_socket_path(),
+        state.vm_config.vsock_socket_path(),
+    ) else {
+        return Err(ChvmError::ProcessError(
+            "running VM has no API socket path".into(),
+        ));
+    };
+    let pid = state.vmm_pid;
+    let gone_within = |timeout| wait_until_gone(pid, &api_socket, timeout);
+
+    // The workload gets SIGTERM and the filesystems are synced.
+    if !timeout.is_zero() {
+        let ack_timeout = timeout.min(GUEST_ACK_TIMEOUT);
+        match crate::vsock::request_guest_shutdown(Path::new(&vsock), ack_timeout).await {
+            Ok(()) if gone_within(timeout).await => return Ok(true),
+            Ok(()) => warn!(vm_id = %state.id, "Guest did not power off in time, forcing it"),
+            Err(e) => warn!(vm_id = %state.id, error = %e, "Cannot stop the guest gracefully"),
+        }
     }
-    kill_vm_process(pid, api_socket);
+
+    // From here on it is a power cut, but the VMM still closes its disk images.
+    match hypervisor::api::vmm_shutdown(&api_socket).await {
+        Ok(()) if gone_within(VMM_EXIT_TIMEOUT).await => return Ok(true),
+        Ok(()) => warn!(vm_id = %state.id, "VMM did not exit on request, terminating it"),
+        Err(e) if is_vmm(pid, &api_socket) => {
+            warn!(vm_id = %state.id, error = %e, "VMM shutdown request failed, terminating it")
+        }
+        Err(_) => return Ok(true),
+    }
+    signal_vmm(pid, &api_socket, Signal::SIGTERM);
+    if gone_within(TERM_TIMEOUT).await {
+        return Ok(true);
+    }
+    signal_vmm(pid, &api_socket, Signal::SIGKILL);
+    Ok(gone_within(KILL_TIMEOUT).await)
 }
 
 #[cfg(test)]
@@ -2692,7 +2697,7 @@ mod tests {
         });
         let reaper = std::thread::spawn(move || vmm.wait());
 
-        manager.stop("b").await.unwrap();
+        manager.stop("b", Duration::ZERO).await.unwrap();
         assert!(seen.await.unwrap());
         reaper.join().unwrap().unwrap();
     }
@@ -2948,6 +2953,94 @@ mod tests {
         end_on_panic(&mut cmdline);
         end_on_panic(&mut cmdline);
         assert_eq!(cmdline, "console=hvc0 panic=1");
+    }
+
+    /// A VM recorded as running, with `vmm` as its hypervisor.
+    fn running_vm(
+        tmp: &tempfile::TempDir,
+        manager: &mut VmManager,
+        vmm: &std::process::Child,
+    ) -> RuntimeState {
+        let mut state = dead_running_state(tmp, "vm-b", "b");
+        state.vmm_pid = vmm.id() as i32;
+        state.vm_config.log_path = Some(
+            manager
+                .paths
+                .vm_dir("vm-b")
+                .join("console.log")
+                .to_string_lossy()
+                .into(),
+        );
+        manager.state_store.create(&state).unwrap();
+        state
+    }
+
+    /// A guest that acknowledges a shutdown request and then calls `power_off`.
+    fn serve_shutdown(vsock: &Path, power_off: impl FnOnce() + Send + 'static) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(vsock).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("CONNECT "), "{line}");
+            stream.write_all(b"OK 1024\n").await.unwrap();
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.contains("shutdown"), "{line}");
+            let ack = [crate::vsock::protocol::FRAME_SHUTDOWN_ACK, 0, 0, 0, 0];
+            stream.write_all(&ack).await.unwrap();
+            power_off();
+        });
+    }
+
+    #[tokio::test]
+    async fn stop_asks_the_guest_and_waits_for_it() {
+        let (tmp, mut manager, _) = creatable();
+        let vm_dir = manager.paths.vm_dir("vm-b");
+        let mut vmm = sleeping_vmm(&vm_dir);
+        running_vm(&tmp, &mut manager, &vmm);
+        // Being contacted here would be a power cut.
+        let api = std::os::unix::net::UnixListener::bind(vm_dir.join("api.sock")).unwrap();
+        api.set_nonblocking(true).unwrap();
+        serve_shutdown(&vm_dir.join("vsock.sock"), move || {
+            std::thread::sleep(Duration::from_millis(100));
+            vmm.kill().unwrap();
+            vmm.wait().unwrap();
+        });
+
+        manager.stop("b", DEFAULT_STOP_TIMEOUT).await.unwrap();
+        assert!(api.accept().is_err());
+        let state = manager.state_store.load_state("vm-b").unwrap();
+        assert_eq!(state.status, VmState::Stopped);
+        assert!(!vm_dir.join("api.sock").exists());
+    }
+
+    #[tokio::test]
+    async fn stop_kills_a_vmm_that_ignores_everything_else() {
+        let (tmp, mut manager, _) = creatable();
+        let vm_dir = manager.paths.vm_dir("vm-b");
+        let mut vmm = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.1; done", "vmm"])
+            .arg("--api-socket")
+            .arg(vm_dir.join("api.sock"))
+            .spawn()
+            .unwrap();
+        running_vm(&tmp, &mut manager, &vmm);
+        std::thread::sleep(Duration::from_millis(200));
+        let reaper = std::thread::spawn(move || vmm.wait());
+
+        manager.stop("b", Duration::ZERO).await.unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            reaper.join().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+        assert!(matches!(
+            manager.stop("b", Duration::ZERO).await,
+            Err(ChvmError::VmNotRunning)
+        ));
     }
 
     #[test]
