@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tracing::{debug, warn};
 
@@ -23,6 +24,9 @@ use crate::utils::{atomic_write, FileLock};
 use crate::vm::fsm;
 use crate::vm::state::{RuntimeState, VmState};
 
+/// How long to wait for another operation on the same VM.
+const OP_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const SHARED_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 const TRASH_PREFIX: &str = ".trash-";
 
 /// StateStore manages VM state persistence on disk.
@@ -105,10 +109,21 @@ impl StateStore {
     }
 
     /// Acquire an exclusive lock covering a whole lifecycle operation (start,
-    /// stop, remove) on a single VM.
+    /// stop, remove) on a single VM, waiting a moment for one in progress.
     /// Must stay the same file as in `network::gc::try_vm_op_lock`.
     pub fn op_lock(&self, vm_id: &str) -> Result<FileLock> {
-        Ok(FileLock::exclusive(&self.locks_dir()?.join(vm_id))?)
+        self.op_lock_within(vm_id, OP_LOCK_TIMEOUT)
+    }
+
+    pub fn op_lock_within(&self, vm_id: &str, timeout: Duration) -> Result<FileLock> {
+        let path = self.locks_dir()?.join(vm_id);
+        FileLock::exclusive_within(&path, timeout)?.ok_or_else(|| {
+            let name = self.get(vm_id).map_or(vm_id, |state| &state.name);
+            ChvmError::Other(format!(
+                "another chvm operation on {name} is in progress (waited {} seconds)",
+                timeout.as_secs()
+            ))
+        })
     }
 
     /// Serializes writing and deleting one VM's state file.
@@ -121,7 +136,24 @@ impl StateStore {
     /// check with the subsequent save so concurrent creates can't collide.
     pub fn global_lock(&self) -> Result<FileLock> {
         std::fs::create_dir_all(&self.state_dir)?;
-        Ok(FileLock::exclusive(&self.state_dir.join(".global"))?)
+        self.shared_lock(".global")
+    }
+
+    /// Acquire the lock under which addresses and host ports are handed out.
+    pub(super) fn network_lock(&self) -> Result<FileLock> {
+        self.shared_lock(".network-allocation")
+    }
+
+    /// Lock shared by operations on all VMs. It is only held briefly.
+    fn shared_lock(&self, name: &str) -> Result<FileLock> {
+        let path = self.state_dir.join(name);
+        FileLock::exclusive_within(&path, SHARED_LOCK_TIMEOUT)?.ok_or_else(|| {
+            ChvmError::Other(format!(
+                "another chvm process has been holding {}.lock for over {} seconds",
+                path.display(),
+                SHARED_LOCK_TIMEOUT.as_secs()
+            ))
+        })
     }
 
     pub(super) fn load_state(&self, vm_id: &str) -> Result<RuntimeState> {
@@ -358,6 +390,22 @@ mod tests {
         assert!(other.reload_vm("vm1").unwrap().is_none());
         assert!(!dir.path().join("vm1").exists());
         assert!(!dir.path().join(".trash-vm1").exists());
+    }
+
+    #[test]
+    fn a_busy_vm_is_reported_instead_of_waited_for_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        let mut vm = state("vm1");
+        vm.name = "web".into();
+        store.create(&vm).unwrap();
+
+        let held = store.op_lock("vm1").unwrap();
+        let lock = || store.op_lock_within("vm1", Duration::from_millis(20));
+        let err = lock().err().unwrap().to_string();
+        assert!(err.contains("operation on web is in progress"), "{err}");
+        drop(held);
+        lock().unwrap();
     }
 
     #[test]

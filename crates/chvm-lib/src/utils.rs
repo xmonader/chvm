@@ -3,7 +3,9 @@ use std::fs::File;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use tracing::warn;
 
@@ -34,6 +36,33 @@ impl FileLock {
             _flock: flock,
             path: lock_path,
         })
+    }
+
+    /// Like [`Self::exclusive`], but give up after `timeout` with `None`.
+    pub fn exclusive_within(path: &Path, timeout: Duration) -> std::io::Result<Option<Self>> {
+        let lock_path = path.with_extension("lock");
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                Ok(flock) => {
+                    return Ok(Some(Self {
+                        _flock: flock,
+                        path: lock_path,
+                    }))
+                }
+                Err((_, Errno::EWOULDBLOCK)) if Instant::now() >= deadline => return Ok(None),
+                Err((unlocked, Errno::EWOULDBLOCK | Errno::EINTR)) => file = unlocked,
+                Err((_, e)) => return Err(e.into()),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Acquire a shared (read) lock on the given path.

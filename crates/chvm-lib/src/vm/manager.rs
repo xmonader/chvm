@@ -6,7 +6,6 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::kernel::KernelManager;
-use crate::utils::FileLock;
 
 use crate::error::{ChvmError, Result};
 use crate::hypervisor;
@@ -24,6 +23,8 @@ pub use crate::vm::store::StateStore;
 
 /// How long the hypervisor may take to have the VM running.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Stopping and removing wait for a start that is still in progress.
+const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a killed process may take to disappear.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -506,7 +507,7 @@ impl VmManager {
     /// Stop a running VM.
     pub async fn stop(&mut self, id_or_name: &str) -> Result<()> {
         let vm_id = self.state_store.resolve(id_or_name)?.id.clone();
-        let _op = self.state_store.op_lock(&vm_id)?;
+        let _op = self.state_store.op_lock_within(&vm_id, STOP_LOCK_TIMEOUT)?;
         let mut state = self.state_store.resolve_clone(&vm_id)?;
 
         if state.status != VmState::Running {
@@ -585,7 +586,7 @@ impl VmManager {
     /// Remove a VM.
     pub async fn remove(&mut self, id_or_name: &str, force: bool) -> Result<()> {
         let vm_id = self.state_store.resolve(id_or_name)?.id.clone();
-        let _op = self.state_store.op_lock(&vm_id)?;
+        let _op = self.state_store.op_lock_within(&vm_id, STOP_LOCK_TIMEOUT)?;
         let mut state = self.state_store.resolve_clone(&vm_id)?;
 
         if state.status == VmState::Running {
@@ -1052,7 +1053,7 @@ impl VmManager {
         if state.vm_config.network.mode == NetworkMode::None {
             return Ok(());
         }
-        let _network_lock = FileLock::exclusive(&self.paths.vms.join(".network-allocation"))?;
+        let _network_lock = self.state_store.network_lock()?;
         self.state_store.reload()?;
         self.state_store.ensure_all_readable()?;
         self.check_port_conflicts(state)?;
