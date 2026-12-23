@@ -3,6 +3,7 @@ pub mod cache;
 pub mod docker_import;
 pub mod image_config;
 pub mod layer;
+pub(crate) mod limits;
 pub mod pull;
 pub mod registry;
 pub(crate) mod root_dir;
