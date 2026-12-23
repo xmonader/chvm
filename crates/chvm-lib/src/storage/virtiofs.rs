@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 
 use tracing::info;
 
-use crate::storage::image::{create_empty_ext4_image, inject_binary, inject_guest_bootstrap};
+use crate::storage::image::{
+    create_empty_ext4_image, try_inject_binary, try_inject_guest_bootstrap,
+};
 use crate::storage::publish::{publish_new, staging_path};
 use crate::storage::traits::*;
 
@@ -99,19 +101,15 @@ impl StorageBackend for VirtioFsBackend {
         )?;
 
         if config.inject_runtime_binaries {
-            inject_guest_bootstrap(Path::new(&merged_dir), config.inject_mycelium);
+            try_inject_guest_bootstrap(&merged_dir, config.inject_mycelium)?;
         } else if config.inject_mycelium {
-            inject_binary(
-                Path::new(&merged_dir),
+            try_inject_binary(
+                &merged_dir,
                 "usr/bin/mycelium",
                 "mycelium",
-                &[
-                    "./bin/mycelium",
-                    "/usr/local/bin/mycelium",
-                    "/usr/bin/mycelium",
-                ],
+                &["/usr/local/bin/mycelium", "/usr/bin/mycelium"],
                 Some(".chvm/bin/mycelium"),
-            );
+            )?;
         }
 
         // Start virtiofsd
