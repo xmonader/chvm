@@ -43,6 +43,12 @@ impl Drop for Slot {
 /// A connection handler; the flag says the server is over its session limit.
 type Handler = fn(OwnedFd, bool);
 
+/// Whether a connection comes from the host. The servers hand out root, and
+/// with vsock loopback any process in the guest can connect to them too.
+fn is_host(peer: &libc::sockaddr_vm) -> bool {
+    peer.svm_family == libc::AF_VSOCK as libc::sa_family_t && peer.svm_cid == libc::VMADDR_CID_HOST
+}
+
 /// Run a vsock server on the given port, dispatching connections to handler.
 fn run_server(port: u32, name: &str, handler: Handler) {
     let fd = match create_vsock_listener(port) {
@@ -56,11 +62,13 @@ fn run_server(port: u32, name: &str, handler: Handler) {
     println!("[init] {name} server listening on vsock port {port}");
 
     loop {
+        let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+        let mut peer_len = std::mem::size_of_val(&peer) as libc::socklen_t;
         let conn_fd = unsafe {
             libc::accept4(
                 fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                (&raw mut peer).cast(),
+                &mut peer_len,
                 libc::SOCK_CLOEXEC,
             )
         };
@@ -71,6 +79,13 @@ fn run_server(port: u32, name: &str, handler: Handler) {
             continue;
         }
         let conn = unsafe { OwnedFd::from_raw_fd(conn_fd) };
+        if !is_host(&peer) {
+            eprintln!(
+                "[init] {name}: rejected connection from CID {}",
+                peer.svm_cid
+            );
+            continue;
+        }
         let Some(slot) = Slot::claim() else {
             eprintln!("[init] {name}: handler limit reached, dropping connection");
             continue;
@@ -136,6 +151,23 @@ fn create_vsock_listener(port: u32) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_host_may_connect() {
+        let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+        assert!(!is_host(&peer), "unset address");
+        peer.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        for (cid, allowed) in [
+            (2, true),
+            (0, false),
+            (1, false),
+            (3, false),
+            (u32::MAX, false),
+        ] {
+            peer.svm_cid = cid;
+            assert_eq!(is_host(&peer), allowed, "CID {cid}");
+        }
+    }
 
     #[test]
     fn slots_are_released_on_panic_and_bounded() {
