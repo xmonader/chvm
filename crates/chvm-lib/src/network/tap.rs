@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use std::process::Command;
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error::Result;
-use crate::network::bridge;
+use crate::network::ownership::{remove_tagged_rules, teardown_owned, NetworkOwnership};
+use crate::network::rules::{legacy_port_forward_rules, port_forward_rules, tap_device_name};
 use crate::network::traits::*;
+use crate::network::{bridge, exec};
 use crate::utils::{run_best_effort, run_cmd};
-use crate::vm::state::PortForward;
 
 const DEFAULT_BRIDGE: &str = "chvm0";
 
@@ -21,74 +22,113 @@ impl NetworkBackend for TapNetwork {
     }
 
     async fn setup(&self, config: &SetupConfig) -> anyhow::Result<NetworkResult> {
-        let tap_device = format!(
-            "tap-{}",
-            &config.vm_id[..std::cmp::min(8, config.vm_id.len())]
-        );
+        // Leftovers of an interrupted start of this same VM.
+        remove_tagged_rules(&config.vm_id)?.into_result()?;
+
         let bridge_name = config.bridge.as_deref().unwrap_or(DEFAULT_BRIDGE);
-
-        // Create TAP device
-        run_cmd("ip", &["tuntap", "add", "dev", &tap_device, "mode", "tap"])?;
-
-        // Ensure bridge
-        bridge::ensure_bridge(bridge_name)?;
-
-        // Add TAP to bridge
-        run_cmd("ip", &["link", "set", &tap_device, "master", bridge_name])?;
-
-        // Bring up TAP
-        run_cmd("ip", &["link", "set", &tap_device, "up"])?;
-
-        // Prefer the manager-assigned guest IP. Fall back to local discovery only if absent.
-        let ip_address = match config.ip_address.clone() {
-            Some(ip) => ip,
-            None => {
-                let instance_num = find_unused_ip(bridge_name)?;
-                format!("{}.{}/24", bridge::SUBNET_PREFIX, instance_num)
-            }
-        };
-        let gateway = config
-            .gateway
-            .clone()
-            .unwrap_or_else(|| bridge::GATEWAY.to_string());
-
-        // Setup port forwards
-        if !config.port_forwards.is_empty() {
-            setup_port_forwards(&ip_address, &config.port_forwards);
-        }
-
-        info!(
-            tap = %tap_device,
-            ip = %ip_address,
-            gateway = %gateway,
-            "TAP networking configured"
-        );
-
-        Ok(NetworkResult {
-            tap_device: Some(tap_device),
-            mac_address: config.mac_address.clone(),
-            ip_address: Some(ip_address),
-            gateway: Some(gateway),
+        let mut ownership = NetworkOwnership {
             bridge: Some(bridge_name.to_string()),
-            mycelium_enabled: false,
-            mycelium_peers: Vec::new(),
-        })
+            ..Default::default()
+        };
+        match install(config, bridge_name, &mut ownership) {
+            Ok(result) => Ok(result),
+            Err(e) => {
+                if let Err(undo) = teardown_owned(&config.vm_id, &ownership).into_result() {
+                    warn!(vm_id = %config.vm_id, error = %undo, "Incomplete rollback of network setup");
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn teardown(&self, config: &TeardownConfig) -> anyhow::Result<()> {
-        // Remove iptables rules for port forwards
-        if let Some(ref ip_addr) = config.ip_address {
-            remove_port_forwards(ip_addr, &config.port_forwards);
+        let device = NetworkOwnership {
+            tap_device: Some(tap_device_name(&config.vm_id)),
+            ..Default::default()
+        };
+        let device_result = teardown_owned(&config.vm_id, &device).into_result();
+
+        if let Some(ref ip) = config.ip_address {
+            for rule in legacy_port_forward_rules(ip, &config.port_forwards) {
+                if let Err(e) = exec::remove_rule(&rule.delete_command()) {
+                    warn!(vm_id = %config.vm_id, error = %e, "Failed to remove legacy port forward rule");
+                }
+            }
         }
 
-        // Delete TAP device
-        let tap_device = format!(
-            "tap-{}",
-            &config.vm_id[..std::cmp::min(8, config.vm_id.len())]
-        );
-        run_best_effort("ip", &["link", "delete", &tap_device], "delete TAP device");
-        Ok(())
+        remove_tagged_rules(&config.vm_id)?.into_result()?;
+        device_result
     }
+}
+
+/// Install everything one VM needs, recording each resource in `ownership` as
+/// soon as it exists so the caller can roll back from any point.
+fn install(
+    config: &SetupConfig,
+    bridge_name: &str,
+    ownership: &mut NetworkOwnership,
+) -> anyhow::Result<NetworkResult> {
+    let tap_device = tap_device_name(&config.vm_id);
+
+    // Create TAP device
+    run_cmd("ip", &["tuntap", "add", "dev", &tap_device, "mode", "tap"])?;
+    ownership.tap_device = Some(tap_device.clone());
+
+    // Ensure bridge
+    bridge::ensure_bridge(bridge_name)?;
+
+    // Prefer the manager-assigned guest IP. Fall back to local discovery only if absent.
+    let ip_address = match config.ip_address.clone() {
+        Some(ip) => ip,
+        None => {
+            let instance_num = find_unused_ip(bridge_name)?;
+            format!("{}.{}/24", bridge::SUBNET_PREFIX, instance_num)
+        }
+    };
+    ownership.ip_address = Some(ip_address.clone());
+    let gateway = config
+        .gateway
+        .clone()
+        .unwrap_or_else(|| bridge::GATEWAY.to_string());
+
+    // Add TAP to bridge
+    run_cmd("ip", &["link", "set", &tap_device, "master", bridge_name])?;
+
+    if !config.port_forwards.is_empty() {
+        run_best_effort(
+            "sh",
+            &["-c", "echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet"],
+            "enable route_localnet",
+        );
+    }
+
+    for rule in port_forward_rules(&config.vm_id, &ip_address, &config.port_forwards) {
+        exec::add_rule(&rule)?;
+        ownership
+            .iptables_rules
+            .push(rule.delete_command().to_string());
+    }
+
+    // Bring up TAP
+    run_cmd("ip", &["link", "set", &tap_device, "up"])?;
+
+    info!(
+        tap = %tap_device,
+        ip = %ip_address,
+        gateway = %gateway,
+        "TAP networking configured"
+    );
+
+    Ok(NetworkResult {
+        tap_device: Some(tap_device),
+        mac_address: config.mac_address.clone(),
+        ip_address: Some(ip_address),
+        gateway: Some(gateway),
+        bridge: Some(bridge_name.to_string()),
+        mycelium_enabled: false,
+        mycelium_peers: Vec::new(),
+        ownership: ownership.clone(),
+    })
 }
 
 /// Find the first unused IP address in the subnet (2-254).
@@ -169,170 +209,6 @@ fn get_bridge_devices(bridge: &str) -> HashSet<String> {
     devs
 }
 
-fn setup_port_forwards(vm_ip: &str, forwards: &[PortForward]) {
-    run_best_effort(
-        "sh",
-        &["-c", "echo 1 > /proc/sys/net/ipv4/conf/all/route_localnet"],
-        "enable route_localnet",
-    );
-
-    let ip = vm_ip.split('/').next().unwrap_or(vm_ip);
-
-    for pf in forwards {
-        let proto = if pf.protocol.is_empty() {
-            "tcp"
-        } else {
-            &pf.protocol
-        };
-        let host_port = pf.host_port.to_string();
-        let guest_port = pf.guest_port.to_string();
-        let dest = format!("{}:{}", ip, pf.guest_port);
-
-        // DNAT for incoming traffic
-        run_best_effort(
-            "iptables",
-            &[
-                "-t",
-                "nat",
-                "-I",
-                "PREROUTING",
-                "1",
-                "-p",
-                proto,
-                "--dport",
-                &host_port,
-                "-j",
-                "DNAT",
-                "--to-destination",
-                &dest,
-            ],
-            "PREROUTING DNAT rule",
-        );
-
-        // DNAT for localhost access
-        run_best_effort(
-            "iptables",
-            &[
-                "-t",
-                "nat",
-                "-A",
-                "OUTPUT",
-                "-p",
-                proto,
-                "-d",
-                "127.0.0.1",
-                "--dport",
-                &host_port,
-                "-j",
-                "DNAT",
-                "--to-destination",
-                &dest,
-            ],
-            "OUTPUT DNAT rule",
-        );
-
-        // MASQUERADE for hairpin NAT
-        run_best_effort(
-            "iptables",
-            &[
-                "-t",
-                "nat",
-                "-A",
-                "POSTROUTING",
-                "-p",
-                proto,
-                "-d",
-                ip,
-                "--dport",
-                &guest_port,
-                "-j",
-                "MASQUERADE",
-            ],
-            "POSTROUTING MASQUERADE rule",
-        );
-
-        info!(
-            host_port = pf.host_port,
-            guest_port = pf.guest_port,
-            "Port forward configured"
-        );
-    }
-}
-
-fn remove_port_forwards(vm_ip: &str, forwards: &[PortForward]) {
-    let ip = vm_ip.split('/').next().unwrap_or(vm_ip);
-
-    for pf in forwards {
-        let proto = if pf.protocol.is_empty() {
-            "tcp"
-        } else {
-            &pf.protocol
-        };
-        let host_port = pf.host_port.to_string();
-        let guest_port = pf.guest_port.to_string();
-        let dest = format!("{}:{}", ip, pf.guest_port);
-
-        run_best_effort(
-            "iptables",
-            &[
-                "-t",
-                "nat",
-                "-D",
-                "PREROUTING",
-                "-p",
-                proto,
-                "--dport",
-                &host_port,
-                "-j",
-                "DNAT",
-                "--to-destination",
-                &dest,
-            ],
-            "remove PREROUTING DNAT rule",
-        );
-
-        run_best_effort(
-            "iptables",
-            &[
-                "-t",
-                "nat",
-                "-D",
-                "OUTPUT",
-                "-p",
-                proto,
-                "-d",
-                "127.0.0.1",
-                "--dport",
-                &host_port,
-                "-j",
-                "DNAT",
-                "--to-destination",
-                &dest,
-            ],
-            "remove OUTPUT DNAT rule",
-        );
-
-        run_best_effort(
-            "iptables",
-            &[
-                "-t",
-                "nat",
-                "-D",
-                "POSTROUTING",
-                "-p",
-                proto,
-                "-d",
-                ip,
-                "--dport",
-                &guest_port,
-                "-j",
-                "MASQUERADE",
-            ],
-            "remove POSTROUTING MASQUERADE rule",
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,22 +230,6 @@ mod tests {
             used.contains(&1),
             "Gateway IP (.1) should always be marked as used"
         );
-    }
-
-    #[test]
-    fn test_tap_device_name_format() {
-        let vm_id = "test-vm-123456789";
-        let expected = "tap-test-vm-";
-        let tap_name = format!("tap-{}", &vm_id[..std::cmp::min(8, vm_id.len())]);
-        assert!(tap_name.starts_with(expected));
-        assert_eq!(tap_name, "tap-test-vm-");
-    }
-
-    #[test]
-    fn test_tap_device_name_short_id() {
-        let vm_id = "short";
-        let tap_name = format!("tap-{}", &vm_id[..std::cmp::min(8, vm_id.len())]);
-        assert_eq!(tap_name, "tap-short");
     }
 
     #[test]
