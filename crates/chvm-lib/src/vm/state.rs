@@ -40,8 +40,8 @@ pub enum RootfsType {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkMode {
-    Tap,
     #[default]
+    Tap,
     Mycelium,
     None,
 }
@@ -424,7 +424,7 @@ pub(super) mod tests {
     #[test]
     fn network_mode_default() {
         let mode = NetworkMode::default();
-        assert_eq!(mode, NetworkMode::Mycelium);
+        assert_eq!(mode, NetworkMode::Tap);
     }
 
     // VmConfig tests

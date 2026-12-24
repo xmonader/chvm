@@ -874,6 +874,11 @@ impl VmManager {
         let net_mode = opts
             .network_mode
             .unwrap_or_else(|| self.config.default_network_mode.parse().unwrap_or_default());
+        if net_mode != NetworkMode::Mycelium && !opts.mycelium_peers.is_empty() {
+            return Err(ChvmError::ConfigError(format!(
+                "--mycelium-peers needs --network mycelium, but the network mode is {net_mode}"
+            )));
+        }
         if opts.vcpu == Some(0) || opts.memory_mb == Some(0) {
             return Err(ChvmError::ConfigError(
                 "a VM needs at least one vCPU and 1 MB of memory".into(),
@@ -2063,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    fn build_vm_config_uses_default_mycelium_peers_for_default_network_mode() {
+    fn build_vm_config_uses_default_mycelium_peers_for_configured_network_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
         // Point virtiofsd at an existing dummy so the virtiofs backend is
@@ -2073,6 +2078,7 @@ mod tests {
         std::fs::write(&virtiofsd, b"dummy").unwrap();
         let config = Config {
             virtiofsd_bin: Some(virtiofsd.to_string_lossy().to_string()),
+            default_network_mode: "mycelium".into(),
             ..Config::default()
         };
         let manager = test_manager(config, paths).unwrap();
@@ -3236,6 +3242,20 @@ mod tests {
         let err = manager.create(opts).await.unwrap_err().to_string();
         assert!(err.contains("limited to 2047"), "{err}");
         assert!(manager.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mycelium_is_only_used_when_asked_for() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.network_mode = None;
+        let network = manager.create(opts).await.unwrap().vm_config.network;
+        assert_eq!(network.mode, NetworkMode::Tap);
+        assert!(network.mycelium_peers.is_empty());
+
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.mycelium_peers = vec!["tcp://192.0.2.1:9651".into()];
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("needs --network mycelium"), "{err}");
     }
 
     #[tokio::test]

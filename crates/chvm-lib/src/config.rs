@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::paths::Paths;
+use crate::vm::state::NetworkMode;
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
@@ -55,7 +56,7 @@ fn default_memory_mb() -> u32 {
     512
 }
 fn default_network_mode() -> String {
-    "mycelium".into()
+    NetworkMode::default().to_string()
 }
 fn default_storage_backend() -> String {
     "virtiofs".into()
@@ -174,7 +175,7 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.default_vcpu, 1);
         assert_eq!(config.default_memory_mb, 512);
-        assert_eq!(config.default_network_mode, "mycelium");
+        assert_eq!(config.default_network_mode, "tap");
         assert_eq!(config.default_storage_backend, "virtiofs");
         assert_eq!(config.default_block_disk_size_mb, None);
         assert_eq!(config.default_virtiofs_quota_mb, None);

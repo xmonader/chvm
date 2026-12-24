@@ -228,7 +228,7 @@ pub struct VmArgs {
     #[arg(long, value_parser = parse_size_bytes)]
     pub storage_quota: Option<u64>,
 
-    /// Network mode: tap, mycelium or none [default: default_network_mode of the config, or mycelium]
+    /// Network mode: tap, mycelium or none [default: default_network_mode of the config, or tap]
     #[arg(long, value_parser = parse_network_mode)]
     pub network: Option<NetworkMode>,
 
@@ -256,7 +256,7 @@ pub struct VmArgs {
     #[arg(long)]
     pub rootfs: Option<String>,
 
-    /// Mycelium peer addresses
+    /// Mycelium peer addresses, with --network mycelium
     #[arg(long)]
     pub mycelium_peers: Vec<String>,
 
