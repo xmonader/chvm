@@ -271,6 +271,9 @@ pub fn poweroff(exit_code: i32) -> ! {
         libc::sync();
     }
 
+    // Cleanly, so that the next VM need not recover them.
+    crate::disks::unmount_all();
+
     // Unmount in reverse order
     for path in &["/mnt", "/run", "/tmp", "/dev/pts"] {
         let _ = nix::mount::umount2(*path, nix::mount::MntFlags::MNT_DETACH);
