@@ -35,7 +35,8 @@ pub fn find_local_runtime(image_ref: &str) -> Option<&'static str> {
 
 /// Import an OCI image from a local container runtime using `<runtime> save`.
 ///
-/// Both `docker save` and `podman save` produce an OCI layout tar with:
+/// Both `docker save` (since version 25) and `podman save` in its OCI format
+/// produce an OCI layout tar with:
 ///   - index.json → manifest index
 ///   - blobs/sha256/<digest> → manifest, config, and layer blobs
 ///
@@ -51,7 +52,8 @@ pub fn import_from_local(
     // An image can be larger than memory, so it goes straight to disk.
     let layout = tempfile::tempdir_in(images_dir)?;
     let mut child = Command::new(runtime)
-        .args(["save", image_ref])
+        .args(save_args(runtime))
+        .arg(image_ref)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -76,6 +78,14 @@ pub fn import_from_local(
     anyhow::ensure!(status.success(), "{runtime} save failed: {stderr}");
 
     import_oci_layout(layout.path(), image_ref, images_dir)
+}
+
+/// podman's default format is the old one of docker, without an OCI index.
+fn save_args(runtime: &str) -> &'static [&'static str] {
+    match runtime {
+        "podman" => &["save", "--format", "oci-archive"],
+        _ => &["save"],
+    }
 }
 
 /// Import the linux/amd64 image of an OCI layout directory into the chvm image
@@ -251,6 +261,12 @@ fn safe_unpack(tar: impl Read, dest_dir: &Path, limits: ImageLimits) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn podman_is_asked_for_the_oci_format() {
+        assert_eq!(save_args("docker"), ["save"]);
+        assert!(save_args("podman").ends_with(&["--format", "oci-archive"]));
+    }
     use crate::oci::digest::sha256_digest;
 
     const LAYER: &[u8] = b"layer content";
