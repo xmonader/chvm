@@ -1,121 +1,76 @@
 #!/usr/bin/expect -f
 # 07_attach.expect — Interactive attach test (root needed, expect)
+#
+# Run through tests/run_tests.sh, which sets CHVM, CHVM_HOME and RESULTS_FILE.
 
 set timeout 60
 set vm_name [lindex $argv 0]
 
-if {$vm_name eq ""} {
-    puts "Usage: expect 07_attach.expect <vm_name>"
-    exit 1
+if {$vm_name eq "" || ![info exists env(CHVM)] || ![info exists env(CHVM_HOME)]
+    || ![file exists $env(CHVM_HOME)/.chvm-test-home]} {
+    puts "Run this through tests/run_tests.sh, e.g.: bash tests/run_tests.sh 07"
+    exit 2
 }
-
-# Determine binary path
-if {[info exists ::env(CHVM)]} {
-    set chvm $::env(CHVM)
-} else {
-    set chvm "./target/x86_64-unknown-linux-musl/release/chvm"
-}
-if {![file executable $chvm]} {
-    set chvm "./target/release/chvm"
-}
-if {![file executable $chvm]} {
-    set chvm "./target/debug/chvm"
-}
-if {![file executable $chvm]} {
-    puts "FAIL: chvm binary not found"
-    exit 1
-}
-
+set chvm $env(CHVM)
 set pass_count 0
-set fail_count 0
 
-# Start a detached VM (use exec instead of spawn to avoid expect interaction)
-set rc [catch {exec $chvm run -d --name $vm_name alpine:latest sleep 3600 2>@1} output]
-if {$rc != 0} {
-    puts "FAIL: could not start VM: $output"
-    exit 1
+proc pass {desc} {
+    global pass_count
+    puts "\nPASS: $desc"
+    incr pass_count
 }
 
-# Wait for VM to be ready
-puts "Waiting for VM to start..."
-set ready 0
-for {set i 0} {$i < 60} {incr i} {
-    set rc [catch {exec $chvm list 2>@1} output]
-    if {[string match -nocase "*$vm_name*running*" $output]} {
-        set ready 1
-        break
-    }
-    sleep 1
-}
-if {!$ready} {
-    puts "FAIL: VM did not reach Running state"
+# Remove the VM, write the results for run_tests.sh and exit.
+proc finish {fail_count} {
+    global chvm vm_name pass_count env
     catch {exec $chvm rm -f $vm_name 2>@1}
-    exit 1
+    puts "\n--- Attach Test Results ---"
+    puts "  PASS: $pass_count  FAIL: $fail_count"
+    if {[info exists env(RESULTS_FILE)]} {
+        set rf [open $env(RESULTS_FILE) w]
+        puts $rf "$pass_count $fail_count 0"
+        close $rf
+    }
+    exit [expr {$fail_count > 0}]
 }
 
-# Extra wait for vsock readiness
-sleep 5
+proc fail {desc} {
+    puts "\nFAIL: $desc"
+    finish 1
+}
 
-# Attach to the VM
+# Start a detached VM (use exec instead of spawn to avoid expect interaction).
+# No waiting afterwards: attach itself waits for the guest agent.
+if {[catch {exec $chvm run -d --network tap --name $vm_name alpine:latest sleep 3600 2>@1} output]} {
+    fail "could not start VM: $output"
+}
+
 spawn $chvm attach $vm_name
 expect {
-    -re {[#$] } {
-        puts "\nPASS: got shell prompt"
-        incr pass_count
-    }
-    timeout {
-        puts "\nFAIL: no shell prompt within timeout"
-        incr fail_count
-        catch {exec $chvm rm -f $vm_name 2>@1}
-        exit 1
-    }
+    -re {[#$] } { pass "got shell prompt" }
+    timeout { fail "no shell prompt within timeout" }
+    eof { fail "attach exited before showing a prompt" }
 }
 
-# Run a command
-send "echo EXPECT_TEST_OK\r"
+# The shell computes the marker, so the echo of the typed line cannot match.
+send "echo EXPECT_\$((40+2))_OK\r"
 expect {
-    "EXPECT_TEST_OK" {
-        puts "PASS: command echo works"
-        incr pass_count
-    }
-    timeout {
-        puts "FAIL: no echo response"
-        incr fail_count
-    }
+    "EXPECT_42_OK" { pass "command output comes back" }
+    timeout { fail "no command output within timeout" }
+    eof { fail "attach exited while running a command" }
 }
 
-# Check we can run another command
 send "ls /\r"
 expect {
-    "bin" {
-        puts "PASS: ls / shows bin"
-        incr pass_count
-    }
-    timeout {
-        puts "FAIL: ls / did not return expected output"
-        incr fail_count
-    }
+    -re {\mbin\M} { pass "ls / shows bin" }
+    timeout { fail "ls / did not return expected output" }
+    eof { fail "attach exited while running ls" }
 }
 
-# Exit shell
 send "exit\r"
-expect eof
-
-# Cleanup
-catch {exec $chvm rm -f $vm_name 2>@1}
-
-puts ""
-puts "--- Attach Test Results ---"
-puts "  PASS: $pass_count  FAIL: $fail_count"
-
-# Write results file for aggregation
-if {[info exists ::env(RESULTS_FILE)]} {
-    set rf [open $::env(RESULTS_FILE) w]
-    puts $rf "$pass_count $fail_count 0"
-    close $rf
+expect {
+    eof { pass "exit in the shell ends attach" }
+    timeout { fail "attach still running after exit" }
 }
 
-if {$fail_count > 0} {
-    exit 1
-}
-exit 0
+finish 0

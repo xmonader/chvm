@@ -1,68 +1,27 @@
 #!/bin/bash
-# 06_exec.sh — Command execution via vsock tests (root needed)
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$PROJECT_DIR"
-source "$SCRIPT_DIR/helpers.sh"
-
-trap trap_cleanup EXIT
+# 06_exec.sh — Command execution via vsock tests
+#
+# No sleep after starting the VM: exec itself waits for the guest agent.
+# shellcheck source=tests/helpers.sh
+source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 
 test_start "06 — Exec"
 
-VM_NAME="${TEST_PREFIX}-exec"
+VM="${TEST_PREFIX}-exec"
+require_vm "$VM" alpine:latest sleep 3600
 
-# Start detached VM
-$CHVM run -d --name "$VM_NAME" alpine:latest sleep 3600 >/dev/null 2>&1
-if ! wait_vm_running "$VM_NAME" 30; then
-    fail "Start exec test VM" "Timeout waiting for VM to start"
-    test_end
-    export_results
-    exit 1
-fi
+assert_output "exec right after start returns the output" "hello" exec_in "$VM" echo hello
 
-# Wait a bit for vsock to be ready
-sleep 5
-
-# 1. exec echo hello
-assert_output \
-    "exec echo hello returns 'hello'" \
-    "$CHVM exec $VM_NAME -- echo hello" \
-    "hello"
-
-# 2. exec ls / — contains standard dirs
-ls_output=$($CHVM exec "$VM_NAME" -- ls / 2>&1)
-ls_ok=true
+ls_output=$(exec_in "$VM" ls / 2>&1) || true
 for dir in bin etc usr; do
-    if ! echo "$ls_output" | grep -q "$dir"; then
-        fail "exec ls / contains '$dir'" "Not found"
-        ls_ok=false
-    fi
+    assert_line "exec ls / shows $dir" "$dir" "$ls_output"
 done
-if $ls_ok; then
-    pass "exec ls / contains bin, etc, usr"
-fi
 
-# 3. exec with -e env var
-assert_output \
-    "exec -e FOO=bar sets environment variable" \
-    "$CHVM exec -e FOO=bar $VM_NAME -- env" \
-    "FOO=bar"
-
-# 4. exec with -w workdir
-assert_output \
-    "exec -w /tmp sets working directory" \
-    "$CHVM exec -w /tmp $VM_NAME -- pwd" \
-    "/tmp"
-
-# 5. exec false — exits non-zero
-assert_failure \
-    "exec false exits non-zero" \
-    "$CHVM exec $VM_NAME -- false"
-
-# Cleanup
-cleanup_vm "$VM_NAME"
+assert_output "exec -e sets an environment variable" "FOO=bar" \
+    "$CHVM" exec -e FOO=bar "$VM" -- env
+assert_eq "exec -w sets the working directory" "/tmp" \
+    "$("$CHVM" exec -w /tmp "$VM" -- pwd 2>/dev/null | clean_output)"
+assert_exit "exec returns the exit code of the command" 7 exec_in "$VM" sh -c 'exit 7'
+assert_exit "exec false exits with 1" 1 exec_in "$VM" false
 
 test_end
-export_results

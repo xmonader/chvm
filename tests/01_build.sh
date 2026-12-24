@@ -1,45 +1,26 @@
 #!/bin/bash
-# 01_build.sh — Build verification tests (no root needed)
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$PROJECT_DIR"
-source "$SCRIPT_DIR/helpers.sh"
+# 01_build.sh — The binaries under test are usable
+# shellcheck source=tests/helpers.sh
+source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 
 test_start "01 — Build Verification"
 
-# 1. cargo build succeeds (skip if cargo not available, e.g. running as root)
-if cargo --version >/dev/null 2>&1; then
-    assert_success \
-        "cargo build --workspace succeeds" \
-        "cargo build --workspace --release 2>&1"
-else
-    skip "cargo build --workspace succeeds" "cargo not available (running as root?)"
-fi
+INIT="$(dirname "$CHVM")/chvm-init"
+VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 
-# 2. Binary exists
-if [ -x "./target/x86_64-unknown-linux-musl/release/chvm" ]; then
-    pass "Binary target/x86_64-unknown-linux-musl/release/chvm exists and is executable"
-elif [ -x "./target/release/chvm" ]; then
-    pass "Binary target/release/chvm exists and is executable"
-elif [ -x "./target/debug/chvm" ]; then
-    pass "Binary target/debug/chvm exists and is executable"
-else
-    fail "No chvm binary found in target/x86_64-unknown-linux-musl/release, target/release, or target/debug"
-fi
+for binary in "$CHVM" "$INIT"; do
+    if [ -x "$binary" ]; then
+        pass "$binary exists and is executable"
+    else
+        fail "$binary exists and is executable"
+    fi
+done
 
-# 3. chvm --help exits 0 and contains expected content
-assert_output \
-    "chvm --help exits 0 and mentions Cloud Hypervisor" \
-    "$CHVM --help" \
-    "Cloud Hypervisor"
+# chvm-init runs in guests that have no libc of ours.
+assert_failure "chvm-init has no dynamic loader" \
+    grep -q "ld-linux-x86-64\|ld-musl-x86_64" "$INIT"
 
-# 4. chvm version shows version string
-assert_output \
-    "chvm version shows version string" \
-    "$CHVM version" \
-    "chvm"
+assert_output "chvm --help mentions Cloud Hypervisor" "Cloud Hypervisor" "$CHVM" --help
+assert_output "chvm version shows the workspace version $VERSION" "$VERSION" "$CHVM" version
 
 test_end
-export_results

@@ -1,49 +1,27 @@
 #!/bin/bash
-# 09_port_forwarding.sh — Port forward tests (root needed)
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$PROJECT_DIR"
-source "$SCRIPT_DIR/helpers.sh"
-
-trap trap_cleanup EXIT
+# 09_port_forwarding.sh — Port forward configuration tests
+#
+# 24_published_ports.sh covers the traffic.
+# shellcheck source=tests/helpers.sh
+source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 
 test_start "09 — Port Forwarding"
 
-VM_NAME="${TEST_PREFIX}-pf"
+VM="${TEST_PREFIX}-pf"
+require_vm "$VM" -p 18080:8080 alpine:latest sleep 3600
 
-# 1. Start VM with port forward -p 18080:8080
-$CHVM run -d --name "$VM_NAME" -p 18080:8080 alpine:latest sleep 3600 >/dev/null 2>&1
-if ! wait_vm_running "$VM_NAME" 30; then
-    fail "Start port-forward test VM" "Timeout"
-    test_end
-    export_results
-    exit 1
-fi
+dnat_rule_exists() {
+    local rules
+    rules=$(iptables -w -t nat -S) || return 1
+    grep -q -- "--dport 18080 .*--to-destination $1:8080" <<< "$rules"
+}
 
-pass "VM with -p 18080:8080 starts successfully"
+ip=$(vm_ip "$VM")
+assert_success "A DNAT rule forwards port 18080 to $ip:8080" dnat_rule_exists "$ip"
+assert_eq "inspect shows the port forward" "18080:8080/tcp" \
+    "$(vm_field "$VM" '.vm_config.network.port_forwards[0] | "\(.host_port):\(.guest_port)/\(.protocol)"')"
 
-# 2. Verify iptables DNAT rule exists
-ipt_output=$(iptables -t nat -L -n 2>&1) || true
-if echo "$ipt_output" | grep -q "18080"; then
-    pass "iptables DNAT rule exists for port 18080"
-elif echo "$ipt_output" | grep -q "8080"; then
-    pass "iptables rule references port 8080"
-else
-    skip "iptables DNAT rule check" "Rule not found (may use different NAT method)"
-fi
-
-# 3. Verify inspect shows port forward config
-inspect_output=$($CHVM inspect "$VM_NAME" 2>&1) || true
-if echo "$inspect_output" | grep -q "18080\|8080\|port"; then
-    pass "chvm inspect shows port forward configuration"
-else
-    skip "chvm inspect port forward info" "Port info not found in inspect output"
-fi
-
-# Cleanup
-cleanup_vm "$VM_NAME"
+assert_success "chvm stop succeeds" "$CHVM" stop "$VM"
+assert_failure "The DNAT rule is gone after stop" dnat_rule_exists "$ip"
 
 test_end
-export_results

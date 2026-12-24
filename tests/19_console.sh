@@ -1,118 +1,85 @@
 #!/bin/bash
-# 19_console.sh — Serial rescue console tests (root needed, expect)
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$PROJECT_DIR"
-source "$SCRIPT_DIR/helpers.sh"
-
-trap trap_cleanup EXIT
+# 19_console.sh — Serial rescue console tests (needs expect)
+# shellcheck source=tests/helpers.sh
+source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 
 test_start "19 — Serial Console"
 
-VM_NAME="${TEST_PREFIX}-console"
-
-if ! command -v expect >/dev/null 2>&1; then
-    skip "serial console tests" "expect not installed"
+if ! command -v expect >/dev/null; then
+    skip "Serial console tests" "expect is not installed"
     test_end
-    export_results
-    exit 0
 fi
 
-# Start detached VM
-$CHVM run -d --name "$VM_NAME" alpine:latest sleep 3600 >/dev/null 2>&1
-if ! wait_vm_running "$VM_NAME" 60; then
-    fail "Start console test VM" "Timeout waiting for VM to start"
-    test_end
-    export_results
-    exit 1
-fi
-
-# Wait for chvm-init to spawn the rescue shell on /dev/ttyS0
-sleep 5
+VM="${TEST_PREFIX}-console"
+require_vm "$VM" alpine:latest sleep 3600
 
 # Drive `chvm console` interactively: connect, run a command through the
 # rescue shell, verify the output, detach with Ctrl-Q.
-EXPECT_RESULTS=$(mktemp)
-export EXPECT_RESULTS
-trap 'rm -f "$EXPECT_RESULTS"' EXIT
-EXPECT_RC=0
-CHVM="$CHVM" VM_NAME="$VM_NAME" expect <<'EOF' || EXPECT_RC=$?
+CONSOLE_RESULTS="$CHVM_HOME/console-results"
+on_exit rm -f "$CONSOLE_RESULTS"
+rc=0
+CHVM="$CHVM" VM="$VM" CONSOLE_RESULTS="$CONSOLE_RESULTS" expect <<'EOF' || rc=$?
 set timeout 60
+set passed 0
 
-set pass_count 0
-set fail_count 0
+proc finish {code} {
+    global passed env
+    set rf [open $env(CONSOLE_RESULTS) w]
+    puts $rf "$passed [expr {$code != 0}]"
+    close $rf
+    exit $code
+}
 
-set chvm $env(CHVM)
-set vm_name $env(VM_NAME)
-
-spawn $chvm console $vm_name
-
-expect {
-    "Press Ctrl-Q to exit" {
-        puts "PASS: console connected"
-        incr pass_count
-    }
-    timeout {
-        puts "FAIL: console did not connect"
-        incr fail_count
+# Wait for a pattern; anything else ends the session as a failure.
+proc step {desc pattern} {
+    global passed spawn_id
+    expect {
+        -re $pattern { puts "\nPASS: $desc"; incr passed }
+        timeout { puts "\nFAIL: $desc (timeout)"; finish 1 }
+        eof { puts "\nFAIL: $desc (console closed)"; finish 1 }
     }
 }
 
-# Give the rescue shell a moment to settle, then run a command
-sleep 2
-send "\recho CONSOLE_OK\r"
-expect {
-    "CONSOLE_OK" {
-        puts "PASS: command output received over serial console"
-        incr pass_count
-    }
-    timeout {
-        puts "FAIL: no command output within timeout"
-        incr fail_count
+spawn $env(CHVM) console $env(VM)
+step "console connected" "Press Ctrl-Q to exit"
+
+# The shell computes the marker, so the echo of the typed line cannot match.
+# Typed again until the rescue shell, which starts with the guest, answers.
+set answered 0
+set timeout 5
+for {set i 0} {$i < 12 && !$answered} {incr i} {
+    send "\recho CONSOLE_\$((40+2))_OK\r"
+    expect {
+        "CONSOLE_42_OK" { set answered 1 }
+        timeout {}
+        eof { puts "\nFAIL: console closed"; finish 1 }
     }
 }
+if {!$answered} {
+    puts "\nFAIL: no command output over the serial console"
+    finish 1
+}
+puts "\nPASS: command output received over the serial console"
+incr passed
 
-# Ctrl-Q detaches from the console
+set timeout 30
 send "\021"
+step "Ctrl-Q detaches" "Disconnected from serial console"
 expect {
-    "Disconnected from serial console." {
-        puts "PASS: Ctrl-Q detached from console"
-        incr pass_count
-    }
-    timeout {
-        puts "FAIL: Ctrl-Q did not detach"
-        incr fail_count
-    }
+    eof { puts "PASS: chvm console exits after detaching"; incr passed }
+    timeout { puts "\nFAIL: chvm console still running after detaching"; finish 1 }
 }
-expect eof
-
-puts ""
-puts "--- Console Expect Results ---"
-puts "  PASS: $pass_count  FAIL: $fail_count"
-
-set rf [open $env(EXPECT_RESULTS) w]
-puts $rf "$pass_count $fail_count"
-close $rf
-
-if {$fail_count > 0} {
-    exit 1
-}
-exit 0
+finish 0
 EOF
 
-if [ "$EXPECT_RC" -ne 0 ]; then
-    fail "serial console expect session" "expect script failed (exit $EXPECT_RC)"
-elif [ -f "$EXPECT_RESULTS" ]; then
-    read -r p f < "$EXPECT_RESULTS"
+if [ -s "$CONSOLE_RESULTS" ]; then
+    read -r p f < "$CONSOLE_RESULTS"
     PASS=$((PASS + p))
     FAIL=$((FAIL + f))
+else
+    fail "Serial console session" "expect failed with exit code $rc"
 fi
-rm -f "$EXPECT_RESULTS"
 
-cleanup_vm "$VM_NAME"
+assert_eq "The VM keeps running after detaching" "running" "$(vm_status "$VM")"
 
 test_end
-export_results
-exit 0

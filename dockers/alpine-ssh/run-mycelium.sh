@@ -4,7 +4,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 IMAGE_NAME="localhost/chvm-alpine-ssh:latest"
-CHVM="$(command -v chvm)"
+# shellcheck source=dockers/common.sh
+source "$SCRIPT_DIR/../common.sh"
 
 PEERS="tcp://188.40.132.242:9651,tcp://136.243.47.186:9651,tcp://185.69.166.7:9651,tcp://65.21.231.58:9651,tcp://209.159.146.190:9651"
 
@@ -18,13 +19,13 @@ fi
 
 echo ""
 echo "=== Running with chvm (mycelium network) ==="
-doas "$CHVM" run -d --name chvm-ssh-myc --network mycelium --mycelium-peers "$PEERS" "$IMAGE_NAME"
+chvm run -d --name chvm-ssh-myc --network mycelium --mycelium-peers "$PEERS" "$IMAGE_NAME"
 
 echo ""
 echo "Waiting for sshd + mycelium to start..."
 sleep 10
 
-MYC_IP=$(doas "$CHVM" inspect chvm-ssh-myc 2>/dev/null | grep '"mycelium_ip"' | head -1 | sed 's/.*: *"\([^"]*\)".*/\1/')
+MYC_IP=$(chvm inspect chvm-ssh-myc 2>/dev/null | grep '"mycelium_ip"' | head -1 | sed 's/.*: *"\([^"]*\)".*/\1/')
 
 echo ""
 echo "=== Info ==="
@@ -44,4 +45,4 @@ echo "To connect: ssh root@$MYC_IP  (password: chvm)"
 echo ""
 echo "This address is reachable from ANY device on the mycelium network."
 echo ""
-echo "To stop: doas chvm rm -f chvm-ssh-myc"
+echo "To stop: ${SUDO:+$SUDO }chvm rm -f chvm-ssh-myc"

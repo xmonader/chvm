@@ -26,7 +26,7 @@ pub fn execute(args: &LoginArgs) -> anyhow::Result<()> {
     } else {
         match &args.password {
             Some(p) => p.clone(),
-            None => rpassword::prompt_password_stdout("Password: ")?,
+            None => rpassword::prompt_password("Password: ")?,
         }
     };
 
