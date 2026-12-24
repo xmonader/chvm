@@ -44,6 +44,21 @@ fn parse_size_bytes(raw: &str) -> std::result::Result<u64, String> {
     }
 }
 
+/// A plain number is in MB, as in the config.
+fn parse_memory_mb(raw: &str) -> std::result::Result<u32, String> {
+    const MB: u64 = 1024 * 1024;
+    let mb = if raw.bytes().all(|b| b.is_ascii_digit()) {
+        parse_size_bytes(raw)?
+    } else {
+        match parse_size_bytes(raw)? {
+            bytes if bytes % MB == 0 => bytes / MB,
+            _ => return Err(format!("not a whole number of MB: {raw}")),
+        }
+    };
+    mb.try_into()
+        .map_err(|_| format!("size is too large: {raw}"))
+}
+
 fn complete_vm(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return vec![];
@@ -191,8 +206,8 @@ pub struct VmArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub cpus: Option<u32>,
 
-    /// Memory in MB [default: default_memory_mb of the config, or 512]
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    /// Memory in MB, or with a suffix (for example: 512m, 1g) [default: default_memory_mb of the config, or 512]
+    #[arg(long, value_name = "SIZE", value_parser = parse_memory_mb)]
     pub memory: Option<u32>,
 
     /// Storage backend [default: default_storage_backend of the config, or virtiofs]
@@ -515,6 +530,10 @@ mod tests {
             ("--cpus", "0"),
             ("--memory", "0"),
             ("--memory", "4294967296"),
+            ("--memory", "4194304g"),
+            ("--memory", "1500k"),
+            ("--memory", "-1"),
+            ("--memory", ""),
             ("--storage", "zfs"),
             ("--disk-size", "0"),
             ("--network", "bridge"),
@@ -524,6 +543,13 @@ mod tests {
         let args = create(&["--cpus", "2", "--network", "tap", "alpine"]).unwrap();
         assert_eq!(args.cpus, Some(2));
         assert_eq!(args.network, Some(NetworkMode::Tap));
+    }
+
+    #[test]
+    fn memory_is_in_mb_unless_it_has_a_suffix() {
+        for (raw, mb) in [("512", 512), ("512m", 512), ("1g", 1024), ("2048K", 2)] {
+            assert_eq!(parse_memory_mb(raw), Ok(mb), "{raw}");
+        }
     }
 
     #[test]

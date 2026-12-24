@@ -231,7 +231,7 @@ sudo chvm run -d --network none alpine:latest sleep 3600
 
 ```bash
 # Custom CPU and memory
-sudo chvm run --rm --cpus 2 --memory 1024 alpine:latest free -m
+sudo chvm run --rm --cpus 2 --memory 1g alpine:latest free -m
 
 # Environment variables
 sudo chvm run --rm -e DB_HOST=localhost -e DB_PORT=5432 alpine:latest env

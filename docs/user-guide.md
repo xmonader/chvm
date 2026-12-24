@@ -103,7 +103,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | ------------------------------------ | -------------- | ---------------------------------------------------- |
 | `--name <NAME>`                      | auto-generated | VM name                                              |
 | `--cpus <N>`                         | 1              | Number of vCPUs                                      |
-| `--memory <N>`                       | 512            | Memory in MB                                         |
+| `--memory <SIZE>`                    | 512            | Memory in MB, or with a suffix: `512m`, `1g`         |
 | `--storage <TYPE>`                   | virtiofs       | Storage backend: `block` or `virtiofs`               |
 | `--disk-size <SIZE>`                 |                | Root disk size, `block` only (`2G`, `1536M`)         |
 | `--storage-quota <SIZE>`             |                | Limit on what the guest can write to its root filesystem, `virtiofs` only |
@@ -117,6 +117,8 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--rm`                               | false          | Remove VM when it exits                              |
 | `--rootfs <DIR>`                     |                | Use local rootfs directory; `<IMAGE>` is still required, but ignored |
 | `--mycelium-peers <ADDR>`            | from config    | Mycelium peer addresses (repeatable), only with `--network mycelium` |
+
+Suffixes of sizes are `k`, `m`, `g` and `t`, in upper or lower case, for powers of 1024. Without one, `--memory` is in MB, and `--disk-size` and `--storage-quota` are in bytes.
 
 Defaults for `--cpus`, `--memory`, `--storage`, `--disk-size`, `--storage-quota`, `--network` and `--kernel` can be set in [config.json](#configjson). The command, environment and settings are passed on the kernel command line, which is limited to 2047 bytes; a VM that exceeds it is refused.
 

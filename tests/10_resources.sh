@@ -6,7 +6,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 test_start "10 — Resources"
 
 VM="${TEST_PREFIX}-res"
-require_vm "$VM" --cpus 2 --memory 256 -e A=1 -e B=hello123 alpine:latest sleep 3600
+require_vm "$VM" --cpus 2 --memory 256m -e A=1 -e B=hello123 alpine:latest sleep 3600
 
 assert_eq "inspect shows 2 vCPUs" "2" "$(vm_field "$VM" .vm_config.vcpu)"
 assert_eq "The guest has 2 CPUs" "2" "$(exec_in "$VM" nproc 2>/dev/null | clean_output)"
