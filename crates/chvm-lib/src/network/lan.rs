@@ -297,6 +297,7 @@ impl LanNetwork {
             bridge: Some(name.clone()),
             mycelium_enabled: false,
             mycelium_peers: Vec::new(),
+            mycelium_link: None,
             ownership: ownership.clone(),
         })
     }

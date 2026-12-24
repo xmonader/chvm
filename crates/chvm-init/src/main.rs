@@ -6,6 +6,7 @@ mod exec_handler;
 pub(crate) mod helpers;
 mod mounts;
 mod mycelium;
+mod mycelium_link;
 mod network;
 mod process;
 mod pty;
@@ -104,6 +105,11 @@ fn main() {
     // Setup network (best-effort; a leaseless bridge degrades to a no-IP warning)
     if let Err(e) = network::setup_network() {
         eprintln!("[init] Warning: Failed to setup network: {e}");
+    }
+
+    // The second NIC of --network mycelium-host
+    if let Err(e) = mycelium_link::setup() {
+        eprintln!("[init] Warning: Failed to set up the mycelium address: {e}");
     }
 
     // Setup and spawn mycelium if configured

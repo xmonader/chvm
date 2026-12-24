@@ -44,6 +44,10 @@ pub struct Config {
     /// Bridge of the host that VMs with `--network lan` join.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_bridge: Option<String>,
+    /// TUN device of the host's mycelium node, for `mycelium-host` on a host
+    /// with several of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mycelium_interface: Option<String>,
 }
 
 fn default_vcpu() -> u32 {
@@ -83,6 +87,7 @@ impl Default for Config {
             default_bridge: default_bridge(),
             default_mycelium_peers: default_mycelium_peers(),
             lan_bridge: None,
+            mycelium_interface: None,
         }
     }
 }
@@ -113,9 +118,9 @@ impl Config {
             anyhow::bail!("default_memory_mb must be >= 1");
         }
         match self.default_network_mode.as_str() {
-            "mycelium" | "tap" | "lan" | "none" => {}
+            "mycelium" | "mycelium-host" | "tap" | "lan" | "none" => {}
             other => anyhow::bail!(
-                "invalid default_network_mode '{other}' (expected mycelium, tap, lan, or none)"
+                "invalid default_network_mode '{other}' (expected mycelium, mycelium-host, tap, lan, or none)"
             ),
         }
         match self.default_storage_backend.as_str() {
@@ -226,6 +231,7 @@ mod tests {
             default_bridge: "testbr0".to_string(),
             default_mycelium_peers: default_mycelium_peers(),
             lan_bridge: Some("br0".to_string()),
+            mycelium_interface: None,
         };
 
         let json = serde_json::to_string(&config).unwrap();

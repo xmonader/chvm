@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::disk::DiskConfig;
+use crate::network::mycelium_host::{Expose, MyceliumHostConfig};
 use crate::oci::ImageConfig;
 use crate::vm::state::*;
 
@@ -25,6 +26,7 @@ pub struct VmBuilder {
     disks: Vec<DiskConfig>,
     mycelium_peers: Vec<String>,
     lan: Option<LanConfig>,
+    mycelium_expose: Vec<Expose>,
     rootfs_source: String,
     rootfs_type: RootfsType,
     vsock_cid: u32,
@@ -55,6 +57,7 @@ impl VmBuilder {
             disks: Vec::new(),
             mycelium_peers: Vec::new(),
             lan: None,
+            mycelium_expose: Vec::new(),
             rootfs_source: String::new(),
             rootfs_type: RootfsType::VirtioBlock,
             vsock_cid: 0,
@@ -153,6 +156,11 @@ impl VmBuilder {
     /// Where the VM is, in LAN mode.
     pub fn lan(mut self, lan: Option<LanConfig>) -> Self {
         self.lan = lan;
+        self
+    }
+
+    pub fn mycelium_expose(mut self, expose: Vec<Expose>) -> Self {
+        self.mycelium_expose = expose;
         self
     }
 
@@ -292,6 +300,10 @@ impl VmBuilder {
                 mycelium_peers: self.mycelium_peers,
                 mycelium_key: None,
                 lan: self.lan,
+                mycelium_host: MyceliumHostConfig {
+                    expose: self.mycelium_expose,
+                    link: None,
+                },
             },
             init: InitConfig {
                 cmd,

@@ -98,6 +98,23 @@ pub fn vm_config(config: &VmConfig, vm_dir: &Path) -> Value {
             net["mac"] = json!(mac);
         }
         vm["net"] = json!([net]);
+        // The second NIC of `mycelium-host`, which only ever comes with the
+        // first one. With offloads, which the API leaves off: mycelium writes
+        // merged packets to its TUN whose partial checksum is wrong. Neither
+        // the host nor a guest that takes them as partial ever looks at it,
+        // but a host that has to finish the checksum for the guest sends
+        // nothing but corrupt segments.
+        if let (Some(link), Some(nets)) =
+            (&config.network.mycelium_host.link, vm["net"].as_array_mut())
+        {
+            nets.push(json!({
+                "tap": link.tap_device,
+                "mac": link.mac_address,
+                "mtu": link.mtu,
+                "offload_csum": true,
+                "offload_tso": true,
+            }));
+        }
     }
 
     for mount in &config.mounts {
@@ -416,6 +433,7 @@ mod tests {
                 mycelium_peers: vec![],
                 mycelium_key: None,
                 lan: None,
+                mycelium_host: Default::default(),
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".into()],

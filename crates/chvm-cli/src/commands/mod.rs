@@ -233,6 +233,7 @@ pub fn build_create_options(
             address: args.ip.clone(),
             gateway: args.gateway.clone(),
         },
+        mycelium_expose: args.mycelium_expose.clone(),
         credentials: Some(credentials),
     })
 }

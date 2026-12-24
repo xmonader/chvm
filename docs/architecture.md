@@ -131,6 +131,7 @@ chvm-lib/src/
     tap.rs          # TAP device backend
     mycelium.rs     # Mycelium overlay network backend
     lan.rs          # LAN mode: a TAP on a bridge of the host, and its filters
+    mycelium_host.rs # A second NIC on the host's mycelium node (mycelium-host)
     rules.rs        # iptables and ebtables rules
     ports.rs        # Port forward validation and conflicts between VMs
     host_ports.rs   # Ports used by other programs, and holding published ones
@@ -181,6 +182,7 @@ chvm-init/src/
   mounts.rs          # Mount proc, sys, dev, tmpfs, virtiofs volumes
   mycelium.rs        # Start and restart mycelium daemon in guest
   dhcp.rs            # DHCP client of LAN mode
+  mycelium_link.rs   # The second NIC of mycelium-host
   network.rs         # Configure eth0, IP, gateway, DNS
   process.rs         # Spawn processes and collect their exit status
   pty.rs             # Pseudo-terminals

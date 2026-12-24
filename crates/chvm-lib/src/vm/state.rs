@@ -1,3 +1,4 @@
+use crate::network::mycelium_host::MyceliumHostConfig;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +49,9 @@ pub enum NetworkMode {
     Mycelium,
     /// On an existing bridge of the host, see [`crate::network::lan`].
     Lan,
+    /// TAP plus a second NIC on the mycelium node of the host.
+    #[serde(rename = "mycelium-host")]
+    MyceliumHost,
     None,
 }
 
@@ -57,6 +61,7 @@ impl std::fmt::Display for NetworkMode {
             NetworkMode::Tap => write!(f, "tap"),
             NetworkMode::Mycelium => write!(f, "mycelium"),
             NetworkMode::Lan => write!(f, "lan"),
+            NetworkMode::MyceliumHost => write!(f, "mycelium-host"),
             NetworkMode::None => write!(f, "none"),
         }
     }
@@ -87,6 +92,7 @@ impl std::str::FromStr for NetworkMode {
             "tap" => Ok(NetworkMode::Tap),
             "mycelium" => Ok(NetworkMode::Mycelium),
             "lan" => Ok(NetworkMode::Lan),
+            "mycelium-host" => Ok(NetworkMode::MyceliumHost),
             "none" => Ok(NetworkMode::None),
             _ => Err(format!("unknown network mode: {s}")),
         }
@@ -182,6 +188,9 @@ pub struct NetworkConfig {
     pub mycelium_peers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mycelium_key: Option<String>,
+    /// `--network mycelium-host`.
+    #[serde(default, skip_serializing_if = "MyceliumHostConfig::is_empty")]
+    pub mycelium_host: MyceliumHostConfig,
     /// Set with [`NetworkMode::Lan`] only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<LanConfig>,
@@ -506,6 +515,7 @@ pub(crate) mod tests {
                 mycelium_peers: vec![],
                 mycelium_key: None,
                 lan: None,
+                mycelium_host: Default::default(),
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".to_string()],
@@ -557,6 +567,7 @@ pub(crate) mod tests {
                 mycelium_peers: vec![],
                 mycelium_key: None,
                 lan: None,
+                mycelium_host: Default::default(),
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".to_string()],
@@ -608,6 +619,7 @@ pub(crate) mod tests {
                 mycelium_peers: vec![],
                 mycelium_key: None,
                 lan: None,
+                mycelium_host: Default::default(),
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".to_string()],
@@ -717,6 +729,7 @@ pub(crate) mod tests {
                     mycelium_peers: vec![],
                     mycelium_key: None,
                     lan: None,
+                    mycelium_host: Default::default(),
                 },
                 init: InitConfig {
                     cmd: vec!["/bin/sh".to_string()],
@@ -848,6 +861,9 @@ pub struct StorageState {
 pub struct NetworkOwnership {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap_device: Option<String>,
+    /// The second TAP of `mycelium-host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mycelium_tap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -94,10 +94,19 @@ pub(super) fn probe(netns: &str, addr: &str) -> Option<String> {
 
 /// [`probe`] a link-local address over `eth0` of a guest.
 fn probe6(netns: &str, addr: &str, port: u16) -> Option<String> {
+    probe6_on(netns, "eth0", addr, port)
+}
+
+pub(super) fn probe6_on(
+    netns: &str,
+    interface: &'static str,
+    addr: &str,
+    port: u16,
+) -> Option<String> {
     let addr: Ipv6Addr = addr.parse().unwrap();
     within(netns, move || {
         // `if_nametoindex` asks the namespace of the calling thread.
-        let interface = nix::net::if_::if_nametoindex("eth0").unwrap();
+        let interface = nix::net::if_::if_nametoindex(interface).unwrap();
         connect(SocketAddrV6::new(addr, port, 0, interface).into())
     })
 }

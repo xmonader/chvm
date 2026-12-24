@@ -13,6 +13,7 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 - **TAP networking** -- Bridge-based networking with NAT, port forwarding, and DNS
 - **LAN networking** -- Opt-in: a VM on an existing bridge of the host, with its own address from DHCP or `--ip`
 - **Mycelium networking** -- Opt-in peer-to-peer IPv6 overlay network with automatic binary injection
+- **Mycelium through the host** -- `--network mycelium-host` gives a VM one address of the host's mycelium node, closed to the overlay until a port is exposed
 - **Volume mounts** -- Share host directories with VMs via virtiofs, read-write or read-only
 - **Data disks** -- Named ext4 disks that outlive their VMs: `chvm disk create`, then `--disk NAME:/path`
 - **Exec & attach** -- Execute commands or get an interactive shell via vsock

@@ -109,7 +109,7 @@ impl RuleCommand {
         let [t, table, op, chain, spec @ ..] = rest else {
             return None;
         };
-        let known_table = matches!(table.as_str(), "nat" | "filter");
+        let known_table = matches!(table.as_str(), "nat" | "filter" | "raw");
         if t != "-t" || !known_table || op != "-D" || chain.starts_with('-') || !is_rule_spec(spec)
         {
             return None;
@@ -152,17 +152,18 @@ fn is_rule_spec(mut spec: &[String]) -> bool {
         let known = match flag.as_str() {
             "-m" => matches!(
                 value.as_str(),
-                "comment" | "addrtype" | "conntrack" | "physdev"
+                "comment" | "addrtype" | "conntrack" | "physdev" | "mac" | "icmp6"
             ),
             "-j" => matches!(value.as_str(), "ACCEPT" | "DROP" | "DNAT" | "MASQUERADE"),
             "-p" => matches!(
                 value.as_str(),
-                "tcp" | "udp" | "ARP" | "IPv4" | "IPv6" | "802_1Q" | "0x88a8"
+                "tcp" | "udp" | "ipv6-icmp" | "ARP" | "IPv4" | "IPv6" | "802_1Q" | "0x88a8"
             ),
             "-s" | "-d" | "-i" | "-o" | "--dport" | "--dst-type" | "--ctstate" | "--comment"
             | "--to-destination" | "--ip-src" | "--ip-proto" | "--ip-dport" | "--ip-sport"
             | "--arp-ip-src" | "--arp-mac-src" | "--ip6-proto" | "--ip6-icmp-type"
-            | "--ip6-sport" | "--physdev-in" | "--physdev-out" => !value.starts_with(['-', '!']),
+            | "--ip6-sport" | "--physdev-in" | "--physdev-out" | "--mac-source"
+            | "--icmpv6-type" => !value.starts_with(['-', '!']),
             _ => false,
         };
         if !known {
@@ -529,11 +530,15 @@ pub struct ListedRule {
 impl ListedRule {
     /// Parse the output of `iptables -t <table> -S`.
     pub fn parse_iptables(table: &str, listing: &str) -> Vec<Self> {
-        Self::parse_xtables(Program::Iptables, table, listing)
+        Self::parse_listing(Program::Iptables, table, listing)
     }
 
-    /// The same for `iptables` or `ip6tables`.
-    pub fn parse_xtables(program: Program, table: &str, listing: &str) -> Vec<Self> {
+    /// Parse the output of `ip6tables -t <table> -S`.
+    pub fn parse_ip6tables(table: &str, listing: &str) -> Vec<Self> {
+        Self::parse_listing(Program::Ip6tables, table, listing)
+    }
+
+    fn parse_listing(program: Program, table: &str, listing: &str) -> Vec<Self> {
         listing
             .lines()
             .map(tokenize)
@@ -675,7 +680,7 @@ mod tests {
             // iptables would delete rule 1, whatever that is.
             "iptables -w 30 -t nat -D PREROUTING 1 -m comment --comment chvm:0123456789ab",
             "iptables -w 30 -t nat -D PREROUTING -m comment --comment chvm:0123456789ab 1",
-            "iptables -w 30 -t raw -D PREROUTING -m comment --comment chvm:0123456789ab -j DROP",
+            "iptables -w 30 -t mangle -D PREROUTING -m comment --comment chvm:0123456789ab -j DROP",
             "iptables -w 30 -t nat -D PREROUTING -m ../x -m comment --comment chvm:0123456789ab",
             "iptables -t nat -D PREROUTING -m comment --comment chvm:0123456789ab -j DROP",
             "ebtables --concurrent -t nat -D PREROUTING 1:9 -i tap-01234567",

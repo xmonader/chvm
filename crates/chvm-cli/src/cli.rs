@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 
 use chvm_lib::disk::Disks;
+use chvm_lib::network::mycelium_host::Expose;
 use chvm_lib::paths::Paths;
 use chvm_lib::public::Published;
 use chvm_lib::vm::manager::DEFAULT_STOP_TIMEOUT;
@@ -256,7 +257,7 @@ pub struct VmArgs {
     #[arg(long, value_parser = parse_size_bytes)]
     pub storage_quota: Option<u64>,
 
-    /// Network mode: tap, mycelium, lan or none [default: default_network_mode of the config, or tap]
+    /// Network mode: tap, mycelium, mycelium-host, lan or none [default: default_network_mode of the config, or tap]
     #[arg(long, value_parser = parse_network_mode)]
     pub network: Option<NetworkMode>,
 
@@ -319,6 +320,11 @@ pub struct VmArgs {
     /// Mycelium peer addresses, with --network mycelium
     #[arg(long)]
     pub mycelium_peers: Vec<String>,
+
+    /// Let the mycelium network connect to this port of the VM, with --network
+    /// mycelium-host: PORT, PORT/udp or all
+    #[arg(long, value_name = "PORT")]
+    pub mycelium_expose: Vec<Expose>,
 
     /// Image reference, and the command to run with its arguments. Options of
     /// chvm go before the image

@@ -154,6 +154,7 @@ fn install(
         bridge: Some(bridge_name.to_string()),
         mycelium_enabled: false,
         mycelium_peers: Vec::new(),
+        mycelium_link: None,
         ownership: ownership.clone(),
     })
 }
