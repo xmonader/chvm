@@ -108,7 +108,7 @@ else
 fi
 
 # Get mycelium IP
-SERVER_MYC_IP=$(vm_field "$MYC_SERVER" .network_state.mycelium_ip)
+SERVER_MYC_IP=$(mycelium_ip "$MYC_SERVER") || true
 if [ -z "$SERVER_MYC_IP" ]; then
     fail "inspect shows the server's mycelium address" "Not found"
     test_end

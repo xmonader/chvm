@@ -358,6 +358,22 @@ find_mycelium() {
     return 1
 }
 
+# mycelium_ip VM: ask the guest for its mycelium address and print it. mycelium
+# starts alongside the workload and needs a moment to get one.
+mycelium_ip() {
+    local ip
+    for _ in {1..15}; do
+        ip=$("$CHVM" inspect --check-mycelium-health "$1" 2>/dev/null |
+            jq -r '.network_state.mycelium_ip // empty') || true
+        if [ -n "$ip" ]; then
+            echo "$ip"
+            return 0
+        fi
+        sleep 2
+    done
+    return 1
+}
+
 # make_volume VAR: create an empty host directory, removed when the suite
 # ends, and store its path in VAR.
 make_volume() {
