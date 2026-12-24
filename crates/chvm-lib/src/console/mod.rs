@@ -13,9 +13,6 @@
 //! - [`console`] splices the local terminal to the PTY: stdin goes to the
 //!   serial port, serial output goes to stdout, Ctrl-Q exits, and the
 //!   terminal is restored via a drop guard.
-//!
-//! The raw-mode guard is a copy of the one in `vsock/proxy.rs` (the `chvm
-//! attach` path), kept separate so the two paths can evolve independently.
 
 pub mod exit_code;
 
@@ -30,6 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::error::{ChvmError, Result};
+use crate::terminal::RawMode;
 
 /// Byte that detaches from the serial console (Ctrl-Q, minicom-style).
 const EXIT_BYTE: u8 = 0x11;
@@ -37,37 +35,6 @@ const EXIT_BYTE: u8 = 0x11;
 /// Input to hold for a guest that is not reading. Far more than anyone types,
 /// so only piped input ever has to wait.
 const MAX_PENDING_INPUT: usize = 1024 * 1024;
-
-/// RAII guard that puts the local terminal into raw mode and restores the
-/// original settings on drop. Returns `None` when stdin is not a TTY.
-struct RawModeGuard {
-    original: libc::termios,
-}
-
-impl RawModeGuard {
-    fn enable() -> Option<Self> {
-        unsafe {
-            let mut original: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
-                return None;
-            }
-            let mut raw = original;
-            libc::cfmakeraw(&mut raw);
-            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
-                return None;
-            }
-            Some(Self { original })
-        }
-    }
-}
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
-        }
-    }
-}
 
 /// Query a running VMM for the PTY path of its serial console.
 ///
@@ -207,7 +174,7 @@ pub async fn console(pty_path: &Path) -> Result<i32> {
     eprintln!("Connected to serial console. Press Ctrl-Q to exit.");
 
     // Set terminal to raw mode so keystrokes are passed through unprocessed.
-    let raw_guard = RawModeGuard::enable();
+    let raw_guard = RawMode::enable().ok();
     let end = tokio::select! {
         end = relay(&pty, tokio::io::stdin(), tokio::io::stdout()) => Ok(end),
         _ = interrupt.recv() => Err(libc::SIGINT),
