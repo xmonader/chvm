@@ -24,6 +24,9 @@ pub mod stop;
 pub mod version;
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
 
 use crate::cli::VmArgs;
 use chvm_lib::error::ChvmError;
@@ -95,10 +98,51 @@ pub fn announce_pull(manager: &VmManager, args: &VmArgs) {
     }
 }
 
-/// The variables of `-e` options as `NAME=VALUE`. Like docker, take the value of
-/// a mere `NAME` from our own environment, and leave it out if it has none.
-pub fn resolve_env(vars: &[String]) -> anyhow::Result<Vec<String>> {
-    resolve_env_from(vars, |name| std::env::var_os(name))
+/// The variables of `--env-file` and `-e` options as `NAME=VALUE`, those of the
+/// files first, so that `-e` wins. Like docker, take the value of a mere `NAME`
+/// from our own environment, and leave it out if it has none.
+pub fn resolve_env(files: &[PathBuf], vars: &[String]) -> anyhow::Result<Vec<String>> {
+    let lookup = |name: &str| std::env::var_os(name);
+    let mut resolved = Vec::new();
+    for file in files {
+        let content = std::fs::read(file)
+            .with_context(|| format!("cannot read the env file {}", file.display()))?;
+        let vars = parse_env_file(file, &content)?;
+        let vars = resolve_env_from(&vars, lookup);
+        resolved.extend(vars.with_context(|| file.display().to_string())?);
+    }
+    resolved.extend(resolve_env_from(vars, lookup)?);
+    Ok(resolved)
+}
+
+/// The lines of an env file that name a variable, as `-e` would take them.
+/// Nothing is quoted or expanded. Errors must not show what is in the file,
+/// which may be secret.
+fn parse_env_file(path: &Path, content: &[u8]) -> anyhow::Result<Vec<String>> {
+    let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
+    let mut vars = Vec::new();
+    for (index, line) in content.split(|&byte| byte == b'\n').enumerate() {
+        let error = |problem| anyhow::anyhow!("{}:{}: {problem}", path.display(), index + 1);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = std::str::from_utf8(line).map_err(|_| error("not valid UTF-8"))?;
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // It would separate variables on their way into the guest.
+        if line.contains('\0') {
+            return Err(error("contains a NUL byte"));
+        }
+        let name = line.split_once('=').map_or(line, |(name, _)| name);
+        if name.is_empty() {
+            return Err(error("the variable has no name"));
+        }
+        if name.contains(char::is_whitespace) {
+            return Err(error("the name of the variable contains whitespace"));
+        }
+        vars.push(line.to_string());
+    }
+    Ok(vars)
 }
 
 fn resolve_env_from(
@@ -161,7 +205,7 @@ pub fn build_create_options(
         writable_quota_bytes: args.storage_quota,
         network_mode: args.network,
         port_forwards,
-        env: resolve_env(&args.env)?,
+        env: resolve_env(&args.env_file, &args.env)?,
         cmd: args.cmd().to_vec(),
         user: args.user.clone(),
         working_dir: args.workdir.clone(),
@@ -212,6 +256,57 @@ mod tests {
             assert!(resolve(&[bad]).unwrap_err().to_string().contains("no name"));
         }
         assert!(resolve(&["BINARY"]).is_err());
+    }
+
+    #[test]
+    fn env_files_are_taken_literally() {
+        let content = b"\xef\xbb\xbf# comment\r\n\n  \t\n  # indented\nA=1\r\n  B=\"two words\" # kept  \nC=$A='x'\nD=\nBARE";
+        assert_eq!(
+            parse_env_file(Path::new("f"), content).unwrap(),
+            ["A=1", "B=\"two words\" # kept  ", "C=$A='x'", "D=", "BARE"]
+        );
+    }
+
+    #[test]
+    fn errors_in_env_files_name_the_line_but_not_what_is_on_it() {
+        for (line, problem) in [
+            (&b"=hunter2"[..], "no name"),
+            (b"export KEY=hunter2", "whitespace"),
+            (b"KEY = hunter2", "whitespace"),
+            (b"hunter2 and more", "whitespace"),
+            (b"KEY=hunter2\0", "NUL"),
+            (b"KEY=hunter2\xff", "UTF-8"),
+        ] {
+            let content = [b"OK=1\n", line].concat();
+            let error = parse_env_file(Path::new("my.env"), &content).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.starts_with("my.env:2: "), "{error}");
+            assert!(error.contains(problem), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
+
+    #[test]
+    fn options_win_over_env_files_whatever_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        std::fs::write(&one, "A=one\nB=one\n").unwrap();
+        std::fs::write(&two, "B=two\n").unwrap();
+        let args = create_args(&[
+            "-e",
+            "A=option",
+            "--env-file",
+            one.to_str().unwrap(),
+            "--env-file",
+            two.to_str().unwrap(),
+            "alpine",
+        ]);
+        let env = resolve_env(&args.env_file, &args.env).unwrap();
+        // The last one of a name counts.
+        assert_eq!(env, ["A=one", "B=one", "B=two", "A=option"]);
+
+        let error = resolve_env(&[dir.path().join("none")], &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot read the env file"));
     }
 
     #[test]

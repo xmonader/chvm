@@ -110,6 +110,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, or `none`           |
 | `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable) |
 | `-e, --env <NAME[=VALUE]>`           |                | Environment variable (repeatable), see [below](#environment-of-the-command) |
+| `--env-file <FILE>`                  |                | File of environment variables (repeatable), see [below](#environment-of-the-command) |
 | `-u, --user <USER[:GROUP]>`          | image's user   | User to run the command as, by name or ID            |
 | `-w, --workdir <DIR>`                | image's        | Directory to run the command in; must exist in the guest |
 | `-v, --volume <HOST:GUEST[:ro]>`     |                | Volume mount (repeatable)                            |
@@ -158,14 +159,32 @@ With `-d`, `chvm run` prints only the VM ID, once the VM runs.
 
 `-e NAME=VALUE` sets a variable. `-e NAME` passes on the value it has in chvm's own environment, and does nothing if it is not set there. Values set with `-e` override those of the image.
 
-`sudo` and `doas` remove most variables before chvm sees them, so with `-e NAME` keep the variable explicitly:
+`--env-file FILE`, for `run`, `create` and `exec`, takes a variable from each line of a file:
+
+```
+# A comment, on a line of its own
+API_URL=http://192.168.200.1:9000
+GREETING="quotes and # are part of the value"
+API_TOKEN
+```
+
+`NAME=VALUE` is taken literally: there is no quoting, escaping or expansion, and the value is everything after the first `=`. A bare `NAME` is like `-e NAME`. Blank lines and lines that start with `#` are skipped. A later file wins over an earlier one, and `-e` wins over all of them, wherever it stands on the command line. A name must not be empty or contain spaces, so write neither `export NAME=VALUE` nor `NAME = VALUE`.
+
+**For secrets, use a file that only you can read.** What is written as `-e NAME=VALUE` is in the process list and the log of `sudo`; the content of a file is not:
+
+```bash
+(umask 077 && echo "API_TOKEN=$(cat token)" > app.env)
+sudo chvm run --rm --env-file app.env alpine:latest env
+```
+
+`sudo` and `doas` also remove most variables before chvm sees them, so `-e NAME`, or a bare `NAME` in a file, often finds nothing. If you want to pass on a variable of your shell, keep it explicitly:
 
 ```bash
 export API_URL=http://192.168.200.1:9000
 sudo --preserve-env=API_URL chvm run --rm -e API_URL alpine:latest env
 ```
 
-This does not make a value secret, see [Known limitations](security.md#known-limitations).
+None of this makes a value secret in the guest, see [Known limitations](security.md#known-limitations).
 
 #### Input and Output
 
@@ -281,6 +300,7 @@ chvm exec [OPTIONS] <CONTAINER> <CMD...>
 | Option                  | Description                           |
 | ----------------------- | ------------------------------------- |
 | `-e, --env <NAME[=VALUE]>` | Set environment variable (repeatable). Without a value, pass on [that of chvm](#environment-of-the-command) |
+| `--env-file <FILE>` | Take variables from a [file](#environment-of-the-command) (repeatable) |
 | `-w, --workdir <DIR>`   | Set working directory                 |
 | `-i, --interactive`     | Pass stdin to the command             |
 | `-t, --tty`             | Run the command in a terminal         |

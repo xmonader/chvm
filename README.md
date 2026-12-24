@@ -251,6 +251,9 @@ sudo chvm run --rm --cpus 2 --memory 1g alpine:latest free -m
 # Environment variables
 sudo chvm run --rm -e DB_HOST=localhost -e DB_PORT=5432 alpine:latest env
 
+# From a file, NAME=VALUE per line. Keep secrets out of the process list this way
+sudo chvm run --rm --env-file app.env alpine:latest env
+
 # The value DB_HOST has in the environment of chvm, which sudo filters
 sudo --preserve-env=DB_HOST chvm run --rm -e DB_HOST alpine:latest env
 
