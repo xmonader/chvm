@@ -1,4 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -422,7 +424,7 @@ impl GcReport {
     }
 }
 
-/// Kill virtiofsd daemons whose socket lives under our vms dir but whose VM is
+/// Kill virtiofsd daemons that listen in our vms dir but whose VM is
 /// no longer running (e.g. leaked by a crash mid-start). A SIGKILL mid-create
 /// can orphan these root-owned daemons; nothing else reaps them.
 fn gc_orphaned_virtiofsd(store: &mut StateStore, scope: &GcScope, vms_dir: &Path, dry_run: bool) {
@@ -446,7 +448,7 @@ fn gc_orphaned_virtiofsd(store: &mut StateStore, scope: &GcScope, vms_dir: &Path
         let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             continue;
         };
-        let Some(vmid) = virtiofsd_vm_id(&String::from_utf8_lossy(&raw), vms_dir) else {
+        let Some(vmid) = virtiofsd_vm_id(&raw, vms_dir) else {
             continue; // not one of ours
         };
 
@@ -490,12 +492,20 @@ fn gc_orphaned_virtiofsd(store: &mut StateStore, scope: &GcScope, vms_dir: &Path
     }
 }
 
-/// VM id in a virtiofsd command line: the path component after `<vms_dir>/`.
-fn virtiofsd_vm_id(cmdline: &str, vms_dir: &Path) -> Option<String> {
-    let after = cmdline.split(&format!("{}/", vms_dir.display())).nth(1)?;
-    let id = after.split(['/', '\0']).next()?;
+/// VM whose virtiofsd has this command line: the component below `vms_dir` in
+/// the path of its socket. Other arguments say nothing about who started it;
+/// somebody may share a file of a VM with a virtiofsd of their own.
+fn virtiofsd_vm_id(cmdline: &[u8], vms_dir: &Path) -> Option<String> {
+    let socket = cmdline
+        .split(|byte| *byte == 0)
+        .find_map(|arg| arg.strip_prefix(b"--socket-path="))?;
+    let below = Path::new(OsStr::from_bytes(socket))
+        .strip_prefix(vms_dir)
+        .ok()?;
+    let mut components = below.components();
+    let id = components.next()?.as_os_str().to_str()?;
     // Dot entries in the vms dir are locks, not VMs.
-    (!id.is_empty() && !id.starts_with('.')).then(|| id.to_string())
+    (components.next().is_some() && !id.starts_with('.')).then(|| id.to_string())
 }
 
 #[cfg(test)]
@@ -503,18 +513,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn virtiofsd_vm_id_is_the_component_below_the_vms_dir() {
+    fn a_virtiofsd_belongs_to_the_vm_it_has_its_socket_in() {
         let vms = Path::new("/home/u/.chvm/vms");
-        let id = |cmdline: &str| virtiofsd_vm_id(cmdline, vms);
-        assert_eq!(
-            id("virtiofsd\0--socket-path=/home/u/.chvm/vms/abc123/virtiofs.sock\0"),
-            Some("abc123".into())
-        );
-        assert_eq!(id("virtiofsd\0--socket-path=/run/other.sock\0"), None);
-        assert_eq!(
-            id("virtiofsd\0--socket-path=/home/u/.chvm/vms/.locks/x\0"),
-            None
-        );
-        assert_eq!(id("virtiofsd\0--shared-dir=/home/u/.chvm/vms/\0"), None);
+        let id = |cmdline: &str| virtiofsd_vm_id(cmdline.as_bytes(), vms);
+        for path in ["storage/virtiofsd.sock", "mount-0/storage/virtiofsd.sock"] {
+            assert_eq!(
+                id(&format!(
+                    "virtiofsd\0--socket-path=/home/u/.chvm/vms/abc123/{path}\0--shared-dir=/x\0"
+                )),
+                Some("abc123".into())
+            );
+        }
+        for foreign in [
+            "virtiofsd\0--socket-path=/run/other.sock\0",
+            "virtiofsd\0--socket-path=/run/other.sock\0--shared-dir=/home/u/.chvm/vms/abc123/x\0",
+            "virtiofsd\0--socket-path=/backup/home/u/.chvm/vms/abc123/v.sock\0",
+            "virtiofsd\0--socket-path=/home/u/.chvm/vms/.locks/x\0",
+            "virtiofsd\0--socket-path=/home/u/.chvm/vms/my.sock\0",
+            "virtiofsd\0--shared-dir=/home/u/.chvm/vms/\0",
+        ] {
+            assert_eq!(id(foreign), None, "{foreign}");
+        }
     }
 }
