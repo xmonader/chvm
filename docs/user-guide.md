@@ -114,6 +114,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | `-u, --user <USER[:GROUP]>`          | image's user   | User to run the command as, by name or ID            |
 | `-w, --workdir <DIR>`                | image's        | Directory to run the command in; must exist in the guest |
 | `-v, --volume <HOST:GUEST[:ro]>`     |                | Volume mount (repeatable)                            |
+| `--disk <NAME:PATH[:ro]>`            |                | Attach a [data disk](#data-disks) (repeatable)       |
 | `--kernel <PATH>`                    |                | Custom kernel path                                   |
 | `-d, --detach`                       | false          | Run in background                                    |
 | `-i, --interactive`                  | false          | Pass stdin to the command                            |
@@ -510,6 +511,20 @@ chvm prune [-y]
 
 ---
 
+### chvm disk
+
+Manage [data disks](#data-disks).
+
+```
+chvm disk create <NAME> --size <SIZE>
+chvm disk list                          # or ls
+chvm disk rm <NAME>...                  # or remove
+```
+
+`list` shows each disk's capacity, the space it takes up on the host, and the VMs it is attached to, with those that are running marked. All of these need root.
+
+---
+
 ### chvm doctor
 
 Check system requirements and optionally clean up leaked resources.
@@ -771,6 +786,29 @@ chvm run -d -v /data:/mnt/data:ro alpine:latest sleep 3600    # read-only
 The host path must be an existing directory, and the guest path must be absolute. Each volume mount runs its own virtiofsd instance on the host directory itself: **what the guest writes changes the files on the host**, and it writes as root. The guest init mounts the volumes at the specified paths using virtiofs.
 
 `:ro` is enforced on the host, by virtiofsd's `--readonly` option. If the installed virtiofsd does not have it (1.10.0 does not), read-only volumes are refused. A volume that cannot be set up makes the start fail.
+
+### Data Disks
+
+A data disk is block storage that is not part of any VM and outlives all of them. Unlike a volume, it is a filesystem of the guest's own, which the host never mounts.
+
+```bash
+chvm disk create pgdata --size 10G
+chvm run -d --name db --disk pgdata:/var/lib/data alpine:latest sleep infinity
+chvm rm -f db
+chvm run --rm --disk pgdata:/mnt alpine:latest ls /mnt   # the data is still there
+```
+
+The disk is a sparse file, `/var/lib/chvm/disks/<name>.img`, with an ext4 filesystem: it takes up only what has been written. It works with both storage backends, and `--disk` can be repeated for up to 8 disks. Names are up to 20 letters, digits, `_`, `.` and `-`; the minimum size is 16M.
+
+- The disk must exist before a VM is created with it. The guest mounts it at the path before the command starts, creating the directory if needed. If it cannot be mounted, the VM ends with exit code 125 without running the command, and `chvm logs` or the output of `run` says why. As with volumes, `run -d` and `start` have already returned by then.
+- The path must be absolute, and not `/` or anything in `/proc`, `/sys` or `/dev`. Two disks, or a disk and a volume, cannot have the same path; one may be inside the other.
+- **A disk is used by one VM at a time.** Several stopped VMs may have it attached; starting one while another is running is refused.
+- A new disk belongs to root, as does its `lost+found` directory. For a command that runs as another user (`-u`, or the image's), run `chown` on the mount point once.
+- With `:ro` the hypervisor refuses writes, whatever the guest does.
+- `chvm stop`, and the end of the command, unmount the disk cleanly. If a VM is killed (`stop --time 0`, `rm -f`, a crash of the host), what had not been synced is lost, and ext4 replays its journal at the next mount. A `:ro` disk cannot be recovered that way: attach it once without `:ro`.
+- Removing a VM never deletes its disks, and neither do `prune` and `doctor --gc`. Only `chvm disk rm` does, and it refuses while any VM, running or not, has the disk attached.
+
+There is no resizing, no attaching to a running VM, and no sharing between running VMs. To get at the data from the host, mount the image (`mount -o loop`) while no VM uses it.
 
 ---
 

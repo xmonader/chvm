@@ -8,6 +8,8 @@
 //! | `chvm.user`       | `user[:group]`, each a name or a number, in plain    |
 //! |                   | text; root if absent or empty                        |
 //! | `chvm.mounts_b64` | base64 of `tag=target` records, joined by NUL        |
+//! |                   | a tag `disk:ro:SERIAL` or `disk:rw:SERIAL` is a data |
+//! |                   | disk; the parameter may be there more than once      |
 //! | `chvm.io`         | standard streams of the command, joined by commas:   |
 //! |                   | `stdin` to keep it open for input, `tty` for a       |
 //! |                   | terminal and `ROWSxCOLS` for its size, `client` if   |
@@ -26,6 +28,7 @@ pub struct InitConfig {
     pub working_dir: String,
     pub user: Option<String>,
     pub mounts: Vec<VolumeMount>,
+    pub disks: Vec<DiskMount>,
     pub stdio: StdioConfig,
 }
 
@@ -42,6 +45,14 @@ pub struct StdioConfig {
 pub struct VolumeMount {
     pub tag: String,
     pub target: String,
+}
+
+/// A data disk, found by the serial number of its virtio-blk device.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DiskMount {
+    pub serial: String,
+    pub target: String,
+    pub read_only: bool,
 }
 
 /// Longest command line an x86 kernel keeps (COMMAND_LINE_SIZE, less the NUL).
@@ -61,6 +72,7 @@ fn parse(cmdline: &str) -> Result<InitConfig, String> {
         working_dir: "/".into(),
         user: None,
         mounts: Vec::new(),
+        disks: Vec::new(),
         stdio: StdioConfig::default(),
     };
 
@@ -94,7 +106,12 @@ fn parse(cmdline: &str) -> Result<InitConfig, String> {
             "chvm.user" => config.user = (!value.is_empty()).then(|| value.to_string()),
             "chvm.mounts_b64" => {
                 let records = split_nul(&decode(name, value)?);
-                config.mounts = parse_mounts(&records)?;
+                for mount in parse_mounts(&records)? {
+                    match mount.tag.strip_prefix("disk:") {
+                        Some(disk) => config.disks.push(parse_disk(disk, mount.target)?),
+                        None => config.mounts.push(mount),
+                    }
+                }
             }
             "chvm.io" => config.stdio = parse_stdio(value)?,
             _ => {}
@@ -147,6 +164,18 @@ fn parse_mounts(records: &[String]) -> Result<Vec<VolumeMount>, String> {
         .collect()
 }
 
+/// `access:serial`, as in the tag of a data disk.
+fn parse_disk(tag: &str, target: String) -> Result<DiskMount, String> {
+    match tag.split_once(':') {
+        Some((access @ ("ro" | "rw"), serial)) if !serial.is_empty() => Ok(DiskMount {
+            serial: serial.to_string(),
+            target,
+            read_only: access == "ro",
+        }),
+        _ => Err(format!("invalid data disk {tag:?}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +207,7 @@ mod tests {
                 working_dir: "/".into(),
                 user: None,
                 mounts: vec![],
+                disks: vec![],
                 stdio: StdioConfig::default(),
             }
         );
@@ -245,6 +275,30 @@ mod tests {
         }
         let long = format!("chvm.env={}", "A".repeat(KERNEL_CMDLINE_MAX - 9));
         assert!(parse(&long).unwrap_err().contains("cut off"));
+    }
+
+    #[test]
+    fn disks_come_among_the_volumes() {
+        let line = format!(
+            "chvm.mounts_b64={} chvm.mounts_b64={}",
+            b64("mount0=/v"),
+            b64("disk:rw:a=/data\0disk:ro:b.c=/my data")
+        );
+        let config = parse(&line).unwrap();
+        let disk = |serial: &str, target: &str, read_only| DiskMount {
+            serial: serial.into(),
+            target: target.into(),
+            read_only,
+        };
+        assert_eq!(config.mounts, [mount("mount0", "/v")]);
+        assert_eq!(
+            config.disks,
+            [disk("a", "/data", false), disk("b.c", "/my data", true)]
+        );
+        for invalid in ["disk:a=/d", "disk:xx:a=/d", "disk:rw:=/d"] {
+            let line = format!("chvm.mounts_b64={}", b64(invalid));
+            assert!(parse(&line).is_err(), "{invalid}");
+        }
     }
 
     #[test]

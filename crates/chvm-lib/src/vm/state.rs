@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::disk::DiskConfig;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VmState {
@@ -283,6 +285,9 @@ pub struct VmConfig {
     pub init: InitConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<MountConfig>,
+    /// Data disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DiskConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_path: Option<String>,
     #[serde(default)]
@@ -482,6 +487,7 @@ pub(crate) mod tests {
                 stdio: StdioOptions::default(),
             },
             mounts: vec![],
+            disks: vec![],
             log_path: None,
             vsock_cid: 3,
             state_dir: Some("/state/test-vm".to_string()),
@@ -531,6 +537,7 @@ pub(crate) mod tests {
                 stdio: StdioOptions::default(),
             },
             mounts: vec![],
+            disks: vec![],
             log_path: None,
             vsock_cid: 3,
             state_dir: Some("/state/test-vm".to_string()),
@@ -580,6 +587,7 @@ pub(crate) mod tests {
                 stdio: StdioOptions::default(),
             },
             mounts: vec![],
+            disks: vec![],
             log_path: None,
             vsock_cid: 3,
             state_dir: None,
@@ -687,6 +695,7 @@ pub(crate) mod tests {
                     stdio: StdioOptions::default(),
                 },
                 mounts: vec![],
+                disks: vec![],
                 log_path: None,
                 vsock_cid: 3,
                 state_dir: None,

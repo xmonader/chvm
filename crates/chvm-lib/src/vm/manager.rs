@@ -6,6 +6,7 @@ use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
+use crate::disk::{check_attachments, DiskConfig};
 use crate::kernel::KernelManager;
 
 use crate::console::exit_code;
@@ -23,6 +24,8 @@ use crate::vm::cleanup::{self, WritableLayer};
 use crate::vm::command;
 use crate::vm::fsm;
 use crate::vm::state::*;
+mod disks;
+
 pub use crate::vm::store::StateStore;
 
 /// How long the hypervisor may take to have the VM running.
@@ -70,6 +73,8 @@ pub struct CreateOptions {
     pub remove_after: bool,
     pub mycelium_peers: Vec<String>,
     pub credentials: Option<oci::RegistryCredentials>,
+    /// Data disks, which must exist.
+    pub disks: Vec<DiskConfig>,
 }
 
 pub struct ExecOptions {
@@ -310,6 +315,7 @@ impl VmManager {
 
         network::validate_port_forwards(&opts.port_forwards)?;
         self.check_publish(&opts)?;
+        self.check_disks_exist(&opts.disks)?;
 
         let mut vm_id = self.unused_vm_id();
         let mut name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
@@ -341,6 +347,8 @@ impl VmManager {
             vm_config = build_config(self, &vm_id, &name)?;
         }
         self.state_store.ensure_distinct(&vm_id, &name)?;
+        // One may have been removed meanwhile.
+        self.check_disks_exist(&opts.disks)?;
 
         if let Some(digest) = &image_digest {
             self.image_cache = oci::ImageCache::open(&self.paths)?;
@@ -474,8 +482,7 @@ impl VmManager {
 
         // From here on resources exist that only this process knows of. If it
         // dies, the marker tells the next one to look for them.
-        state.start_in_progress = true;
-        self.state_store.save(state)?;
+        self.mark_starting(state)?;
 
         // Rebuild the runtime kernel cmdline from the pristine base so repeated
         // start/stop cycles don't accumulate stale/duplicate chvm.* parameters.
@@ -507,6 +514,7 @@ impl VmManager {
         self.setup_network(state, vm_dir).await?;
 
         self.prepare_volumes(state, vm_dir).await?;
+        self.attach_disks(state)?;
         hypervisor::cmdline::check_length(&state.vm_config.kernel.cmdline)?;
 
         self.boot(state, vm_dir, &ch_bin).await
@@ -1014,6 +1022,9 @@ impl VmManager {
                 }
             });
 
+        check_attachments(&opts.disks, &opts.mounts)?;
+        builder = builder.disks(opts.disks.clone());
+
         if let Some(ic) = image_config {
             builder = builder.image_config(ic);
         }
@@ -1370,6 +1381,9 @@ impl VmManager {
         state.storage_state = None;
         for mount in &mut state.vm_config.mounts {
             mount.socket = None;
+        }
+        for disk in &mut state.vm_config.disks {
+            disk.path = None;
         }
     }
 
@@ -1888,6 +1902,7 @@ fn expected_cmdline(config: &VmConfig) -> String {
         cmdline.push(' ');
         cmdline.push_str(&param);
     }
+    cmdline.push_str(&disks::cmdline_param(&config.disks));
     cmdline
 }
 
@@ -2076,6 +2091,7 @@ mod tests {
                     stdio: StdioOptions::default(),
                 },
                 mounts: vec![],
+                disks: vec![],
                 log_path: None,
                 vsock_cid: 3,
                 state_dir: None,
@@ -2268,6 +2284,7 @@ mod tests {
             working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
+            disks: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
             remove_after: false,
@@ -2334,6 +2351,7 @@ mod tests {
             working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
+            disks: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
             remove_after: false,
@@ -2384,6 +2402,7 @@ mod tests {
             working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
+            disks: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
             remove_after: false,
@@ -2732,7 +2751,7 @@ mod tests {
     }
 
     /// Looks like the VMM of the VM in `vm_dir`.
-    fn sleeping_vmm(vm_dir: &Path) -> std::process::Child {
+    pub(super) fn sleeping_vmm(vm_dir: &Path) -> std::process::Child {
         let socket = vm_dir.join("api.sock");
         // The arguments after `-c` are $0 and up, so sh ignores them.
         let child = std::process::Command::new("sh")
@@ -2925,6 +2944,7 @@ mod tests {
             working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
+            disks: vec![],
             kernel_path: Some(kernel.to_string_lossy().into()),
             detach: false,
             remove_after: false,
@@ -2934,7 +2954,7 @@ mod tests {
     }
 
     /// A manager with the options for a VM that can be created in it.
-    fn creatable() -> (tempfile::TempDir, VmManager, CreateOptions) {
+    pub(super) fn creatable() -> (tempfile::TempDir, VmManager, CreateOptions) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
         paths.ensure_dirs().unwrap();

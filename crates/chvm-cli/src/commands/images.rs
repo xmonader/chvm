@@ -62,7 +62,7 @@ pub fn print(images: &[ImageSummary]) {
     }
 }
 
-fn format_size(bytes: u64) -> String {
+pub fn format_size(bytes: u64) -> String {
     if bytes >= 1_073_741_824 {
         format!("{:.1}GB", bytes as f64 / 1_073_741_824.0)
     } else if bytes >= 1_048_576 {

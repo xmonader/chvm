@@ -17,7 +17,7 @@ All data is in `/var/lib/chvm`, whoever calls chvm. It belongs to root, and noth
 | Path | Access |
 | ---- | ------ |
 | `/var/lib/chvm` | `root:chvm` 0750; 0700 if there is no `chvm` group |
-| `images/`, `base-images/`, `vms/`, `kernels/` | root only (0700) |
+| `images/`, `base-images/`, `vms/`, `kernels/`, `disks/` | root only (0700) |
 | `vms/<id>/state.json`, API, vsock and console sockets | root only |
 | `public/` | `root:chvm` 0750, files 0640 |
 
@@ -33,7 +33,7 @@ The right to run chvm as root is the right to do anything on the host, for examp
 
 Members can read `public/`, where root keeps a copy of what they may know. They cannot read the state itself, change anything, or connect to a VM. A copy is updated with every change and removed with the VM. It contains
 
-- of each VM: name, image, status and history, size, network, addresses and ports, volume paths, kernel and user
+- of each VM: name, image, status and history, size, network, addresses and ports, volume paths, names and mount paths of data disks, kernel and user
 - the **names** of environment variables, without values, and the **program** that runs, without its arguments, since both often contain passwords
 - the list of cached images
 - **the complete log of each VM's last run**: the output of its command, and the messages of the guest's kernel and init (`chvm logs --boot`), which name for example addresses and mounts. If a workload prints secrets, members can read them. With `run -t` the log also has what the terminal echoes, so what you type, except at password prompts. Input and output of `exec` and `attach` are not logged
@@ -54,6 +54,7 @@ Each VM is a hardware-isolated microVM: dedicated kernel, dedicated memory, virt
 - The host is reachable only through virtio devices and the network interface chvm configured. Services on the host that listen on all IPv4 addresses are reachable for guests, at `192.168.200.1` or any other IPv4 address of the host. Over IPv6 they are not.
 - With the block backend, the host filesystem is visible only via explicitly requested mounts (`-v`). The default virtiofs backend additionally shares the VM's own root filesystem, an overlay below `/var/lib/chvm/vms/`.
 - A guest writes to a volume **as root on the host**, and can create setuid files there. Share only directories made for it, and use `:ro` where the guest need not write. `:ro` is enforced by virtiofsd on the host, so not even a compromised guest kernel gets around it.
+- A data disk (`--disk`) is one more virtio-blk device, backed by a file below `/var/lib/chvm/disks/`. The host never mounts or parses its contents; only guests do. What is on it is whatever an earlier guest left there, including setuid programs, symlinks and a filesystem that was crafted or damaged, so **a disk carries trust from one VM to the next**: do not give a disk that an untrusted workload has written to a VM that must not be influenced by it. `:ro` is enforced by cloud-hypervisor, so not even a compromised guest kernel changes the disk. chvm never runs two VMs with the same disk. It does not stop you, or other software on the host, from mounting the image meanwhile.
 - TAP networking places the VM on a private bridge with NAT; `-p` port forwards and the mycelium overlay are the only inbound paths from other machines, both created explicitly per VM.
 
 ### Network isolation
@@ -77,7 +78,7 @@ What chvm does **not** provide (and you should not expect):
 
 - No per-VM CPU pinning or cgroup bandwidth caps beyond `--cpus`/`--memory` sizing (see `chvm stats` for observed usage).
 - No restriction of outgoing connections of a guest.
-- No limit on the disk space a guest uses, unless you set `--storage-quota` (virtiofs) or `--disk-size` (block), and none for volumes.
+- No limit on the disk space a guest uses, unless you set `--storage-quota` (virtiofs) or `--disk-size` (block), and none for volumes. A data disk cannot outgrow its size, but the host can run out of space below it, since it is sparse.
 - No multi-tenant scheduling or quota accounting — chvm is one host, one operator model.
 
 ## Supply chain
