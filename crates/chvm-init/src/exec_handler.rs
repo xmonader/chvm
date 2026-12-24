@@ -25,6 +25,9 @@ struct Request {
     shutdown: bool,
     #[serde(default = "default_grace_ms")]
     grace_ms: u64,
+    /// The client asks which IPv4 address the guest has.
+    #[serde(default)]
+    address: bool,
     /// The client provides the input of the workload.
     #[serde(default)]
     input: bool,
@@ -147,6 +150,12 @@ pub fn handle_connection(conn: OwnedFd, overloaded: bool) {
         let _ = send_frame(&mut conn, FRAME_SHUTDOWN_ACK, &[]);
         drop((conn, client));
         crate::signal::shutdown_workload(Duration::from_millis(req.grace_ms));
+        return;
+    }
+    if req.address {
+        let address = crate::network::ipv4_of("eth0").unwrap_or_default();
+        let _ = send_frame(&mut conn, FRAME_STDOUT, address.as_bytes());
+        let _ = send_frame(&mut conn, FRAME_EXIT, &0i32.to_be_bytes());
         return;
     }
     if req.input {

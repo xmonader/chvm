@@ -1,5 +1,6 @@
 mod cmdline_parser;
 mod devices;
+mod dhcp;
 mod exec_handler;
 pub(crate) mod helpers;
 mod mounts;
