@@ -167,6 +167,14 @@ impl StateStore {
             Err(e) => return Err(e.into()),
         };
         let mut state: RuntimeState = serde_json::from_slice(&data)?;
+        // Paths are built from the ID, some of which get deleted.
+        ensure_valid_id(vm_id)?;
+        if state.id != vm_id {
+            return Err(ChvmError::Other(format!(
+                "it is that of another VM, {:?}",
+                state.id
+            )));
+        }
         // A pre-v2 file loads with schema_version 1; upgrade in memory here
         // and let the next save persist the new version.
         state.backfill_schema_version();
@@ -176,6 +184,7 @@ impl StateStore {
     /// Store a new VM. Fails if its directory exists. The directory appears
     /// only with the state in it. The caller holds the global lock.
     pub fn create(&mut self, state: &RuntimeState) -> Result<()> {
+        ensure_valid_id(&state.id)?;
         // Creations are serialized, so these are left from interrupted ones.
         self.remove_dirs(NEW_PREFIX);
         let _lock = self.state_lock(&state.id)?;
@@ -309,6 +318,7 @@ impl StateStore {
     /// Delete a VM's directory. The VM is gone as soon as the directory has
     /// been renamed, even if deleting the contents is interrupted.
     pub fn delete(&mut self, vm_id: &str) -> Result<()> {
+        ensure_valid_id(vm_id)?;
         let _lock = self.state_lock(vm_id)?;
         let trash = self.state_dir.join(format!("{TRASH_PREFIX}{vm_id}"));
         match std::fs::rename(self.vm_dir(vm_id), &trash) {
@@ -383,6 +393,18 @@ impl StateStore {
         state.record_transition(status, "update_status");
         self.write(&state)
     }
+}
+
+/// An ID names files and directories.
+fn ensure_valid_id(vm_id: &str) -> Result<()> {
+    let is_valid = !vm_id.is_empty()
+        && vm_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if is_valid {
+        return Ok(());
+    }
+    Err(ChvmError::Other(format!("invalid VM ID {vm_id:?}")))
 }
 
 fn write_state(vm_dir: &Path, state: &RuntimeState) -> Result<()> {
@@ -495,6 +517,33 @@ mod tests {
         assert!(!interrupted.exists());
         assert!(!dir.path().join(".new-vm2").exists());
         assert!(dir.path().join("vm2/state.json").exists());
+    }
+
+    #[test]
+    fn a_state_with_a_foreign_id_is_not_acted_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let vms = dir.path().join("vms");
+        let precious = dir.path().join("precious/file");
+        std::fs::create_dir(precious.parent().unwrap()).unwrap();
+        std::fs::write(&precious, b"").unwrap();
+        let mut store = StateStore::new(&vms).unwrap();
+        store.create(&state("vm1")).unwrap();
+        store.create(&state("vm2")).unwrap();
+        let path = vms.join("vm1/state.json");
+        for id in ["../precious", "vm2", ""] {
+            let mut edited = state("vm1");
+            edited.id = id.into();
+            std::fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+            store.reload().unwrap();
+            assert_eq!(store.list().len(), 1, "{id:?}");
+            assert!(store.resolve("vm1").is_err());
+            assert!(store.reload_vm("vm1").is_err());
+        }
+        for id in ["../precious", "..", ".", "", "/etc"] {
+            assert!(store.delete(id).is_err());
+            assert!(store.create(&state(id)).is_err());
+        }
+        assert!(precious.exists());
     }
 
     #[test]
