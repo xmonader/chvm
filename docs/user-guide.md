@@ -141,7 +141,7 @@ chvm run -d \
   alpine:latest /app/server
 ```
 
-In the foreground, `chvm run` prints the VM ID and then the output of the VM. The first `Ctrl+C` (or SIGTERM) stops the VM gracefully, a second one forces it.
+With `-d`, `chvm run` prints only the VM ID, once the VM runs. In the foreground, it prints the VM ID and then the output of the VM. The first `Ctrl+C` (or SIGTERM) stops the VM gracefully, a second one forces it.
 
 #### Environment of the Command
 
@@ -180,7 +180,7 @@ Create a VM without starting it.
 chvm create [OPTIONS] <IMAGE> [CMD...]
 ```
 
-Takes the same options as `chvm run` except `-d` and `--rm`. The VM is created in `Created` state and can be started later with `chvm start`.
+Takes the same options as `chvm run` except `-d` and `--rm`. Prints only the ID of the VM, which is created in `Created` state and can be started later with `chvm start`.
 
 ```bash
 chvm create --name worker alpine:latest /usr/bin/worker

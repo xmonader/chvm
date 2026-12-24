@@ -28,6 +28,17 @@ if start_vm "$VM" alpine:latest sleep 3600; then
     assert_failure "chvm rm removes the VM" vm_exists "$VM"
 fi
 
+# --- stdout is for scripts ---
+
+VM="${TEST_PREFIX}-out"
+id=$("$CHVM" run -d --network tap --name "$VM" alpine:latest sleep 3600 2>/dev/null) || true
+assert_eq "run -d prints only the ID on stdout" "$(vm_field "$VM" .id)" "$id"
+cleanup_vm "$VM"
+id=$("$CHVM" create --network tap --name "$VM" alpine:latest sleep 3600 2>/dev/null) || true
+assert_eq "create prints only the ID on stdout" "$(vm_field "$VM" .id)" "$id"
+assert_eq "start prints only the given name on stdout" "$VM" "$("$CHVM" start "$VM" 2>/dev/null)"
+cleanup_vm "$VM"
+
 # --- create, start, rm -f ---
 
 VM="${TEST_PREFIX}-cs"

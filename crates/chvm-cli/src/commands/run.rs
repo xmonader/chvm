@@ -26,7 +26,9 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
     // Create VM
     announce_pull(manager, &args.vm);
     let state = manager.create(opts).await?;
-    show(format!("{}\n", state.id).as_bytes());
+    if !args.detach {
+        show(format!("{}\n", state.id).as_bytes());
+    }
 
     // From here on Ctrl-C must not end chvm before the VM. During the start it
     // is only remembered: an interrupted start would have to be undone.
@@ -45,7 +47,8 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
     }
 
     if args.detach {
-        show(format!("Container {} started in background\n", state.name).as_bytes());
+        // Nothing else, for scripts, and only for a VM that exists.
+        show(format!("{}\n", state.id).as_bytes());
         return Ok(0);
     }
 
