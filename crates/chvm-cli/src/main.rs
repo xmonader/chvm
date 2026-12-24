@@ -11,6 +11,31 @@ use chvm_lib::vm::VmManager;
 
 use cli::{Cli, Commands};
 
+#[derive(Debug, PartialEq, Eq)]
+enum Access {
+    /// Anyone.
+    Open,
+    /// Root and the `chvm` group (see docs/security.md).
+    Read,
+    /// Root only.
+    Mutate,
+}
+
+fn required_access(command: &Commands) -> Access {
+    match command {
+        Commands::Version(_) | Commands::Login(_) | Commands::Logout(_) => Access::Open,
+        // The checks tell a user what is missing before anything is set up.
+        Commands::Doctor(args) if !args.gc => Access::Open,
+        Commands::List(_)
+        | Commands::Logs(_)
+        | Commands::Inspect(_)
+        | Commands::Stats(_)
+        | Commands::Events(_) => Access::Read,
+        Commands::Images(args) if args.command.is_none() => Access::Read,
+        _ => Access::Mutate,
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     CompleteEnv::with_factory(Cli::command).complete();
@@ -34,25 +59,13 @@ async fn main() -> anyhow::Result<()> {
         .without_time()
         .init();
 
-    // Privilege gates: mutating commands need root; read-only commands also
-    // accept membership in the 'chvm' group (see docs/security.md).
-    let ungated = matches!(
-        &cli.command,
-        Commands::Version(_) | Commands::Login(_) | Commands::Logout(_)
-    );
-    if !ungated {
-        let check = match &cli.command {
-            Commands::List(_)
-            | Commands::Logs(_)
-            | Commands::Inspect(_)
-            | Commands::Stats(_)
-            | Commands::Images(_)
-            | Commands::Events(_) => chvm_lib::permissions::check_read_access(),
-            _ => chvm_lib::permissions::check_mutation_access(),
-        };
-        if let Err(msg) = check {
-            anyhow::bail!(msg);
-        }
+    let check = match required_access(&cli.command) {
+        Access::Open => Ok(()),
+        Access::Read => chvm_lib::permissions::check_read_access(),
+        Access::Mutate => chvm_lib::permissions::check_mutation_access(),
+    };
+    if let Err(msg) = check {
+        anyhow::bail!(msg);
     }
 
     // Handle commands that don't need a full manager
@@ -108,6 +121,32 @@ async fn main() -> anyhow::Result<()> {
         | Commands::Login(_)
         | Commands::Logout(_) => {
             unreachable!()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_that_change_something_need_root() {
+        for (line, access) in [
+            ("version", Access::Open),
+            ("login example.com", Access::Open),
+            ("doctor", Access::Open),
+            ("doctor --gc", Access::Mutate),
+            ("doctor --gc --dry-run", Access::Mutate),
+            ("images", Access::Read),
+            ("images rm alpine", Access::Mutate),
+            ("rmi alpine", Access::Mutate),
+            ("logs web", Access::Read),
+            ("stop web", Access::Mutate),
+            ("kernel list", Access::Mutate),
+        ] {
+            let args = std::iter::once("chvm").chain(line.split(' '));
+            let command = Cli::try_parse_from(args).unwrap().command;
+            assert_eq!(required_access(&command), access, "{line}");
         }
     }
 }
