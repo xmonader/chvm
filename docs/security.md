@@ -51,7 +51,7 @@ Members can read `public/`, where root keeps a copy of what they may know. They 
 
 Each VM is a hardware-isolated microVM: dedicated kernel, dedicated memory, virtio devices only. From a VM:
 
-- The host is reachable only through virtio devices and the network interface chvm configured. Services on the host that listen on all addresses are reachable for guests, at `192.168.200.1` or any other address of the host.
+- The host is reachable only through virtio devices and the network interface chvm configured. Services on the host that listen on all IPv4 addresses are reachable for guests, at `192.168.200.1` or any other IPv4 address of the host. Over IPv6 they are not.
 - With the block backend, the host filesystem is visible only via explicitly requested mounts (`-v`). The default virtiofs backend additionally shares the VM's own root filesystem, an overlay below `/var/lib/chvm/vms/`.
 - A guest writes to a volume **as root on the host**, and can create setuid files there. Share only directories made for it, and use `:ro` where the guest need not write. `:ro` is enforced by virtiofsd on the host, so not even a compromised guest kernel gets around it.
 - TAP networking places the VM on a private bridge with NAT; `-p` port forwards and the mycelium overlay are the only inbound paths from other machines, both created explicitly per VM.
@@ -63,7 +63,8 @@ The rules for the default bridge, in the order a packet meets them. The full tab
 | Where | Rule |
 | ----- | ---- |
 | Bridge port | Isolated: guests cannot send to each other directly |
-| `ebtables` nat PREROUTING, per VM | Drops frames whose MAC address, ARP sender or IPv4 source is not the one assigned to the VM |
+| `net.ipv6.conf.chvm0.disable_ipv6=1` | The host has no IPv6 address on the bridge and drops all IPv6 that arrives on it, to itself or to be routed on |
+| `ebtables` nat PREROUTING, per VM | Drops all IPv6 and VLAN-tagged frames, and frames whose MAC address, ARP sender or IPv4 source is not the one assigned to the VM |
 | `iptables` raw PREROUTING | Drops packets from or to `127.0.0.0/8` that do not come from the host itself. Added with the first published port, because forwarding `127.0.0.1` needs `route_localnet` on the bridge |
 | `iptables` nat | DNAT for published ports; masquerading for traffic from guests that leaves the bridge |
 | `iptables` filter `CHVM-FWD-chvm0` | To guests: replies, and connections to published ports (`CHVM-PUB-chvm0`); everything else is dropped. From guests: allowed if the source is in the subnet |
@@ -92,9 +93,10 @@ What chvm does **not** provide (and you should not expect):
 - **Whoever may run chvm as root is trusted.** See [Data directory](#data-directory).
 - **Images are unpacked with their owners and setuid bits.** A setuid-root program of an image is also one on the host. Only the permissions of the data directory keep users from running it: do not open `images/` or `vms/`.
 - **Environment variables are not secret.** Values of `-e`, and the command, are on the guest's kernel command line. Every user of the host can see them in the process list, and every process in the guest in `/proc/cmdline`. Pass secrets in a file on a volume.
-- **IPv6 is not filtered.** chvm assigns no IPv6 addresses to the bridge or to guests, and its firewall rules cover only IPv4. Guests can use link-local IPv6 to reach the host, but not each other, because their bridge ports are isolated. The mycelium overlay is IPv6: whatever a VM serves on its mycelium address can be reached by everyone on that network.
+- **There is no IPv6 networking.** chvm assigns no IPv6 addresses, and blocks IPv6 between guests and the host, including link-local. A mycelium daemon on the host therefore does not discover guests on `chvm0` by itself; they peer over IPv4. A bridge that already existed when you upgraded chvm is closed at the next VM start.
+- **The mycelium overlay is not filtered.** It is IPv6 that only exists inside the guest and reaches its peers encrypted over IPv4: whatever a VM serves on its mycelium address can be reached by everyone on that network.
 - **With `net.bridge.bridge-nf-call-iptables=1`**, which Docker usually sets, guests cannot reach each other's published ports. Isolation is not weakened.
-- **Without `ebtables`**, VMs start with a warning, and a guest can use the addresses of others. `chvm doctor` reports this and the previous point.
+- **Without `ebtables`**, VMs start with a warning, and a guest can use the addresses of others, also in frames tagged with VLAN id 0. The host stays closed to IPv6, which needs no `ebtables`. `chvm doctor` reports a missing `ebtables` and `br_netfilter` setting.
 - **Early versions changed the owner of host files.** If you have used a chvm that kept its data in `~/.chvm`, check the host: see [Upgrading](upgrading.md).
 
 ## Reporting

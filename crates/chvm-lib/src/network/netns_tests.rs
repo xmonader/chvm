@@ -13,7 +13,7 @@
 //! peer lives in a "guest" network namespace.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
@@ -89,14 +89,26 @@ fn serve(netns: &str, addr: &'static str, name: &'static str) {
 
 fn probe(netns: &str, addr: &str) -> Option<String> {
     let addr: SocketAddr = addr.parse().unwrap();
+    within(netns, move || connect(addr))
+}
+
+/// [`probe`] a link-local address over `eth0` of a guest.
+fn probe6(netns: &str, addr: &str, port: u16) -> Option<String> {
+    let addr: Ipv6Addr = addr.parse().unwrap();
     within(netns, move || {
-        let timeout = Duration::from_millis(700);
-        let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-        stream.set_read_timeout(Some(timeout)).unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).ok()?;
-        Some(answer)
+        // `if_nametoindex` asks the namespace of the calling thread.
+        let interface = nix::net::if_::if_nametoindex("eth0").unwrap();
+        connect(SocketAddrV6::new(addr, port, 0, interface).into())
     })
+}
+
+fn connect(addr: SocketAddr) -> Option<String> {
+    let timeout = Duration::from_millis(700);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    Some(answer)
 }
 
 fn config(guest: &Guest, forwards: &[(u16, u16)]) -> SetupConfig {
@@ -192,6 +204,99 @@ fn check_guest_cannot_spoof() {
     sh("ip -n bbbbbbbb route add default via 192.168.200.1");
 }
 
+const HOST_LL: &str = "fe80::1";
+
+/// Give a guest a known link-local address, without waiting for detection of
+/// duplicates.
+fn add_link_local(netns: &str, addr: &str) {
+    sh(&format!("ip -n {netns} addr add {addr}/64 dev eth0 nodad"));
+}
+
+/// Guest B cannot reach a service of the host that listens on `[::]`, neither
+/// with both protections nor with either one alone.
+fn check_guest_cannot_reach_host_over_ipv6() {
+    let key = format!("net.ipv6.conf.{BRIDGE}.disable_ipv6");
+    let drop_rule = rules::anti_spoof_rules(B.id, B.ip, None)
+        .into_iter()
+        .find(|r| r.spec.iter().any(|s| s == "IPv6"))
+        .unwrap();
+    let enable = || {
+        sh(&format!("sysctl -qw {key}=0"));
+        sh(&format!("ip addr add {HOST_LL}/64 dev {BRIDGE} nodad"));
+    };
+    let answer = Some("host6 fe80::b".to_string());
+
+    // As installed: the bridge has no IPv6 address at all.
+    assert_eq!(sh(&format!("ip -6 addr show dev {BRIDGE}")), "");
+    assert_eq!(probe6("bbbbbbbb", HOST_LL, 5301), None);
+    // IPv4 works for the same service.
+    assert_eq!(
+        probe("bbbbbbbb", "192.168.200.1:5301"),
+        Some("host6 ::ffff:192.168.200.3".into())
+    );
+
+    // The ebtables rule alone.
+    enable();
+    assert_eq!(probe6("bbbbbbbb", HOST_LL, 5301), None);
+    // The probe itself works: without either the service is exposed.
+    exec::remove_rule(&drop_rule.delete_command()).unwrap();
+    assert_eq!(probe6("bbbbbbbb", HOST_LL, 5301), answer);
+    // The bridge setting alone, as on a host without ebtables. A start of any
+    // VM restores it.
+    bridge::ensure_bridge(BRIDGE).unwrap();
+    assert_eq!(sh(&format!("sysctl -n {key}")), "1\n");
+    assert_eq!(probe6("bbbbbbbb", HOST_LL, 5301), None);
+    // Nor when the host happens to have the address.
+    assert_eq!(sh(&format!("ip -6 addr show dev {BRIDGE}")), "");
+    exec::add_rule(&drop_rule).unwrap();
+}
+
+/// Guest B cannot spoof its address in a frame tagged with VLAN id 0, which
+/// the host would take like an untagged one.
+fn check_guest_cannot_tag_past_the_filters() {
+    let socket = UdpSocket::bind("192.168.200.1:5302").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let delivered = || {
+        within("bbbbbbbb", || {
+            let guest = UdpSocket::bind("192.168.200.77:0").unwrap();
+            guest.send_to(b"spoofed", "192.168.200.1:5302").unwrap();
+        });
+        socket.recv(&mut [0; 16]).is_ok()
+    };
+    // Not from sysfs, which shows the namespace it was mounted in.
+    let link = sh(&format!("ip -o link show dev {BRIDGE}"));
+    let mut words = link.split_whitespace();
+    words.find(|w| *w == "link/ether").unwrap();
+    let bridge_mac = words.next().unwrap();
+
+    for (protocol, rule) in [("802.1Q", "802_1Q"), ("802.1ad", "0x88a8")] {
+        let ip = "ip -n bbbbbbbb";
+        sh(&format!(
+            "{ip} link add link eth0 name v0 type vlan proto {protocol} id 0"
+        ));
+        sh(&format!("{ip} link set v0 up"));
+        sh(&format!("{ip} addr add 192.168.200.77/32 dev v0"));
+        sh(&format!("{ip} route add 192.168.200.1/32 dev v0"));
+        // Replies arrive untagged, so resolving the host would fail.
+        sh(&format!(
+            "{ip} neigh add 192.168.200.1 lladdr {} dev v0",
+            bridge_mac
+        ));
+        assert!(!delivered(), "{protocol}");
+
+        let drop_rule = rules::anti_spoof_rules(B.id, B.ip, None)
+            .into_iter()
+            .find(|r| r.spec.iter().any(|s| s == rule))
+            .unwrap();
+        exec::remove_rule(&drop_rule.delete_command()).unwrap();
+        assert!(delivered(), "{protocol}: the probe itself must work");
+        exec::add_rule(&drop_rule).unwrap();
+        sh(&format!("{ip} link delete v0"));
+    }
+}
+
 /// A guest that routes 127.0.0.1 to the host instead of its own loopback.
 fn check_guest_cannot_reach_host_loopback() {
     let ns = "ip netns exec bbbbbbbb";
@@ -239,6 +344,8 @@ async fn scenario() {
     serve("bbbbbbbb", "0.0.0.0:80", "B");
     serve("", "192.168.200.1:5300", "host");
     serve("", "127.0.0.1:9999", "loopback");
+    serve("", "[::]:5301", "host6");
+    add_link_local("bbbbbbbb", "fe80::b");
 
     // Docker hosts run bridged packets through iptables, others do not.
     let bridge_nf = "net.bridge.bridge-nf-call-iptables";
@@ -255,6 +362,8 @@ async fn scenario() {
         }
         check_paths("A", *value == 1);
         check_guest_cannot_spoof();
+        check_guest_cannot_reach_host_over_ipv6();
+        check_guest_cannot_tag_past_the_filters();
 
         let owned = start(&OPEN, &[], false).await;
         serve("dddddddd", "0.0.0.0:80", "open");
@@ -270,6 +379,10 @@ async fn scenario() {
             probe("dddddddd", "10.0.0.1:8080"),
             Some("A 192.168.200.1".into())
         );
+        // Nor other guests over IPv6, even where IPv4 is bridged.
+        add_link_local("dddddddd", "fe80::d");
+        serve("dddddddd", "[::]:81", "open6");
+        assert_eq!(probe6("bbbbbbbb", "fe80::d", 81), None);
         assert!(teardown_owned(OPEN.id, &owned).remaining.is_none());
         sh("ip netns delete dddddddd");
     }
