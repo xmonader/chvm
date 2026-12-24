@@ -108,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
         // Exits with the code of the workload, so chvm's own failures need one
         // that workloads do not normally use (as with docker run).
         Commands::Run(args) => match commands::run::execute(&mut manager, args).await {
-            Ok(0) => Ok(()),
+            // Not returning, because stdin may still be read in the background.
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("Error: {e:#}");
@@ -119,8 +119,9 @@ async fn main() -> anyhow::Result<()> {
         Commands::Start(args) => commands::start::execute(&mut manager, args).await,
         Commands::Stop(args) => commands::stop::execute(&mut manager, args).await,
         Commands::Rm(args) => commands::rm::execute(&mut manager, args).await,
-        Commands::Exec(args) => commands::exec::execute(&manager, args).await,
-        Commands::Attach(args) => commands::attach::execute(&manager, args).await,
+        // As for `run`, stdin may still be read when they fail.
+        Commands::Exec(args) => exit_on_error(commands::exec::execute(&manager, args).await),
+        Commands::Attach(args) => exit_on_error(commands::attach::execute(&manager, args).await),
         Commands::Console(args) => commands::console::execute(&mut manager, args).await,
         Commands::List(args) => commands::list::execute(&mut manager, args).await,
         Commands::Logs(args) => commands::logs::execute(&mut manager, args),
@@ -140,6 +141,14 @@ async fn main() -> anyhow::Result<()> {
             unreachable!()
         }
     }
+}
+
+fn exit_on_error(result: anyhow::Result<()>) -> anyhow::Result<()> {
+    if let Err(e) = result {
+        eprintln!("Error: {e:?}");
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

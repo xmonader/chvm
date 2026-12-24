@@ -66,7 +66,10 @@ fn workload() -> MutexGuard<'static, Workload> {
 }
 
 /// Run the main workload to completion and return its exit code.
-pub fn run_workload(cmd: &mut Command) -> std::io::Result<i32> {
+///
+/// Takes the command so that init's copies of its streams are closed once it
+/// runs.
+pub fn run_workload(mut cmd: Command) -> std::io::Result<i32> {
     let child = {
         let mut workload = workload();
         if workload.shutdown.is_some() {
@@ -74,10 +77,11 @@ pub fn run_workload(cmd: &mut Command) -> std::io::Result<i32> {
             // The thread that took the request is powering off.
             park();
         }
-        let child = process::spawn(cmd, process::Kind::Normal)?;
+        let child = process::spawn(&mut cmd, process::Kind::Normal)?;
         workload.pid = Some(child.pid());
         child
     };
+    drop(cmd);
     Ok(child.wait())
 }
 
@@ -162,6 +166,7 @@ pub fn install_panic_hook() {
             kernel_poweroff();
         }
         if ESSENTIAL.get() {
+            crate::workload::report_failure("the guest init has crashed");
             poweroff(EXIT_INIT_FAILED);
         }
     }));
@@ -232,6 +237,13 @@ fn terminate_all_children() {
 /// `docker run` does.
 pub const EXIT_INIT_FAILED: i32 = 125;
 
+/// Power off because the workload cannot be run, and tell the user why.
+pub fn fail(exit_code: i32, message: &str) -> ! {
+    eprintln!("[init] Fatal: {message}");
+    crate::workload::report_failure(message);
+    poweroff(exit_code)
+}
+
 /// End all processes, sync, report `exit_code` to the host and power off.
 pub fn poweroff(exit_code: i32) -> ! {
     // kill(-1) below would take down the developer's session.
@@ -249,6 +261,7 @@ pub fn poweroff(exit_code: i32) -> ! {
 
     // Terminate all child processes before unmounting
     terminate_all_children();
+    crate::workload::finish_log();
 
     // Sync filesystems
     unsafe {
@@ -275,16 +288,24 @@ static EXIT_KEY: OnceLock<String> = OnceLock::new();
 /// come before anything else that could write to the console runs: the host
 /// believes the first key it finds.
 ///
-/// The workload writes to the same console, so a marker alone could be one
-/// that it printed, for example from another VM's log, before the VM crashed.
-/// It cannot read the console, and the key is not in the kernel log either.
+/// Processes in the guest can write to the console too, so a marker alone could
+/// be one that they printed, for example from another VM's log, before the VM
+/// crashed. The workload's own output is kept apart with the same key, see
+/// [`crate::workload`]. No process can read the console, and the key is not in
+/// the kernel log either.
 /// This is no protection from a workload that wants to lie: root in the guest
 /// can read init's memory, or simply exit with another code.
 pub fn announce_exit_key() {
+    crate::workload::set_console_raw();
     let key = EXIT_KEY.get_or_init(|| format!("{:016x}", random()));
     write_console_line(&format!("CHVM_EXIT_KEY={key}\n"));
     // SYSLOG_ACTION_CONSOLE_ON: undo what write_console_line did.
     unsafe { libc::klogctl(7, std::ptr::null_mut(), 0) };
+}
+
+/// Empty if none was announced; the host then believes no marker or record.
+pub fn exit_key() -> &'static str {
+    EXIT_KEY.get().map_or("", String::as_str)
 }
 
 fn random() -> u64 {
@@ -324,11 +345,9 @@ fn write_console_line(line: &str) {
 /// Write the exit marker as init's last console output, then send stdout and
 /// stderr to /dev/null.
 fn announce_exit_code(exit_code: i32) {
-    // Without a key the host does not believe any marker.
-    let key = EXIT_KEY.get().map_or("", String::as_str);
     let _stdout = std::io::stdout().lock();
     let _stderr = std::io::stderr().lock();
-    write_console_line(&exit_marker(key, exit_code));
+    write_console_line(&exit_marker(exit_key(), exit_code));
     unsafe {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
         if null >= 0 {

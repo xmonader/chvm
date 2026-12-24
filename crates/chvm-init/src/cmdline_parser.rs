@@ -8,6 +8,10 @@
 //! | `chvm.user`       | `user[:group]`, each a name or a number, in plain    |
 //! |                   | text; root if absent or empty                        |
 //! | `chvm.mounts_b64` | base64 of `tag=target` records, joined by NUL        |
+//! | `chvm.io`         | standard streams of the command, joined by commas:   |
+//! |                   | `stdin` to keep it open for input, `tty` for a       |
+//! |                   | terminal and `ROWSxCOLS` for its size, `client` if   |
+//! |                   | the input comes from a client about to connect       |
 //!
 //! Base64 is the standard alphabet with padding. A value that is present but
 //! cannot be decoded is an error: running something else than asked for, or
@@ -22,6 +26,16 @@ pub struct InitConfig {
     pub working_dir: String,
     pub user: Option<String>,
     pub mounts: Vec<VolumeMount>,
+    pub stdio: StdioConfig,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StdioConfig {
+    pub stdin: bool,
+    pub terminal: bool,
+    pub client: bool,
+    /// Rows and columns of the terminal.
+    pub size: Option<(u16, u16)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +61,7 @@ fn parse(cmdline: &str) -> Result<InitConfig, String> {
         working_dir: "/".into(),
         user: None,
         mounts: Vec::new(),
+        stdio: StdioConfig::default(),
     };
 
     let decode = |name: &str, value: &str| {
@@ -81,10 +96,30 @@ fn parse(cmdline: &str) -> Result<InitConfig, String> {
                 let records = split_nul(&decode(name, value)?);
                 config.mounts = parse_mounts(&records)?;
             }
+            "chvm.io" => config.stdio = parse_stdio(value)?,
             _ => {}
         }
     }
     Ok(config)
+}
+
+fn parse_stdio(value: &str) -> Result<StdioConfig, String> {
+    let mut stdio = StdioConfig::default();
+    for word in value.split(',') {
+        match word {
+            "stdin" => stdio.stdin = true,
+            "tty" => stdio.terminal = true,
+            "client" => stdio.client = true,
+            size => {
+                let size = size.split_once('x');
+                stdio.size = size.and_then(|(r, c)| Some((r.parse().ok()?, c.parse().ok()?)));
+                if stdio.size.is_none() {
+                    return Err(format!("invalid kernel parameter chvm.io={value}"));
+                }
+            }
+        }
+    }
+    Ok(stdio)
 }
 
 fn decode_base64(value: &str) -> Option<String> {
@@ -143,8 +178,25 @@ mod tests {
                 working_dir: "/".into(),
                 user: None,
                 mounts: vec![],
+                stdio: StdioConfig::default(),
             }
         );
+    }
+
+    #[test]
+    fn stdio() {
+        let stdio = |value: &str| parse(&format!("chvm.io={value}")).map(|config| config.stdio);
+        let expected = StdioConfig {
+            stdin: true,
+            terminal: true,
+            client: true,
+            size: Some((24, 80)),
+        };
+        assert_eq!(stdio("stdin,tty,client,24x80"), Ok(expected));
+        assert!(stdio("tty").unwrap().terminal);
+        for invalid in ["", "x", "24x", "tyt"] {
+            assert!(stdio(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

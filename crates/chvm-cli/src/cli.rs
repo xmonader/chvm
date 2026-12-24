@@ -170,6 +170,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub rm: bool,
 
+    /// Also show messages of the guest's kernel and init, on stderr
+    #[arg(long, conflicts_with = "detach")]
+    pub show_boot: bool,
+
     #[command(flatten)]
     pub vm: VmArgs,
 }
@@ -218,6 +222,14 @@ pub struct VmArgs {
     /// Environment variables (KEY=VALUE)
     #[arg(short, long)]
     pub env: Vec<String>,
+
+    /// Keep the command's stdin open and connect it to ours
+    #[arg(short, long)]
+    pub interactive: bool,
+
+    /// Run the command on a terminal
+    #[arg(short, long)]
+    pub tty: bool,
 
     /// User to run the command as (USER[:GROUP], default: the image's user)
     #[arg(short, long)]
@@ -283,6 +295,14 @@ pub struct ExecArgs {
     #[arg(add = ArgValueCompleter::new(complete_vm))]
     pub container: String,
 
+    /// Pass our stdin on to the command
+    #[arg(short, long)]
+    pub interactive: bool,
+
+    /// Run the command on a terminal
+    #[arg(short, long)]
+    pub tty: bool,
+
     /// Command to execute
     #[arg(allow_hyphen_values = true)]
     pub cmd: Vec<String>,
@@ -323,9 +343,13 @@ pub struct LogsArgs {
     #[arg(add = ArgValueCompleter::new(complete_vm))]
     pub container: String,
 
-    /// Follow log output
+    /// Follow log output until the container stops
     #[arg(short, long)]
     pub follow: bool,
+
+    /// Show the messages of the guest's kernel and init instead
+    #[arg(long)]
+    pub boot: bool,
 }
 
 #[derive(clap::Args)]
@@ -525,6 +549,13 @@ mod tests {
             unreachable!()
         };
         assert_eq!(exec.cmd, ["ls", "-la"]);
+
+        let exec = Cli::try_parse_from(["chvm", "exec", "-it", "web", "sh", "-i"]);
+        let Commands::Exec(exec) = exec.unwrap().command else {
+            unreachable!()
+        };
+        assert!(exec.interactive && exec.tty);
+        assert_eq!(exec.cmd, ["sh", "-i"]);
     }
 
     #[test]

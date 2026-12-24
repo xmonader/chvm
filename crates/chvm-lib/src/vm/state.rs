@@ -187,6 +187,19 @@ pub struct InitConfig {
     /// `user[:group]` the command runs as; root if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(default)]
+    pub stdio: StdioOptions,
+}
+
+/// How the standard streams of a command are set up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StdioOptions {
+    /// Keep stdin open for input; otherwise it is /dev/null.
+    #[serde(default)]
+    pub stdin: bool,
+    /// Give the command a terminal.
+    #[serde(default)]
+    pub tty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -464,6 +477,7 @@ pub(crate) mod tests {
                 env: vec![],
                 working_dir: None,
                 user: None,
+                stdio: StdioOptions::default(),
             },
             mounts: vec![],
             log_path: None,
@@ -512,6 +526,7 @@ pub(crate) mod tests {
                 env: vec![],
                 working_dir: None,
                 user: None,
+                stdio: StdioOptions::default(),
             },
             mounts: vec![],
             log_path: None,
@@ -560,6 +575,7 @@ pub(crate) mod tests {
                 env: vec![],
                 working_dir: None,
                 user: None,
+                stdio: StdioOptions::default(),
             },
             mounts: vec![],
             log_path: None,
@@ -666,6 +682,7 @@ pub(crate) mod tests {
                     env: vec![],
                     working_dir: None,
                     user: None,
+                    stdio: StdioOptions::default(),
                 },
                 mounts: vec![],
                 log_path: None,
