@@ -6,7 +6,7 @@
 # Adapted from UVM's build-kernel.sh for Cloud Hypervisor + chvm.
 #
 # Usage:
-#   bash scripts/build-kernel.sh [--version 6.12.123] [--output-dir ~/.chvm/kernels]
+#   bash scripts/build-kernel.sh [--version 6.12.123] [--output-dir /var/lib/chvm/kernels]
 #
 # The source tarball is checked against kernel.org's signed list of SHA-256
 # checksums. The signature on that list is verified too if gpg is installed.
@@ -20,7 +20,7 @@ set -euo pipefail
 # Defaults. The version is a longterm release, see https://www.kernel.org.
 DEFAULT_KERNEL_VERSION=6.12.123
 KERNEL_VERSION="${KERNEL_VERSION:-${DEFAULT_KERNEL_VERSION}}"
-OUTPUT_DIR="${OUTPUT_DIR:-${HOME}/.chvm/kernels}"
+OUTPUT_DIR="${OUTPUT_DIR:-${CHVM_HOME:-/var/lib/chvm}/kernels}"
 BUILD_DIR=""
 JOBS="$(nproc)"
 OUTPUT_NAME=""
@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "Options:"
             echo "  --version VERSION   Kernel version to build (default: ${DEFAULT_KERNEL_VERSION})"
-            echo "  --output-dir DIR    Output directory (default: ~/.chvm/kernels)"
+            echo "  --output-dir DIR    Output directory (default: ${CHVM_HOME:-/var/lib/chvm}/kernels)"
             echo "  --build-dir DIR     Build directory, kept for reuse (default: a new one, deleted afterwards)"
             echo "  --jobs N            Number of parallel build jobs (default: nproc)"
             echo "  -h, --help          Show this help"
@@ -477,15 +477,23 @@ strip --strip-debug "${KERNEL_SRC}/vmlinux"
 VMLINUX_SIZE=$(wc -c < "${KERNEL_SRC}/vmlinux")
 echo "  vmlinux size (stripped): $(( VMLINUX_SIZE / 1048576 ))MB"
 
-mkdir -p "${OUTPUT_DIR}"
-cp "${KERNEL_SRC}/vmlinux" "${OUTPUT_DIR}/${OUTPUT_NAME}"
-chmod 644 "${OUTPUT_DIR}/${OUTPUT_NAME}"
+# Only this needs root, and only for a directory of root.
+ELEVATE=""
+if ! { mkdir -p "${OUTPUT_DIR}" && [[ -w "${OUTPUT_DIR}" ]]; } 2>/dev/null && [[ "$(id -u)" -ne 0 ]]; then
+    ELEVATE="$(command -v doas || command -v sudo || true)"
+    echo "  Installing to ${OUTPUT_DIR} as root"
+fi
+if ! ${ELEVATE} install -D -m 0644 "${KERNEL_SRC}/vmlinux" "${OUTPUT_DIR}/${OUTPUT_NAME}"; then
+    trap - EXIT
+    echo "ERROR: could not install the kernel. It is kept at ${KERNEL_SRC}/vmlinux"
+    exit 1
+fi
 
 echo ""
 echo "=== Installed: ${OUTPUT_DIR}/${OUTPUT_NAME} ==="
 echo ""
 echo "To use this kernel:"
-echo "  chvm kernel set-default ${OUTPUT_NAME}"
+echo "  sudo chvm kernel set-default ${OUTPUT_NAME}"
 echo ""
 echo "Or run directly:"
 echo "  sudo chvm run --kernel ${OUTPUT_DIR}/${OUTPUT_NAME} --rm alpine:latest echo hello"
