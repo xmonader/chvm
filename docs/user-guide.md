@@ -744,7 +744,7 @@ What the guest writes takes space on the host without a limit, unless `--storage
 - `virtiofsd` installed (typically at `/usr/libexec/virtiofsd` or `/usr/lib/qemu/virtiofsd` — check with `chvm doctor`)
 - A kernel with `CONFIG_FUSE_FS=y` and `CONFIG_VIRTIO_FS=y`
 
-The custom kernel built by `scripts/build-kernel.sh` has both drivers compiled in. The host-extracted kernel (`vmlinux-host`) typically has not. If a requirement is missing, chvm warns and uses the block backend; with an explicit `--storage virtiofs`, it fails instead.
+The custom kernel built by `scripts/build-kernel.sh` has both drivers compiled in. The host-extracted kernel (`vmlinux-host`) typically has not. If a requirement is missing, chvm uses the block backend, which `chvm doctor` reports; with an explicit `--storage virtiofs`, it fails instead.
 
 ### Block Device
 

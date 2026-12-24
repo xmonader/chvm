@@ -308,7 +308,7 @@ sudo chvm run --rm --rootfs /path/to/rootfs alpine:latest /bin/sh -c "echo custo
 | `virtiofs` (default) | `--storage virtiofs` | Uses overlay + virtiofsd. Requires `virtiofsd` and a kernel with `CONFIG_FUSE_FS` + `CONFIG_VIRTIO_FS` built in, such as the custom kernel; the host-extracted kernel typically does not have them. |
 | `block`              | `--storage block`    | Uses an ext4 disk: a qcow2 overlay per VM over a shared base image. Works with any kernel that has virtio-blk and ext4. No extra daemons. |
 
-If no backend is named and the host cannot use virtiofs, chvm warns and uses `block`.
+If no backend is named and the host cannot use virtiofs, chvm uses `block`; `chvm doctor` says when that is so.
 
 See [Kernel Management](#kernel-management) for building a custom kernel.
 
