@@ -302,8 +302,8 @@ impl VmManager {
 
         network::validate_port_forwards(&opts.port_forwards)?;
 
-        let vm_id = self.unused_vm_id();
-        let name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
+        let mut vm_id = self.unused_vm_id();
+        let mut name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
         validate_name(&name)?;
 
         // Early best-effort check for a friendlier error before the (slow) pull.
@@ -313,15 +313,24 @@ impl VmManager {
         let (rootfs_path, image_ref, image_digest, image_config) =
             self.resolve_image_or_rootfs(&opts, &credentials).await?;
 
-        let vm_dir = self.paths.vm_dir(&vm_id);
-        let vm_config =
-            self.build_vm_config(&vm_id, &name, &opts, rootfs_path, image_config, &vm_dir)?;
+        let build_config = |manager: &Self, vm_id: &str, name: &str| {
+            let (rootfs, image_config) = (rootfs_path.clone(), image_config.clone());
+            let vm_dir = manager.paths.vm_dir(vm_id);
+            manager.build_vm_config(vm_id, name, &opts, rootfs, image_config, &vm_dir)
+        };
+        let mut vm_config = build_config(self, &vm_id, &name)?;
 
         // Serialize the authoritative name/ID uniqueness check with the save so
         // two concurrent `create --name X` can't both succeed.
         let _global = self.state_store.global_lock()?;
         self.state_store.reload()?;
         self.state_store.ensure_all_readable()?;
+        // A VM created meanwhile may have a name that would select this ID.
+        if self.state_store.is_id_taken(&vm_id) {
+            vm_id = self.unused_vm_id();
+            name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
+            vm_config = build_config(self, &vm_id, &name)?;
+        }
         self.state_store.ensure_distinct(&vm_id, &name)?;
 
         if let Some(digest) = &image_digest {
@@ -2755,6 +2764,32 @@ mod tests {
             .record_mycelium_health(&probed, ip(), healthy)
             .unwrap();
         assert!(!paths.vm_dir("vm-b").exists());
+    }
+
+    /// Names of one hex digit collide with every 16th random ID.
+    #[tokio::test]
+    async fn names_taken_during_a_creation_do_not_make_it_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kernel, rootfs) = (tmp.path().join("vmlinux"), tmp.path().join("rootfs"));
+        write_elf(&kernel, 62);
+        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        let mut other = test_manager(Config::default(), paths.clone()).unwrap();
+        // Neither manager knows yet what the other one creates.
+        let mut managers: Vec<_> = (0..20)
+            .map(|_| test_manager(Config::default(), paths.clone()).unwrap())
+            .collect();
+        for (i, name) in ('0'..='7').enumerate() {
+            let state = make_state(&format!("ffffffffff{i:02}"), &name.to_string());
+            other.state_store.create(&state).unwrap();
+        }
+        for (i, manager) in managers.iter_mut().enumerate() {
+            let mut opts = create_options(&kernel, &rootfs);
+            opts.name = (i % 2 == 0).then(|| format!("vm{i}"));
+            let state = manager.create(opts).await.unwrap();
+            assert!(state.id.as_bytes()[0] > b'7', "{}", state.id);
+            assert!(state.vm_config.log_path.unwrap().contains(&state.id));
+        }
     }
 
     fn create_options(kernel: &Path, rootfs: &Path) -> CreateOptions {
