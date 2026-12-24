@@ -110,14 +110,17 @@ chvm-lib/src/
     store.rs        # State files on disk and their locks
     builder.rs      # VmBuilder: merges CLI args + image config + defaults
     manager.rs      # VmManager: create, start, stop, rm, list, exec, attach
+    command.rs      # Whether the command of a new VM exists in its image
     cleanup.rs      # Release virtiofsd processes and mounts of a VM
   hypervisor/
     api.rs          # Cloud Hypervisor REST API client (Unix socket)
     cmdline.rs      # Kernel command line builder with base64 encoding
     process.rs      # CH process launch, discovery, lifecycle
+    usage.rs        # CPU and memory use of the CH process
   kernel/
     manager.rs      # Kernel selection, capability detection
     extract.rs      # Extraction of vmlinux from the host's kernel image
+    memory.rs       # How much memory a kernel needs
   network/
     mod.rs          # Documentation of the complete firewall rule set
     traits.rs       # NetworkBackend trait
@@ -125,7 +128,8 @@ chvm-lib/src/
     tap.rs          # TAP device backend
     mycelium.rs     # Mycelium overlay network backend
     rules.rs        # iptables and ebtables rules
-    ports.rs        # Port forward validation and conflicts
+    ports.rs        # Port forward validation and conflicts between VMs
+    host_ports.rs   # Ports used by other programs, and holding published ones
     ownership.rs    # Record of what a VM owns, and its removal
     gc.rs           # Garbage collection for `doctor --gc`
     exec.rs         # Running ip, iptables and ebtables
