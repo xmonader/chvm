@@ -470,9 +470,14 @@ fn helper_candidates(spec: &HelperSpec, exe: Option<&Path>, data_dir: &Path) -> 
         path: in_dir(dir),
         own_build: true,
     });
-    own_builds
-        .chain(dirs.into_iter().map(in_dir).map(Candidate::system))
-        .collect()
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for candidate in own_builds.chain(dirs.into_iter().map(in_dir).map(Candidate::system)) {
+        // An installed chvm is itself in one of the usual directories.
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
 }
 
 fn find_helper_in(name: &str, candidates: &[Candidate], trust: Trust) -> anyhow::Result<Helper> {
@@ -927,6 +932,11 @@ mod tests {
         );
         assert!(installed.iter().all(|c| !c.own_build));
         assert_eq!(installed[0].path, Path::new("/home/u/.cargo/bin/chvm-init"));
+
+        let path = Path::new("/usr/local/bin/chvm-init");
+        let exe = Path::new("/usr/local/bin/chvm");
+        let found = helper_candidates(&CHVM_INIT, Some(exe), Path::new("/data"));
+        assert_eq!(found.iter().filter(|c| c.path == path).count(), 1);
     }
 
     #[test]
