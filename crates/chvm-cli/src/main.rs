@@ -36,6 +36,15 @@ fn required_access(command: &Commands) -> Access {
     }
 }
 
+/// Commands that can be ended at any time without leaving work half done.
+fn only_displays(command: &Commands) -> bool {
+    match command {
+        Commands::Version(_) => true,
+        Commands::Doctor(args) => !args.gc,
+        command => required_access(command) == Access::Read,
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     CompleteEnv::with_factory(Cli::command).complete();
@@ -69,6 +78,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Handle commands that don't need a full manager
+    if matches!(&cli.command, Commands::Version(_) | Commands::Doctor(_))
+        && only_displays(&cli.command)
+    {
+        chvm_lib::utils::exit_on_closed_pipe();
+    }
     match &cli.command {
         Commands::Version(args) => return commands::version::execute(args),
         Commands::Doctor(args) => return commands::doctor::execute(args).await,
@@ -85,6 +99,10 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::load(&paths.config_file)?;
     let mut manager = VmManager::new(config, paths)?;
+    // Not earlier: as root, this also cleans up after VMs that have crashed.
+    if only_displays(&cli.command) {
+        chvm_lib::utils::exit_on_closed_pipe();
+    }
 
     match &cli.command {
         Commands::Pull(args) => commands::pull::execute(&mut manager, args).await,
@@ -131,22 +149,23 @@ mod tests {
 
     #[test]
     fn commands_that_change_something_need_root() {
-        for (line, access) in [
-            ("version", Access::Open),
-            ("login example.com", Access::Open),
-            ("doctor", Access::Open),
-            ("doctor --gc", Access::Mutate),
-            ("doctor --gc --dry-run", Access::Mutate),
-            ("images", Access::Read),
-            ("images rm alpine", Access::Mutate),
-            ("rmi alpine", Access::Mutate),
-            ("logs web", Access::Read),
-            ("stop web", Access::Mutate),
-            ("kernel list", Access::Mutate),
+        for (line, access, displays) in [
+            ("version", Access::Open, true),
+            ("login example.com", Access::Open, false),
+            ("doctor", Access::Open, true),
+            ("doctor --gc", Access::Mutate, false),
+            ("doctor --gc --dry-run", Access::Mutate, false),
+            ("images", Access::Read, true),
+            ("images rm alpine", Access::Mutate, false),
+            ("rmi alpine", Access::Mutate, false),
+            ("logs web", Access::Read, true),
+            ("stop web", Access::Mutate, false),
+            ("kernel list", Access::Mutate, false),
         ] {
             let args = std::iter::once("chvm").chain(line.split(' '));
             let command = Cli::try_parse_from(args).unwrap().command;
             assert_eq!(required_access(&command), access, "{line}");
+            assert_eq!(only_displays(&command), displays, "{line}");
         }
     }
 }

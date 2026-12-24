@@ -166,6 +166,15 @@ pub(crate) fn processes_where(matches: impl Fn(&[&[u8]]) -> bool) -> Vec<nix::un
         .collect()
 }
 
+/// Let a write to a closed pipe end this process quietly, as usual for commands
+/// whose output is piped into `head`. Rust ignores SIGPIPE, and `println!` then
+/// panics. Not for commands that must finish what they do.
+pub fn exit_on_closed_pipe() {
+    use nix::sys::signal::{signal, SigHandler, Signal};
+    // SAFETY: the default action is installed, not a handler function.
+    let _ = unsafe { signal(Signal::SIGPIPE, SigHandler::SigDfl) };
+}
+
 /// Whether the process `pid` exists and its arguments satisfy `matches`.
 pub(crate) fn process_matches(pid: i32, matches: impl Fn(&[&[u8]]) -> bool) -> bool {
     pid > 0
