@@ -282,11 +282,11 @@ async fn gc_cleanup(dry_run: bool) -> anyhow::Result<()> {
     gc_orphaned_virtiofsd(&mut store, &scope, &vms_dir, dry_run);
 
     // Reconcile ownership: under sudo/doas, root-owned files accumulate in the
-    // user's data dir and lock out non-root read commands. Hand the whole tree
+    // user's data dir and lock out non-root read commands. Hand them
     // back to the invoking user (no-op when not running under sudo/doas).
     if !dry_run && chvm_lib::paths::invoker_ids().is_some() {
         print!("Reconciling data directory ownership ... ");
-        chvm_lib::paths::chown_tree_to_invoker(&base_dir);
+        chvm_lib::paths::chown_data_dir_to_invoker(&base_dir);
         println!("done");
     }
 

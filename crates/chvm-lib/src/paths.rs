@@ -119,16 +119,25 @@ pub fn chown_to_invoker(path: &Path) {
     }
 }
 
-/// Best-effort recursive chown of a path tree to the invoking user.
+/// Best-effort chown of `dir` and the files directly in it, such as a VM's
+/// directory, to the invoking user.
 ///
-/// The tree may contain guest- or image-controlled content, so the walk never
-/// follows or chowns symlinks, never enters guest filesystem trees (see
-/// [`is_guest_tree`]) and never crosses onto another filesystem.
-pub fn chown_tree_to_invoker(path: &Path) {
+/// Subdirectories are left alone: they hold filesystems of guests and images,
+/// in which ownership has another meaning, or mounts of host directories.
+pub fn chown_tree_to_invoker(dir: &Path) {
     let Some((uid, gid)) = invoker_ids() else {
         return;
     };
-    walk_host_tree(path, &mut |_, fd| chown_fd(fd, uid, gid));
+    walk_host_files(dir, &mut |_, fd| chown_fd(fd, uid, gid));
+}
+
+/// Best-effort chown of everything chvm keeps for itself in the data dir
+/// `base` to the invoking user.
+pub fn chown_data_dir_to_invoker(base: &Path) {
+    let Some((uid, gid)) = invoker_ids() else {
+        return;
+    };
+    walk_data_dir(base, &mut |_, fd| chown_fd(fd, uid, gid));
 }
 
 /// Change the owner of the exact inode behind `fd`. Going through the
@@ -143,18 +152,22 @@ fn chown_fd(fd: &OwnedFd, uid: u32, gid: u32) {
     );
 }
 
-#[derive(Clone, Copy)]
 struct InodeKind {
     mode: libc::mode_t,
-    dev: libc::dev_t,
+    links: libc::nlink_t,
+    mount: MountId,
 }
 
+/// Tells mounts apart, including bind mounts of the same filesystem, which
+/// share the device number.
+type MountId = (libc::dev_t, Option<String>);
+
 impl InodeKind {
-    fn is_symlink(self) -> bool {
+    fn is_symlink(&self) -> bool {
         self.mode & libc::S_IFMT == libc::S_IFLNK
     }
 
-    fn is_dir(self) -> bool {
+    fn is_dir(&self) -> bool {
         self.mode & libc::S_IFMT == libc::S_IFDIR
     }
 }
@@ -173,55 +186,87 @@ fn open_nofollow(dir: Option<&OwnedFd>, name: &OsStr) -> nix::Result<(OwnedFd, I
     let stat = nix::sys::stat::fstat(fd.as_raw_fd())?;
     let kind = InodeKind {
         mode: stat.st_mode,
-        dev: stat.st_dev,
+        links: stat.st_nlink,
+        mount: (stat.st_dev, mount_id(&fd)),
     };
     Ok((fd, kind))
 }
 
-/// Directories inside the data dir that hold a guest filesystem. Ownership in
-/// there belongs to the image or the guest, never to the invoking user.
-fn is_guest_tree(name: &OsStr) -> bool {
-    let name = name.to_string_lossy();
-    matches!(
-        name.as_ref(),
-        "rootfs" | "storage" | "merged" | "upper" | "work"
-    ) || ["prepared-", "mount-", ".rootfs.", ".prepared-"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+fn mount_id(fd: &OwnedFd) -> Option<String> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;
+    Some(id.trim().to_string())
 }
 
-/// Visit `root` and everything below it that belongs to the host side of the
-/// data dir. Unreadable entries are skipped.
-fn walk_host_tree(root: &Path, visit: &mut dyn FnMut(&Path, &OwnedFd)) {
-    fn walk(dir: &OwnedFd, path: &Path, dev: libc::dev_t, visit: &mut dyn FnMut(&Path, &OwnedFd)) {
-        let Ok(entries) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Ok((fd, kind)) = open_nofollow(Some(dir), &name) else {
-                continue;
-            };
-            if kind.is_symlink() || kind.dev != dev || (kind.is_dir() && is_guest_tree(&name)) {
-                continue;
-            }
-            let child = path.join(&name);
-            visit(&child, &fd);
-            if kind.is_dir() {
-                walk(&fd, &child, dev, visit);
+type Visit<'a> = &'a mut dyn FnMut(&Path, &OwnedFd);
+
+/// Directories of the data dir that chvm fills, with the levels of
+/// directories in them that are also its own (one per image, for example).
+/// Anything else in the data dir was put there by the user.
+const DATA_DIRS: &[(&str, usize)] = &[
+    ("images", 1),
+    ("base-images", 1),
+    ("vms", 1),
+    ("cache", 0),
+    ("logs", 0),
+    ("kernels", 0),
+];
+
+fn walk_data_dir(base: &Path, visit: Visit) {
+    let Ok((fd, kind)) = open_nofollow(None, base.as_os_str()) else {
+        return;
+    };
+    if !kind.is_dir() {
+        return;
+    }
+    visit(base, &fd);
+    walk(&fd, base, &kind.mount, 0, visit);
+    for (name, levels) in DATA_DIRS {
+        if let Ok((dir, sub)) = open_nofollow(Some(&fd), name.as_ref()) {
+            if sub.is_dir() && sub.mount == kind.mount {
+                let path = base.join(name);
+                visit(&path, &dir);
+                walk(&dir, &path, &kind.mount, *levels, visit);
             }
         }
     }
+}
 
-    let Ok((fd, kind)) = open_nofollow(None, root.as_os_str()) else {
+/// Visit `dir` and the files directly in it.
+fn walk_host_files(dir: &Path, visit: Visit) {
+    if let Ok((fd, kind)) = open_nofollow(None, dir.as_os_str()) {
+        if kind.is_dir() {
+            visit(dir, &fd);
+            walk(&fd, dir, &kind.mount, 0, visit);
+        }
+    }
+}
+
+/// Visit what is in `dir`, entering `levels` levels of directories and not
+/// even visiting deeper ones. Skips symlinks and mount points, and files with
+/// several hard links, since the others may be anywhere. Unreadable entries
+/// are skipped as well.
+fn walk(dir: &OwnedFd, path: &Path, mount: &MountId, levels: usize, visit: Visit) {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else {
         return;
     };
-    if kind.is_symlink() {
-        return;
-    }
-    visit(root, &fd);
-    if kind.is_dir() {
-        walk(&fd, root, kind.dev, visit);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok((fd, kind)) = open_nofollow(Some(dir), &name) else {
+            continue;
+        };
+        if kind.is_symlink() || kind.mount != *mount {
+            continue;
+        }
+        let child = path.join(&name);
+        if !kind.is_dir() {
+            if kind.links == 1 {
+                visit(&child, &fd);
+            }
+        } else if levels > 0 {
+            visit(&child, &fd);
+            walk(&fd, &child, mount, levels - 1, visit);
+        }
     }
 }
 
@@ -310,9 +355,10 @@ mod tests {
         assert_eq!(home, PathBuf::from("/home/testuser"));
     }
 
-    fn visited(root: &Path) -> Vec<PathBuf> {
+    /// Paths relative to `root` that `walk` visits.
+    fn visited(walk: fn(&Path, Visit), root: &Path) -> Vec<PathBuf> {
         let mut seen = Vec::new();
-        walk_host_tree(root, &mut |path, fd| {
+        walk(root, &mut |path, fd| {
             // The handle must be the inode at the reported path.
             use std::os::unix::fs::MetadataExt;
             let stat = nix::sys::stat::fstat(fd.as_raw_fd()).unwrap();
@@ -323,23 +369,38 @@ mod tests {
         seen
     }
 
+    /// Create files below `root`, with their directories.
+    fn files(root: &Path, paths: &[&str]) {
+        for path in paths {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+    }
+
     #[test]
-    fn chown_walk_never_touches_or_follows_symlinks() {
+    fn chown_walk_never_touches_or_follows_links() {
         let outside = TempDir::new().unwrap();
-        std::fs::write(outside.path().join("host-file"), b"host").unwrap();
+        files(outside.path(), &["host-file", "vm/state.json"]);
+        let host_file = outside.path().join("host-file");
         let tree = TempDir::new().unwrap();
-        std::fs::create_dir(tree.path().join("sub")).unwrap();
-        std::fs::write(tree.path().join("sub/state.json"), b"{}").unwrap();
-        std::os::unix::fs::symlink(outside.path(), tree.path().join("dirlink")).unwrap();
-        std::os::unix::fs::symlink(
-            outside.path().join("host-file"),
-            tree.path().join("sub/filelink"),
-        )
-        .unwrap();
+        files(tree.path(), &["vms/a/state.json"]);
+        let link = |to: &Path, at: &str| {
+            std::os::unix::fs::symlink(to, tree.path().join(at)).unwrap();
+        };
+        link(outside.path(), "images");
+        link(outside.path(), "vms/b");
+        link(&host_file, "vms/a/log");
+        link(&host_file, "config.json");
+        std::fs::hard_link(&host_file, tree.path().join("vms/a/hard")).unwrap();
 
         assert_eq!(
-            visited(tree.path()),
-            ["", "sub", "sub/state.json"].map(PathBuf::from)
+            visited(walk_data_dir, tree.path()),
+            ["", "vms", "vms/a", "vms/a/state.json"].map(PathBuf::from)
+        );
+        assert_eq!(
+            visited(walk_host_files, &tree.path().join("vms/a")),
+            ["", "state.json"].map(PathBuf::from)
         );
     }
 
@@ -349,56 +410,93 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-        assert!(visited(&link).is_empty());
+        assert!(visited(walk_data_dir, &link).is_empty());
+        assert!(visited(walk_host_files, &link).is_empty());
     }
 
     #[test]
-    fn chown_walk_skips_guest_filesystem_trees() {
+    fn chown_walk_skips_guest_filesystems_whatever_they_are_called() {
         let tree = TempDir::new().unwrap();
-        for dir in [
-            "images/abc/rootfs/bin",
-            "images/abc/prepared-rootfs-base-v2/bin",
-            "images/abc/.rootfs.tmp-1/bin",
-            "vms/vm1/storage/overlay/merged/bin",
-            "vms/vm1/mount-0/data",
-            "vms/vm1/upper/etc",
-            "vms/vm1/work/work",
-        ] {
-            std::fs::create_dir_all(tree.path().join(dir)).unwrap();
-        }
-        std::fs::write(tree.path().join("vms/vm1/state.json"), b"{}").unwrap();
+        files(
+            tree.path(),
+            &[
+                "config.json",
+                "images/index.json",
+                "images/abc/layer-0.tar.gz",
+                "images/abc/rootfs/bin/sh",
+                "images/abc/prepared-rootfs-base-v2/bin/sh",
+                "images/abc/.rootfs.tmp-1/bin/sh",
+                "images/abc/rootfs.old/bin/sh",
+                "vms/vm1/state.json",
+                "vms/vm1/storage/overlay/merged/bin/sh",
+                "vms/vm1/mount-0/data",
+                "vms/vm1/backup/etc/shadow",
+                "my-rootfs/bin/sh",
+            ],
+        );
 
         assert_eq!(
-            visited(tree.path()),
+            visited(walk_data_dir, tree.path()),
             [
                 "",
+                "config.json",
                 "images",
                 "images/abc",
+                "images/abc/layer-0.tar.gz",
+                "images/index.json",
                 "vms",
                 "vms/vm1",
                 "vms/vm1/state.json"
             ]
             .map(PathBuf::from)
         );
+        assert_eq!(
+            visited(walk_host_files, &tree.path().join("vms/vm1")),
+            ["", "state.json"].map(PathBuf::from)
+        );
     }
 
+    /// Runs itself in new user and mount namespaces to be able to mount.
     #[test]
-    fn chown_walk_stops_at_mount_points() {
-        // /dev is a different filesystem from its mounts (/dev/pts, /dev/shm).
-        let dev = |p: &str| {
-            std::fs::symlink_metadata(p).map(|m| {
-                use std::os::unix::fs::MetadataExt;
-                m.dev()
-            })
-        };
-        let (Ok(root), Ok(pts)) = (dev("/dev"), dev("/dev/pts")) else {
-            return;
-        };
-        if root == pts {
+    #[ignore = "needs unprivileged user namespaces"]
+    fn chown_walk_stops_at_bind_mounts_of_the_same_filesystem() {
+        const CHILD_MARKER: &str = "CHVM_MOUNT_TEST_CHILD";
+        if env::var_os(CHILD_MARKER).is_none() {
+            let status = std::process::Command::new("unshare")
+                .arg("-Urm")
+                .arg(env::current_exe().unwrap())
+                .args(["chown_walk_stops_at_bind_mounts", "--ignored"])
+                .env(CHILD_MARKER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
             return;
         }
-        walk_host_tree(Path::new("/dev"), &mut |path, _| {
-            assert!(!path.starts_with("/dev/pts"), "{}", path.display());
-        });
+        let tree = TempDir::new().unwrap();
+        files(
+            tree.path(),
+            &["host/a/file", "data/vms/x/f", "data/vms/y/f"],
+        );
+        std::fs::create_dir(tree.path().join("data/images")).unwrap();
+        let data = tree.path().join("data");
+        for (from, to) in [
+            ("host", "images"),
+            ("host/a", "vms/y"),
+            ("host/a/file", "vms/x/f"),
+        ] {
+            nix::mount::mount(
+                Some(&tree.path().join(from)),
+                &data.join(to),
+                None::<&str>,
+                nix::mount::MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .unwrap();
+        }
+        let seen = visited(walk_data_dir, &data);
+        for to in ["images", "vms/y", "vms/x/f"] {
+            nix::mount::umount(&data.join(to)).unwrap();
+        }
+        assert_eq!(seen, ["", "vms", "vms/x"].map(PathBuf::from));
     }
 }
