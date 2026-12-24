@@ -107,13 +107,13 @@ pub enum Commands {
     /// Create a container without starting it
     Create(CreateArgs),
 
-    /// Start a stopped container
+    /// Start stopped containers
     Start(StartArgs),
 
-    /// Stop a running container
+    /// Stop running containers
     Stop(StopArgs),
 
-    /// Remove a container
+    /// Remove containers
     Rm(RmArgs),
 
     /// Execute a command in a running container
@@ -290,16 +290,16 @@ fn split_command(args: &[String]) -> (&str, &[String]) {
 
 #[derive(clap::Args)]
 pub struct StartArgs {
-    /// Container ID or name
-    #[arg(add = ArgValueCompleter::new(complete_vm))]
-    pub container: String,
+    /// Container IDs or names
+    #[arg(required = true, value_name = "CONTAINER", add = ArgValueCompleter::new(complete_vm))]
+    pub containers: Vec<String>,
 }
 
 #[derive(clap::Args)]
 pub struct StopArgs {
-    /// Container ID or name
-    #[arg(add = ArgValueCompleter::new(complete_vm))]
-    pub container: String,
+    /// Container IDs or names
+    #[arg(required = true, value_name = "CONTAINER", add = ArgValueCompleter::new(complete_vm))]
+    pub containers: Vec<String>,
 
     /// Seconds to let the guest shut down before forcing it; 0 forces it at once
     #[arg(short, long, value_name = "SECONDS", default_value_t = DEFAULT_STOP_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(..=86400))]
@@ -308,9 +308,9 @@ pub struct StopArgs {
 
 #[derive(clap::Args)]
 pub struct RmArgs {
-    /// Container ID or name
-    #[arg(add = ArgValueCompleter::new(complete_vm))]
-    pub container: String,
+    /// Container IDs or names
+    #[arg(required = true, value_name = "CONTAINER", add = ArgValueCompleter::new(complete_vm))]
+    pub containers: Vec<String>,
 
     /// Force removal of running container
     #[arg(short, long)]
@@ -617,6 +617,21 @@ mod tests {
         assert_eq!(exec(&["--", "web", "ls"]).unwrap().container(), "web");
         assert_eq!(create(&["alpine", "--", "ls"]).unwrap().cmd(), ["ls"]);
         assert!(create(&["alpine"]).unwrap().cmd().is_empty());
+    }
+
+    #[test]
+    fn several_vms_can_be_named_at_once() {
+        for line in ["start a b", "stop a -t 5 b", "rm a b -f"] {
+            let cli = Cli::try_parse_from(std::iter::once("chvm").chain(line.split(' ')));
+            let containers = match cli.unwrap().command {
+                Commands::Start(args) => args.containers,
+                Commands::Stop(args) => args.containers,
+                Commands::Rm(args) => args.containers,
+                _ => unreachable!(),
+            };
+            assert_eq!(containers, ["a", "b"], "{line}");
+        }
+        assert!(Cli::try_parse_from(["chvm", "rm", "-f"]).is_err());
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub mod version;
 use std::ffi::OsString;
 
 use crate::cli::VmArgs;
+use chvm_lib::error::ChvmError;
 use chvm_lib::oci::{registry_from_image_ref, resolve_credentials};
 use chvm_lib::vm::manager::CreateOptions;
 use chvm_lib::vm::state::{MountConfig, PortForward};
@@ -48,6 +49,33 @@ pub fn truncate(s: &str, max: usize) -> String {
         .map(|(i, _)| i)
         .unwrap_or(s.len());
     format!("{}...", &s[..end])
+}
+
+/// Reports on a command with several VMs, which goes on after a failure.
+#[derive(Default)]
+pub struct Outcomes {
+    failed: bool,
+}
+
+impl Outcomes {
+    /// Print `vm` if all went well with it, or else why not.
+    pub fn add(&mut self, vm: &str, result: Result<(), ChvmError>) {
+        match result {
+            Ok(()) => println!("{vm}"),
+            Err(e) => {
+                eprintln!("Error: {vm}: {e}");
+                self.failed = true;
+            }
+        }
+    }
+
+    /// Exits with 1 if anything failed, which has been reported already.
+    pub fn finish(self) -> anyhow::Result<()> {
+        if self.failed {
+            std::process::exit(1);
+        }
+        Ok(())
+    }
 }
 
 /// Announce a download before `run` or `create`, which else seem to hang.

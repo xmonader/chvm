@@ -54,6 +54,23 @@ assert_failure "chvm rm -f removes the VM" vm_exists "$VM"
 
 assert_failure "Removing a nonexistent VM fails" "$CHVM" rm "${TEST_PREFIX}-nonexistent"
 
+# --- several VMs at once ---
+
+A="${TEST_PREFIX}-many1" B="${TEST_PREFIX}-many2" NONE="${TEST_PREFIX}-nonexistent"
+for vm in "$A" "$B"; do
+    assert_success "Create $vm" "$CHVM" create --network none --name "$vm" alpine:latest sleep 3600
+done
+assert_eq "start prints the VMs it has started" "$A $B" \
+    "$("$CHVM" start "$A" "$B" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+rc=0
+errors=$("$CHVM" stop -t 5 "$A" "$NONE" "$B" 2>&1 >/dev/null) || rc=$?
+assert_eq "stop fails if it fails for one of the VMs" 1 "$rc"
+assert_contains "It names that VM" "Error: $NONE:" "$errors"
+assert_eq "It stops the VM before it" "stopped" "$(vm_status "$A")"
+assert_eq "It stops the VM after it" "stopped" "$(vm_status "$B")"
+assert_failure "rm fails if it fails for one of the VMs" "$CHVM" rm "$NONE" "$A" "$B"
+assert_failure "It removes the others" vm_exists "$B"
+
 # --- prune ---
 
 for vm in prune1 prune2 keep; do

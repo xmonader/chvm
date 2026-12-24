@@ -151,7 +151,7 @@ sudo chvm start worker
 sudo chvm stop web
 sudo chvm rm web
 
-# Force remove a running VM
+# Force remove a running VM; start, stop and rm accept several VMs
 sudo chvm rm -f worker
 
 # Remove all stopped and failed VMs (--yes skips the prompt)

@@ -191,27 +191,29 @@ chvm start worker
 
 ### chvm start
 
-Start a created, stopped or failed VM.
+Start created, stopped or failed VMs.
 
 ```
-chvm start <CONTAINER>
+chvm start <CONTAINER>...
 ```
 
 `<CONTAINER>` can be the VM name, full ID, or a unique ID prefix.
+
+`start`, `stop` and `rm` accept several VMs and handle them one after the other. They print each one that is done, go on after a failure, and exit with 1 if there was any.
 
 ---
 
 ### chvm stop
 
-Stop a running VM.
+Stop running VMs.
 
 ```
-chvm stop [-t SECONDS] <CONTAINER>
+chvm stop [-t SECONDS] <CONTAINER>...
 ```
 
 | Option                 | Default | Description                                                   |
 | ---------------------- | ------- | ------------------------------------------------------------- |
-| `-t, --time <SECONDS>` | 20      | How long the guest may take to shut down; `0` forces it at once |
+| `-t, --time <SECONDS>` | 20      | How long each guest may take to shut down; `0` forces it at once |
 
 The guest is asked to shut down: the command gets SIGTERM, and SIGKILL if it is still running after three quarters of `--time` (or 5 seconds before its end, if that is later). The rest of the time is for ending other processes, syncing the filesystems and powering off. If the VM is still running 2 seconds after `--time`, or the guest does not answer, the hypervisor is shut down, which is like cutting the power.
 
@@ -219,10 +221,10 @@ The guest is asked to shut down: the command gets SIGTERM, and SIGKILL if it is 
 
 ### chvm rm
 
-Remove a VM.
+Remove VMs.
 
 ```
-chvm rm [-f] <CONTAINER>
+chvm rm [-f] <CONTAINER>...
 ```
 
 | Option        | Description                          |
@@ -232,6 +234,7 @@ chvm rm [-f] <CONTAINER>
 ```bash
 chvm rm myvm           # Remove stopped VM
 chvm rm -f myvm        # Force remove running VM
+chvm rm web db         # Remove several
 ```
 
 ---
