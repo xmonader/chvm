@@ -416,7 +416,7 @@ The response is a stream of frames:
 
 A payload has at most 16 MiB. The command runs as root with stdin from `/dev/null`. If the client disconnects, the command gets SIGTERM, and SIGKILL 2 seconds later. The guest serves up to 64 sessions at a time.
 
-`{"shutdown": true}` in place of a command asks the guest to shut down, see the [stop path](architecture.md#stop-path).
+`{"shutdown": true, "grace_ms": 20000}` in place of a command asks the guest to shut down within that time, see the [stop path](architecture.md#stop-path).
 
 The host proxy provides two variants: `exec_command` (relays output to stdout and stderr) and `exec_capture` (captures output, used internally for mycelium probing).
 
@@ -495,7 +495,7 @@ The init process reaps child processes using a dedicated thread that waits for S
 1. End the interactive shells
 2. SIGTERM to all processes, SIGKILL after 3 seconds
 3. `sync()`, then unmount volumes and filesystems
-4. Write `CHVM_EXIT_CODE=<n>` as the last line of the console, from which the host reads the command's exit code
+4. Write `CHVM_EXIT_CODE=<key>:<n>` as the last line of the console, from which the host reads the command's exit code. It counts only with the random key that `chvm-init` wrote as `CHVM_EXIT_KEY=<key>` before anything else ran, so that output of the command cannot pass for it
 5. Power off through sysrq: write `o` to `/proc/sysrq-trigger`
 6. Fallback: `reboot(LINUX_REBOOT_CMD_POWER_OFF)` syscall
 

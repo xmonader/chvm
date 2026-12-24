@@ -292,7 +292,7 @@ chvm stop myvm
   |
   v
 ask the guest to shut down (vsock port 1024)
-  |   guest: SIGTERM to the command, SIGKILL after 10s, sync, unmount, power off
+  |   guest: SIGTERM to the command, SIGKILL if it takes too long, sync, unmount, power off
   |
   | wait for the hypervisor to exit (--time, 20s)
   | if it does not: shut it down via CH REST API, then SIGTERM, then SIGKILL
