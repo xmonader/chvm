@@ -15,6 +15,7 @@
 //!   terminal is restored via a drop guard.
 
 pub mod exit_code;
+pub mod records;
 
 use std::fs::File;
 use std::io::{Read, Write};
