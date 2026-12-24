@@ -21,10 +21,10 @@ Logs go to stderr and show only warnings and errors by default. `RUST_LOG` selec
 | Who | Commands |
 | --- | -------- |
 | Any user | `version`, `login`, `logout`, `doctor` (without `--gc`) |
-| Root, or members of the `chvm` group | `list`, `logs`, `inspect`, `stats`, `events`, `images` |
-| Root only | everything else, including `pull`, `exec`, `attach`, `console`, `kernel`, `images rm` and `doctor --gc --dry-run` |
+| Root, or members of the `chvm` group | `list`, `logs`, `inspect`, `events`, `images` |
+| Root only | everything else, including `pull`, `exec`, `attach`, `console`, `stats`, `kernel`, `images rm` and `doctor --gc --dry-run` |
 
-Use `sudo` or `doas`; chvm then works with the data directory of the user who called it. The `chvm` group has [limitations](security.md#known-limitations). The examples below leave out `sudo` for brevity.
+Use `sudo` or `doas`. All users see the same VMs. `sudo chvm setup` creates the `chvm` group; add a user with `sudo usermod -aG chvm <user>`, who then has to log in again. See [what the group can see](security.md#the-chvm-group). The examples below leave out `sudo` for brevity.
 
 ---
 
@@ -42,7 +42,7 @@ Names have up to 63 letters, digits, `_`, `.` and `-`, start with a letter or di
 
 ### Shell Completions
 
-Tab completion for commands, flags, and VM names/IDs is installed automatically by `make install` and `make install-user`. To activate in your current session:
+Tab completion for commands, flags, and VM names/IDs is installed by `make install`. Names and IDs of VMs are completed only for root and members of the `chvm` group, also after `sudo`. To activate in your current session:
 
 ```bash
 source <(COMPLETE=bash chvm)
@@ -83,7 +83,7 @@ Registry selection is automatic based on the image reference format:
 
 Credentials are resolved from `~/.docker/config.json` (see `chvm login`). If no credentials are found, anonymous access is used.
 
-Images are cached in `~/.chvm/images/`. `chvm pull` always asks the registry for the current image and downloads only layers that are not cached yet; `run` and `create` use a cached image without asking.
+Images are cached in `/var/lib/chvm/images/`. `chvm pull` always asks the registry for the current image and downloads only layers that are not cached yet; `run` and `create` use a cached image without asking.
 
 The manifest, the config and every layer are verified against their sha256 or sha512 digests. Only `linux/amd64` images are supported. If the registry does not have the image or denies access, chvm looks for it in the local Docker or Podman.
 
@@ -340,7 +340,7 @@ Show detailed VM information as JSON.
 chvm inspect <CONTAINER> [--check-mycelium-health]
 ```
 
-Returns the full `RuntimeState` including VM config, network state, storage state, timestamps, and process IDs.
+Returns the full `RuntimeState` including VM config, network state, storage state, timestamps, and process IDs. It contains the values of environment variables. Members of the `chvm` group get a summary without secrets, with `vm_config.init.program` and `vm_config.init.env_names` instead of `cmd` and `env`; `--check-mycelium-health` has no effect for them.
 
 For VMs using mycelium networking, `--check-mycelium-health` asks the guest for its address and health, and updates `network_state.mycelium_ip` and `network_state.mycelium_health` before displaying. Without this flag, inspect returns instantly using the last known state; `mycelium_ip` is `null` until the first check.
 
@@ -364,6 +364,8 @@ Show resource usage of a running VM: CPU, memory, network and block I/O.
 ```
 chvm stats [--json] <CONTAINER>
 ```
+
+Needs root, because it asks the hypervisor.
 
 ---
 
@@ -475,9 +477,11 @@ chvm setup [COMPONENT]
 
 Components: `all` (default), `kernel`, `network`
 
-- `all`: Creates the data directory and the `chvm` group, extracts the host kernel, and sets a default kernel if there is none
+- `all`: Creates the `chvm` group and the data directory, gives the group access to it, extracts the host kernel, and sets a default kernel if there is none
 - `kernel`: Only extracts the host kernel; choose the default with `chvm kernel set-default`
 - `network`: Nothing to do; the bridge and the firewall rules are created when the first VM starts
+
+It can be repeated at any time.
 
 ---
 
@@ -491,7 +495,7 @@ chvm kernel <SUBCOMMAND>
 
 | Subcommand           | Description                                            |
 | -------------------- | ------------------------------------------------------ |
-| `list`               | List available kernels in `~/.chvm/kernels/`           |
+| `list`               | List available kernels in `/var/lib/chvm/kernels/`           |
 | `set-default <NAME>` | Set the default kernel (creates vmlinux symlink)       |
 | `extract-host`       | Extract vmlinux from the running host kernel           |
 | `check [PATH]`       | Check kernel capabilities (vsock, virtiofs, IPv6, TUN) |
@@ -567,10 +571,10 @@ This creates iptables DNAT rules that forward traffic from the host port to the 
 Download the mycelium binary (one-time step):
 
 ```bash
-mkdir -p ~/.chvm/bin
+sudo install -d -m 755 /usr/local/lib/chvm
 curl -sL https://github.com/threefoldtech/mycelium/releases/download/v0.7.3/mycelium-x86_64-unknown-linux-musl.tar.gz \
-  | tar xz -C ~/.chvm/bin/
-chmod 755 ~/.chvm/bin/mycelium
+  | sudo tar xz --no-same-owner -C /usr/local/lib/chvm
+sudo chmod 755 /usr/local/lib/chvm/mycelium
 ```
 
 The mycelium binary is automatically injected into the guest rootfs when `--network mycelium` is used. See [Helper Binaries](#helper-binaries) for where it is searched.
@@ -686,13 +690,13 @@ The host path must be an existing directory, and the guest path must be absolute
 
 ### Data Directory
 
-Default: `~/.chvm/`
+Default: `/var/lib/chvm`, for every user.
 
-Override with `CHVM_HOME` environment variable. When running under `sudo`/`doas`, chvm resolves the original user's home directory via `SUDO_USER` or `DOAS_USER`.
+Override with the `CHVM_HOME` environment variable. The directory, and those above it, must not be writable by users other than root and the one calling `sudo`/`doas`; see [Security](security.md#data-directory). VMs in different data directories do not know of each other, but share the network.
 
 ### config.json
 
-Location: `~/.chvm/config.json`
+Location: `/var/lib/chvm/config.json`
 
 ```json
 {
@@ -702,7 +706,7 @@ Location: `~/.chvm/config.json`
 }
 ```
 
-All fields are optional. Command-line options take precedence over them. A file with an unknown field or an invalid value is an error. `base_dir`, which older versions of this guide listed, is accepted but does not move the data directory; use `CHVM_HOME`.
+All fields are optional. Command-line options take precedence over them. A file with an unknown field or an invalid value is an error.
 
 | Field | Default | Description |
 | ----- | ------- | ----------- |
@@ -722,7 +726,7 @@ All fields are optional. Command-line options take precedence over them. A file 
 
 | Variable                 | Description                                                             |
 | ------------------------ | ----------------------------------------------------------------------- |
-| `CHVM_HOME`              | Data directory (default: `~/.chvm`)                                     |
+| `CHVM_HOME`              | Data directory (default: `/var/lib/chvm`)                               |
 | `CHVM_CH_BIN`            | Cloud Hypervisor binary                                                 |
 | `CHVM_INIT_BIN`          | `chvm-init` binary to put into guests (absolute path)                   |
 | `CHVM_MYCELIUM_BIN`      | `mycelium` binary to put into guests (absolute path)                    |
@@ -742,11 +746,11 @@ chvm puts `chvm-init` into every guest, `mycelium` into guests that use it, and 
 1. The path in `CHVM_INIT_BIN`, `CHVM_MYCELIUM_BIN` or `CHVM_BUSYBOX_BIN`
 2. The build output next to it, if chvm runs from a cargo target directory
 3. The directory of the `chvm` executable
-4. `bin/` in the data directory, then `~/.chvm/bin/`
+4. `bin/` in the data directory
 5. `/usr/local/lib/chvm`, `/usr/local/bin`, `/usr/lib/chvm`
 6. `/usr/bin` for mycelium, `/usr/bin` and `/bin` for busybox
 
-When running as root, chvm ignores files that are not owned by root or by the user who called `sudo`/`doas`, or that others can write to.
+When running as root, chvm ignores files that are not owned by root, or that others can write to. In the first two places, they may also belong to the user who called `sudo`/`doas`.
 
 ---
 
@@ -765,7 +769,7 @@ This builds a ~23MB kernel with vsock, virtiofs, TUN, IPv6, and PVH support all 
 - Eliminates module injection into the rootfs image
 - Has no modules to load in the guest init
 
-The script downloads the kernel source from kernel.org, checks it against the published checksums (and their signature, if `gpg` is installed), applies a minimal config, and builds a stripped `vmlinux`. Output: `~/.chvm/kernels/vmlinux-chvm-6.12.123`.
+The script downloads the kernel source from kernel.org, checks it against the published checksums (and their signature, if `gpg` is installed), applies a minimal config, and builds a stripped `vmlinux`. Output: `/var/lib/chvm/kernels/vmlinux-chvm-6.12.123`.
 
 ```bash
 # Build with defaults (kernel 6.12.123)
@@ -834,9 +838,9 @@ chvm doctor
 If a start fails, chvm prints the end of the guest's and the hypervisor's logs. The full logs are in the VM's directory; those of the previous run have `.1` appended:
 
 ```bash
-sudo cat ~/.chvm/vms/<vm-id>/console.log
-sudo cat ~/.chvm/vms/<vm-id>/cloud-hypervisor.log
-sudo cat ~/.chvm/vms/<vm-id>/cloud-hypervisor.stderr.log
+sudo cat /var/lib/chvm/vms/<vm-id>/console.log
+sudo cat /var/lib/chvm/vms/<vm-id>/cloud-hypervisor.log
+sudo cat /var/lib/chvm/vms/<vm-id>/cloud-hypervisor.stderr.log
 ```
 
 ### exec/attach times out

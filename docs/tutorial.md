@@ -53,13 +53,13 @@ CHVM Doctor - System Check
 
 Cloud Hypervisor: OK (cloud-hypervisor) - cloud-hypervisor v52.0.0
 virtiofsd: OK
-Kernel: OK (/home/user/.chvm/kernels/vmlinux) - 63MB
+Kernel: OK (/var/lib/chvm/kernels/vmlinux) - 63MB
 mkfs.ext4: OK
 iptables: OK
 ebtables: OK
 ip command: OK
 /dev/kvm: OK
-Data directory: OK (/home/user/.chvm)
+Data directory: OK (/var/lib/chvm)
 
 All checks passed! CHVM is ready to use.
 ```
@@ -80,7 +80,7 @@ chvm needs a Linux kernel binary to boot VMs. The easiest way is to extract one 
 sudo chvm setup
 ```
 
-This also creates the data directory `~/.chvm` and makes the kernel the default one.
+This also creates the data directory `/var/lib/chvm` and makes the kernel the default one.
 
 Verify it's available:
 
