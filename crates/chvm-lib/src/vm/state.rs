@@ -19,12 +19,13 @@ impl VmState {
 
 impl std::fmt::Display for VmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            VmState::Created => write!(f, "created"),
-            VmState::Running => write!(f, "running"),
-            VmState::Stopped => write!(f, "stopped"),
-            VmState::Failed => write!(f, "failed"),
-        }
+        // Unlike `write!`, `pad` obeys the width that a table asks for.
+        f.pad(match self {
+            VmState::Created => "created",
+            VmState::Running => "running",
+            VmState::Stopped => "stopped",
+            VmState::Failed => "failed",
+        })
     }
 }
 
@@ -393,6 +394,7 @@ pub(crate) mod tests {
         assert_eq!(VmState::Running.to_string(), "running");
         assert_eq!(VmState::Stopped.to_string(), "stopped");
         assert_eq!(VmState::Failed.to_string(), "failed");
+        assert_eq!(format!("{:<8}|", VmState::Failed), "failed  |");
     }
 
     // NetworkMode tests

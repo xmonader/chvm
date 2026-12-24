@@ -390,7 +390,7 @@ Needs root, because it asks the hypervisor.
 
 ### chvm events
 
-Show the state transitions of a VM with their times and reasons. The last 32 are kept.
+Show the state transitions of a VM with their times (UTC) and reasons. The last 32 are kept.
 
 ```
 chvm events <CONTAINER>
