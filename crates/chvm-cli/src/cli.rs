@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 
@@ -238,6 +240,10 @@ pub struct VmArgs {
     #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
 
+    /// File with a NAME=VALUE or NAME per line; -e wins over it
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Vec<PathBuf>,
+
     /// Keep the command's stdin open and connect it to ours
     #[arg(short, long)]
     pub interactive: bool,
@@ -352,6 +358,10 @@ pub struct ExecArgs {
     /// Environment variable; without =VALUE, the one that chvm itself has
     #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
+
+    /// File with a NAME=VALUE or NAME per line; -e wins over it
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Vec<PathBuf>,
 
     /// Working directory
     #[arg(short, long)]

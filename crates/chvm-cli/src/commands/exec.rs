@@ -16,7 +16,7 @@ pub async fn execute(manager: &VmManager, args: &ExecArgs) -> anyhow::Result<()>
 
     let opts = ExecOptions {
         cmd,
-        env: resolve_env(&args.env)?,
+        env: resolve_env(&args.env_file, &args.env)?,
         working_dir: args.workdir.clone(),
         stdio: StdioOptions {
             stdin: args.interactive,

@@ -26,4 +26,28 @@ assert_exit "Options after the VM name belong to the command" 127 "$CHVM" exec "
 assert_exit "exec returns the exit code of the command" 7 exec_in "$VM" sh -c 'exit 7'
 assert_exit "exec false exits with 1" 1 exec_in "$VM" false
 
+# The file alone, then -e over it, however they are ordered.
+env_file=$(mktemp "$CHVM_HOME/env.XXXXXX")
+on_exit rm -f "$env_file"
+printf '# comment\n\nFILE_ONLY="a b" # literal\nBOTH=file\nBARE\n' > "$env_file"
+output=$(BARE=from-chvm "$CHVM" exec -e BOTH=option --env-file "$env_file" "$VM" -- env)
+assert_line "exec --env-file takes values literally" 'FILE_ONLY="a b" # literal' "$output"
+assert_line "-e wins over the env file" "BOTH=option" "$output"
+assert_line "A bare name in the file comes from chvm's environment" "BARE=from-chvm" "$output"
+
+output=$(BARE=from-chvm run_fg --rm --env-file "$env_file" -e BOTH=option alpine:latest env)
+assert_line "run --env-file takes values literally" 'FILE_ONLY="a b" # literal' "$output"
+assert_line "-e wins over the env file of run" "BOTH=option" "$output"
+
+printf 'OK=1\nexport KEY=hunter2\n' > "$env_file"
+rc=0
+output=$(run_fg --rm --env-file "$env_file" alpine:latest env 2>&1) || rc=$?
+assert_eq "run with a bad env file exits 125" 125 "$rc"
+assert_contains "The error names the file and the line" "$env_file:2:" "$output"
+if [[ "$output" == *hunter2* ]]; then
+    fail "The error does not show the value" "$output"
+else
+    pass "The error does not show the value"
+fi
+
 test_end

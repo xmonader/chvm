@@ -6,6 +6,7 @@ use clap_complete::CompleteEnv;
 use tracing_subscriber::EnvFilter;
 
 use chvm_lib::config::Config;
+use chvm_lib::error::ChvmError;
 use chvm_lib::paths::Paths;
 use chvm_lib::vm::VmManager;
 
@@ -115,7 +116,14 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(commands::run::EXIT_CHVM_FAILED);
             }
         },
-        Commands::Create(args) => commands::create::execute(&mut manager, args).await,
+        Commands::Create(args) => match commands::create::execute(&mut manager, args).await {
+            // A usage error has the same code as with `run`.
+            Err(e) if matches!(e.downcast_ref(), Some(ChvmError::Usage(_))) => {
+                eprintln!("Error: {e:#}");
+                std::process::exit(commands::run::EXIT_CHVM_FAILED);
+            }
+            result => result,
+        },
         Commands::Start(args) => commands::start::execute(&mut manager, args).await,
         Commands::Stop(args) => commands::stop::execute(&mut manager, args).await,
         Commands::Rm(args) => commands::rm::execute(&mut manager, args).await,
