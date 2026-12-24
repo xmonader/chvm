@@ -337,6 +337,14 @@ async fn scenario() {
 
     let owned_a = start(&A, &[(8080, 80)], true).await;
     let owned_b = start(&B, &[], true).await;
+    // A lower one than any other: the bridge must not take it over, as guests
+    // would go on sending to the address they know.
+    let bridge_mac = || sh(&format!("ip -br link show dev {BRIDGE}"));
+    let before = bridge_mac();
+    sh("ip link add low0 address 02:00:00:00:00:01 type dummy");
+    sh(&format!("ip link set low0 master {BRIDGE}"));
+    assert_eq!(bridge_mac(), before);
+    sh("ip link delete low0");
     assert_eq!(sh("cat /proc/sys/net/ipv4/conf/all/route_localnet"), "0\n");
     assert_eq!(sh("cat /proc/sys/net/ipv6/conf/chvm0/accept_ra"), "0\n");
     serve("lan", "0.0.0.0:8080", "lan");

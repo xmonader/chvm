@@ -30,6 +30,8 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
         anyhow::bail!("network interface {name} exists but is not a bridge");
     }
 
+    pin_mac(name)?;
+
     let addresses = ip_output(&["-4", "-o", "addr", "show", "dev", name])?;
     if !addresses
         .split_whitespace()
@@ -66,6 +68,24 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Make the bridge keep its MAC address. Until one has been set, a bridge takes
+/// the lowest of its ports, so that every VM that starts or stops may change it,
+/// and the others send to the old address until they resolve the gateway anew.
+/// Where udev sets one, this changes nothing.
+fn pin_mac(name: &str) -> anyhow::Result<()> {
+    let link = ip_output(&["-o", "link", "show", "dev", name])?;
+    let mac = mac_of(&link).ok_or_else(|| anyhow::anyhow!("{name} has no MAC address"))?;
+    run_cmd("ip", &["link", "set", "dev", name, "address", mac])?;
+    Ok(())
+}
+
+/// The MAC address in the output of `ip -o link show`.
+fn mac_of(link: &str) -> Option<&str> {
+    let mut words = link.split_whitespace();
+    words.find(|word| *word == "link/ether")?;
+    words.next()
 }
 
 /// Turn IPv6 off on the bridge: chvm uses none, and guests could otherwise
