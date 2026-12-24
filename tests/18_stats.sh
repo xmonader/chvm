@@ -1,72 +1,37 @@
 #!/bin/bash
-# 18_stats.sh — Stats command tests (root needed)
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$PROJECT_DIR"
-source "$SCRIPT_DIR/helpers.sh"
-
-trap trap_cleanup EXIT
+# 18_stats.sh — Stats command tests
+# shellcheck source=tests/helpers.sh
+source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 
 test_start "18 — VM Stats"
 
-VM_NAME="${TEST_PREFIX}-stats"
+VM="${TEST_PREFIX}-stats"
+require_vm "$VM" alpine:latest sleep 3600
 
-# Start a detached VM
-$CHVM run -d --name "$VM_NAME" alpine:latest sleep 3600 >/dev/null 2>&1
-wait_vm_running "$VM_NAME" 30
-
-# 1. chvm stats succeeds on running VM
-assert_success \
-    "chvm stats succeeds on running VM" \
-    "$CHVM stats $VM_NAME"
-
-# 2. chvm stats shows CPU section
-assert_output \
-    "chvm stats shows CPU info" \
-    "$CHVM stats $VM_NAME" \
-    "CPU"
-
-# 3. chvm stats shows MEMORY section
-assert_output \
-    "chvm stats shows MEMORY info" \
-    "$CHVM stats $VM_NAME" \
-    "MEMORY"
-
-# 4. chvm stats shows NETWORK section
-assert_output \
-    "chvm stats shows NETWORK info" \
-    "$CHVM stats $VM_NAME" \
-    "NETWORK"
-
-# 5. chvm stats --json outputs valid JSON
-json_output=$($CHVM stats "$VM_NAME" --json 2>&1)
-if echo "$json_output" | jq . >/dev/null 2>&1; then
-    pass "chvm stats --json outputs valid JSON"
-else
-    fail "chvm stats --json outputs valid JSON" "Invalid JSON output"
-fi
-
-# 6. JSON contains expected fields
-for field in "id" "name" "vcpu" "memory_mb" "network"; do
-    if echo "$json_output" | jq -e ".$field" >/dev/null 2>&1; then
-        pass "JSON contains '$field' field"
-    else
-        fail "JSON contains '$field' field" "Not found"
-    fi
+for section in CPU MEMORY NETWORK; do
+    assert_output "chvm stats shows $section" "$section" "$CHVM" stats "$VM"
 done
 
-# 7. Stats on stopped VM fails
-$CHVM stop "$VM_NAME" >/dev/null 2>&1
-wait_vm_stopped "$VM_NAME" 30
+json=$(RUST_LOG=off "$CHVM" stats "$VM" --json 2>/dev/null) || true
+assert_success "chvm stats --json prints valid JSON" jq -e . <<< "$json"
+for field in id name vcpu cpu_percent cpu_seconds memory_mb memory_used_bytes network; do
+    assert_success "stats JSON contains '$field'" jq -e "has(\"$field\")" <<< "$json"
+done
 
-assert_failure \
-    "chvm stats fails on stopped VM" \
-    "$CHVM stats $VM_NAME"
+used() { RUST_LOG=off "$CHVM" stats "$VM" --json 2>/dev/null | jq "$1"; }
+memory=$(used '.memory_used_bytes / 1048576 | floor') || true
+if [ "${memory:-0}" -ge 20 ] && [ "$memory" -lt 512 ]; then
+    pass "The memory in use is less than the VM was given (${memory}MB)"
+else
+    fail "The memory in use is less than the VM was given" "${memory}MB"
+fi
+assert_success "An idle VM uses little CPU" test "$(used '.cpu_percent < 50')" = true
+exec_in "$VM" sh -c 'timeout 20 sh -c "while :; do :; done" >/dev/null 2>&1 &'
+# One sample can be low if the host has more to run than it has CPUs.
+is_busy() { [ "$(used '.cpu_percent > 50')" = true ]; }
+assert_success "A busy VM uses much" retry 10 1 is_busy
 
-# Cleanup
-cleanup_vm "$VM_NAME"
+assert_success "chvm stop succeeds" "$CHVM" stop "$VM"
+assert_failure "chvm stats fails on a stopped VM" "$CHVM" stats "$VM"
 
 test_end
-export_results

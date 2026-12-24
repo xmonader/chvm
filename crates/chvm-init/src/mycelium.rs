@@ -1,4 +1,10 @@
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use crate::process;
+
+const RESTART_DELAY: Duration = Duration::from_secs(2);
+const SPAWN_RETRIES: u32 = 5;
 
 /// Configuration needed to spawn and supervise the mycelium daemon.
 pub struct MyceliumConfig {
@@ -57,19 +63,34 @@ pub fn setup_mycelium() -> Result<Option<MyceliumConfig>, Box<dyn std::error::Er
     }))
 }
 
-/// Spawn the mycelium daemon, returning its PID and Child handle on success.
-pub fn spawn_mycelium(config: &MyceliumConfig) -> Option<(i32, std::process::Child)> {
-    println!("[init] Starting mycelium...");
-
-    let child = Command::new(&config.binary)
-        .args(&config.args)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| eprintln!("[init] Failed to start mycelium: {e}"))
-        .ok()?;
-
-    let pid = child.id() as i32;
-    println!("[init] Mycelium started (PID {pid})");
-    Some((pid, child))
+/// Run the mycelium daemon and restart it whenever it exits. Returns when it
+/// cannot be started, or when the VM is shutting down.
+pub fn supervise(config: &MyceliumConfig) {
+    let mut failures = 0;
+    loop {
+        println!("[init] Starting mycelium...");
+        let mut cmd = Command::new(&config.binary);
+        cmd.args(&config.args)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match process::spawn(&mut cmd, process::Kind::Normal) {
+            Ok(child) => {
+                failures = 0;
+                let pid = child.pid();
+                println!("[init] Mycelium started (PID {pid})");
+                let code = child.wait();
+                eprintln!("[init] Mycelium (PID {pid}) exited ({code}), scheduling restart...");
+            }
+            Err(_) if process::is_shutting_down() => return,
+            Err(e) => {
+                failures += 1;
+                eprintln!("[init] Mycelium spawn attempt {failures}/{SPAWN_RETRIES} failed: {e}");
+                if failures >= SPAWN_RETRIES {
+                    eprintln!("[init] Giving up on mycelium");
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(RESTART_DELAY);
+    }
 }

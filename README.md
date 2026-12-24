@@ -12,15 +12,16 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 - **Fast boot** -- MicroVMs start in 2-5 seconds
 - **Copy-on-write disks** -- Per-VM qcow2 overlays over an immutable per-image base: instant disk creation, grow-only resize
 - **TAP networking** -- Bridge-based networking with NAT, port forwarding, and DNS
-- **Mycelium networking** -- Peer-to-peer IPv6 overlay network with automatic binary injection and IP tracking
-- **Volume mounts** -- Share host directories with VMs via virtiofs
+- **Mycelium networking** -- Opt-in peer-to-peer IPv6 overlay network with automatic binary injection
+- **Volume mounts** -- Share host directories with VMs via virtiofs, read-write or read-only
 - **Exec & attach** -- Execute commands or get an interactive shell via vsock
 - **Serial rescue console** -- `chvm console` opens an interactive shell on the VM's serial port even if networking or vsock is broken
+- **Faithful exit codes** -- `chvm run` exits with the workload's exit code, and `chvm stop` lets the workload shut down first
 - **Lifecycle audit trail** -- `chvm events` shows the validated state-transition history with reasons; crashed VMs are marked Failed (not Stopped)
 - **Kernel management** -- Extract, select, and check host kernels automatically
-- **Resource cleanup** -- Automatic garbage collection of leaked TAP devices and iptables rules from crashed VMs
+- **Resource cleanup** -- `chvm doctor --gc` removes TAP devices, firewall rules and processes left behind by crashed VMs
 - **Resource control** -- Configure vCPUs, memory, environment variables per VM
-- **Security model** -- Root-only mutations, `chvm` group for read-only access; cloud-hypervisor and virtiofsd run sandboxed with seccomp (see docs/security.md)
+- **Security model** -- Root-only mutations, verified image digests, guests isolated from each other and from the network (see [docs/security.md](docs/security.md) for the boundaries and known limits)
 - **Short ID resolution** -- Reference VMs by name, full ID, or unique ID prefix (e.g., `chvm stop a1b`)
 - **Tab completion** -- Dynamic shell completions for commands, flags, and VM names/IDs
 
@@ -28,9 +29,10 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 
 - Linux with KVM support (`/dev/kvm`)
 - [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor) v52+ (older releases reject the explicit `--disk image_type=raw` chvm passes)
-- [virtiofsd](https://gitlab.com/virtio-fs/virtiofsd) (for volume mounts and virtiofs storage)
+- [virtiofsd](https://gitlab.com/virtio-fs/virtiofsd) (for volume mounts and virtiofs storage; `:ro` volumes need a version with `--readonly`)
 - Root privileges (or `doas`/`sudo`) for VM operations
 - `mkfs.ext4`, `iptables`, `ip` (iproute2)
+- Recommended: `ebtables` (pins each guest to its own address), `qemu-img` (copy-on-write disks for the block backend)
 
 ## Installation
 
@@ -40,15 +42,22 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 git clone https://github.com/xmonader/chvm.git
 cd chvm
 
-# Install musl target (one-time)
-rustup target add x86_64-unknown-linux-musl
-
-# Build everything (host CLI + statically-linked guest init)
+# Build everything as your own user (host CLI + statically-linked guest init)
 make build
 
-# Install binaries and shell completions
+# Install chvm, chvm-init and bash completions under /usr/local
+# (run make itself without sudo: it elevates only to copy files)
 make install
 ```
+
+With `rustup`, the pinned toolchain and its musl target are installed on the first build. A C compiler for musl is needed too (`musl-tools` on Debian/Ubuntu).
+
+| Target | Installs to |
+| ------ | ----------- |
+| `make install` | `$(PREFIX)/bin` and `$(PREFIX)/share/bash-completion`, with `PREFIX=/usr/local` by default; `DESTDIR` stages the same layout elsewhere |
+| `make install-doas-completion` | Completions for `doas chvm ...` |
+
+`make uninstall` removes what `make install` put there. If you have run a chvm that kept its data in `~/.chvm`, read [docs/upgrading.md](docs/upgrading.md).
 
 ### System Setup
 
@@ -56,11 +65,11 @@ make install
 # Check what's needed
 chvm doctor
 
-# Clean up leaked resources from crashed VMs
-sudo chvm doctor --gc
-
-# Setup kernel and network bridge
+# Create the data directory and extract a kernel from the running host
 sudo chvm setup
+
+# Clean up leaked resources from crashed VMs (--dry-run only lists them)
+sudo chvm doctor --gc
 ```
 
 ## Quick Start
@@ -70,7 +79,7 @@ sudo chvm setup
 chvm doctor
 
 # Extract a kernel from the running host
-sudo chvm kernel extract-host
+sudo chvm setup
 
 # Pull an image and run a VM
 sudo chvm run --rm alpine:latest echo "Hello from a microVM!"
@@ -81,8 +90,8 @@ sudo chvm run -d --name myvm alpine:latest sleep 3600
 # Execute a command inside the VM
 sudo chvm exec myvm cat /etc/os-release
 
-# Get an interactive shell (detach with Ctrl+P, Ctrl+Q)
-sudo chvm attach myvm
+# Get an interactive shell
+sudo chvm exec -it myvm sh
 
 # Stop and remove
 sudo chvm stop myvm
@@ -90,6 +99,14 @@ sudo chvm rm myvm
 ```
 
 ## Usage
+
+Options of chvm go **before** the image name. Everything after it is the guest's command, including its own flags:
+
+```bash
+sudo chvm run --rm -e FOO=bar alpine:latest ls -la /
+```
+
+`version`, `login`, `logout` and `doctor` (without `--gc`) run as any user. All other commands need root; members of the `chvm` group may also run `list`, `inspect`, `logs`, `events` and `images`, see [The chvm group](docs/security.md#the-chvm-group).
 
 ### Images
 
@@ -102,7 +119,10 @@ sudo chvm pull ubuntu:22.04
 sudo chvm pull ghcr.io/user/repo:v1
 
 # List cached images
-chvm images
+sudo chvm images
+
+# Remove a cached image (refused while a VM uses it)
+sudo chvm rmi alpine:latest
 
 # Log in to a registry (credentials stored in ~/.docker/config.json)
 chvm login docker.io
@@ -117,8 +137,14 @@ chvm logout docker.io
 ### VM Lifecycle
 
 ```bash
-# Run foreground (blocks until VM exits)
+# Run foreground (blocks until VM exits, returns the command's exit code)
 sudo chvm run --rm alpine:latest echo hello
+
+# Interactive shell in a new VM (Ctrl+P, Ctrl+Q leaves it running in the background)
+sudo chvm run --rm -it alpine:latest sh
+
+# Pipe data through a command
+echo data | sudo chvm run --rm -i busybox:latest cat
 
 # Run detached
 sudo chvm run -d --name web alpine:latest sleep 3600
@@ -127,14 +153,14 @@ sudo chvm run -d --name web alpine:latest sleep 3600
 sudo chvm create --name worker alpine:latest sleep 3600
 sudo chvm start worker
 
-# Stop, remove
+# Stop (the workload gets SIGTERM; forced after 20 seconds, or --time), remove
 sudo chvm stop web
 sudo chvm rm web
 
-# Force remove a running VM
+# Force remove a running VM; start, stop and rm accept several VMs
 sudo chvm rm -f worker
 
-# Remove all stopped VMs
+# Remove all stopped and failed VMs (--yes skips the prompt)
 sudo chvm prune
 ```
 
@@ -144,14 +170,23 @@ sudo chvm prune
 # List running VMs
 sudo chvm list
 
-# List all VMs (including stopped)
+# List all VMs (including stopped, with their exit codes)
 sudo chvm list --all
+
+# Only the IDs, for scripts
+sudo chvm list -q
 
 # Show detailed VM info as JSON
 sudo chvm inspect myvm
 
-# Show console logs
+# Show the output of the command (-f follows it until the VM stops)
 sudo chvm logs myvm
+
+# Show the messages of the guest's kernel and init
+sudo chvm logs --boot myvm
+
+# Show state transitions with their reasons
+sudo chvm events myvm
 
 # Show live resource stats (CPU, memory, network, block I/O)
 sudo chvm stats myvm
@@ -160,7 +195,7 @@ sudo chvm stats myvm
 sudo chvm stats myvm --json
 ```
 
-The `stats` command shows CPU allocation, memory, network info (mode, IP address, gateway, mycelium IP, RX/TX traffic), and block I/O counters for a running VM.
+The `stats` command shows the CPU and memory that the VM uses on the host, next to what it was given, network info (mode, IP address, gateway, mycelium IP, RX/TX traffic), and block I/O counters for a running VM.
 
 ### Executing Commands
 
@@ -176,6 +211,9 @@ sudo chvm exec -e FOO=bar myvm env
 
 # With working directory
 sudo chvm exec -w /tmp myvm pwd
+
+# With input
+sudo chvm exec -i myvm sh -c 'cat > /tmp/config' < config
 
 # Interactive shell (detach with Ctrl+P, Ctrl+Q)
 sudo chvm attach myvm
@@ -196,11 +234,9 @@ sudo chvm run -d --name myc1 --network mycelium \
   --mycelium-peers tcp://136.243.47.186:9651 \
   alpine:latest sleep 3600
 
-# Inspect to see the mycelium IPv6 address
-sudo chvm inspect myc1 | jq '.network_state.mycelium_ip'
-
-# Check mycelium health status
-sudo chvm inspect myc1 --check-mycelium-health | jq '.network_state.mycelium_health'
+# Ask the guest for its mycelium IPv6 address and health
+sudo chvm inspect myc1 --check-mycelium-health \
+  | jq '.network_state | {mycelium_ip, mycelium_health}'
 
 # No networking
 sudo chvm run -d --network none alpine:latest sleep 3600
@@ -210,34 +246,46 @@ sudo chvm run -d --network none alpine:latest sleep 3600
 
 ```bash
 # Custom CPU and memory
-sudo chvm run --rm --cpus 2 --memory 1024 alpine:latest free -m
+sudo chvm run --rm --cpus 2 --memory 1g alpine:latest free -m
 
 # Environment variables
 sudo chvm run --rm -e DB_HOST=localhost -e DB_PORT=5432 alpine:latest env
+
+# The value DB_HOST has in the environment of chvm, which sudo filters
+sudo --preserve-env=DB_HOST chvm run --rm -e DB_HOST alpine:latest env
+
+# Another user than the image's
+sudo chvm run --rm --user nobody alpine:latest id
+
+# In another directory than the image's
+sudo chvm run --rm -w /etc alpine:latest ls
 ```
 
 ### Storage
 
 ```bash
-# Mount a host directory into the VM
+# Mount a host directory into the VM (guest writes land in it)
 sudo chvm run --rm -v /path/on/host:/mnt/data alpine:latest ls /mnt/data
 
-# Read-only mount
+# Read-only mount (enforced on the host)
 sudo chvm run --rm -v /path/on/host:/mnt/data:ro alpine:latest cat /mnt/data/file.txt
 
-# Use virtiofs storage backend (requires virtiofsd + kernel with virtiofs support)
-sudo chvm run --rm --storage virtiofs alpine:latest echo hello
+# Choose the storage backend, and limit or size what the guest can write
+sudo chvm run --rm --storage virtiofs --storage-quota 4G alpine:latest df -h /
+sudo chvm run --rm --storage block --disk-size 4G alpine:latest df -h /
 
-# Use a local rootfs directory instead of an OCI image
+# Use a local rootfs directory instead of an OCI image (an image name is still required, but ignored)
 sudo chvm run --rm --rootfs /path/to/rootfs alpine:latest /bin/sh -c "echo custom rootfs"
 ```
 
 **Storage backends:**
 
-| Backend           | Flag                 | Description                                                                                                                                                                                                         |
-| ----------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `block` (default) | `--storage block`    | Creates an ext4 disk image. Works with any kernel. No extra daemons.                                                                                                                                                |
-| `virtiofs`        | `--storage virtiofs` | Uses overlay + virtiofsd. Requires `virtiofsd` and a kernel with `CONFIG_FUSE_FS` + `CONFIG_VIRTIO_FS`. The custom kernel (`vmlinux-chvm-6.6.70`) has these built-in; the host-extracted kernel typically does not. |
+| Backend              | Flag                 | Description |
+| -------------------- | -------------------- | ----------- |
+| `virtiofs` (default) | `--storage virtiofs` | Uses overlay + virtiofsd. Requires `virtiofsd` and a kernel with `CONFIG_FUSE_FS` + `CONFIG_VIRTIO_FS` built in, such as the custom kernel; the host-extracted kernel typically does not have them. |
+| `block`              | `--storage block`    | Uses an ext4 disk: a qcow2 overlay per VM over a shared base image. Works with any kernel that has virtio-blk and ext4. No extra daemons. |
+
+If no backend is named and the host cannot use virtiofs, chvm warns and uses `block`.
 
 See [Kernel Management](#kernel-management) for building a custom kernel.
 
@@ -245,47 +293,49 @@ See [Kernel Management](#kernel-management) for building a custom kernel.
 
 ```bash
 # List available kernels
-chvm kernel list
+sudo chvm kernel list
 
 # Extract kernel from running host
 sudo chvm kernel extract-host
 
 # Build a custom minimal kernel (recommended for best performance)
 bash scripts/build-kernel.sh
-chvm kernel set-default vmlinux-chvm-6.6.70
+sudo chvm kernel set-default vmlinux-chvm-6.12.123
 
 # Check kernel capabilities
-chvm kernel check
+sudo chvm kernel check
 ```
 
 ## Configuration
 
-chvm stores its data in `~/.chvm/` (configurable via `CHVM_HOME`):
+chvm stores its data in `/var/lib/chvm`, which belongs to root and is the same for every user. `CHVM_HOME` selects another directory:
 
 ```
-~/.chvm/
+/var/lib/chvm/
   config.json       # Global configuration
-  bin/              # Helper binaries (chvm-init, mycelium)
+  bin/              # Optional helper binaries (chvm-init, mycelium, busybox)
   kernels/          # Kernel binaries
   images/           # OCI image cache
   vms/              # Per-VM state and data
+  public/           # What the chvm group can read
 ```
 
 ### config.json
 
 ```json
 {
-  "base_dir": "/home/user/.chvm",
   "default_vcpu": 1,
   "default_memory_mb": 512,
   "default_network_mode": "tap",
-  "default_storage_backend": "block",
+  "default_storage_backend": "virtiofs",
   "default_bridge": "chvm0",
   "kernel_path": null,
   "virtiofsd_bin": null,
   "cloud_hypervisor_bin": null
 }
 ```
+
+All fields are optional. The [user guide](docs/user-guide.md#configuration) lists every field and environment variable.
 
 ## Examples
 
@@ -298,20 +348,20 @@ Run nginx in a VM and access it from anywhere on the mycelium network — no por
 sudo chvm run -d --name web --network mycelium \
   --mycelium-peers tcp://188.40.132.242:9651 \
   --mycelium-peers tcp://136.243.47.186:9651 \
-  alpine:latest -- sh -c "\
+  alpine:latest sh -c "\
     apk add --no-cache nginx && mkdir -p /var/www /run/nginx && \
     echo 'hello from chvm' > /var/www/index.html && \
     printf 'server { listen 80; listen [::]:80; root /var/www; }\n' \
       > /etc/nginx/http.d/default.conf && \
     nginx -g 'daemon off;'"
 
-# Get the mycelium IPv6 address
-WEB_IP=$(sudo chvm inspect web | jq -r '.network_state.mycelium_ip')
+# Get the mycelium IPv6 address (null until mycelium is up in the guest)
+WEB_IP=$(sudo chvm inspect web --check-mycelium-health | jq -r '.network_state.mycelium_ip')
 
 # Access from another VM on the mycelium network
 sudo chvm run --rm --network mycelium \
   --mycelium-peers tcp://188.40.132.242:9651 \
-  alpine:latest -- sh -c "apk add --no-cache curl && curl -s http://[$WEB_IP]/"
+  alpine:latest sh -c "apk add --no-cache curl && curl -s http://[$WEB_IP]/"
 # Output: hello from chvm
 ```
 
@@ -323,7 +373,7 @@ Mount source code into a VM for sandboxed compilation:
 sudo chvm run --rm --cpus 2 --memory 1024 \
   -v /home/user/project:/src:ro \
   -v /tmp/output:/out \
-  alpine:latest -- sh -c "\
+  alpine:latest sh -c "\
     apk add --no-cache gcc musl-dev make && \
     cd /src && make && cp build/app /out/"
 ```
@@ -333,7 +383,7 @@ sudo chvm run --rm --cpus 2 --memory 1024 \
 Run untrusted code in a VM that auto-cleans on exit:
 
 ```bash
-sudo chvm run --rm alpine:latest -- sh -c "wget -qO- https://example.com/script.sh | sh"
+sudo chvm run --rm alpine:latest sh -c "wget -qO- https://example.com/script.sh | sh"
 ```
 
 See [docs/user-guide.md](docs/user-guide.md) for more examples.
@@ -357,6 +407,8 @@ See [docs/architecture.md](docs/architecture.md) for detailed design documentati
 - [Components](docs/components.md) -- Detailed component design for each subsystem
 - [User Guide](docs/user-guide.md) -- Complete CLI reference and configuration
 - [Tutorial](docs/tutorial.md) -- Step-by-step getting started guide
+- [Security](docs/security.md) -- Privilege model, isolation boundaries and known limits
+- [Upgrading](docs/upgrading.md) -- Checking the host after using an early version
 - [Testing](docs/testing.md) -- Test suite structure and how to run tests
 
 ## License

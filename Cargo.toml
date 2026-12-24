@@ -10,6 +10,7 @@ members = [
 version = "0.1.1"
 edition = "2021"
 license = "MIT"
+publish = false
 
 [workspace.dependencies]
 # Serialization
@@ -31,7 +32,6 @@ tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
 http-body-util = "0.1"
-hyperlocal = "0.9"
 
 # CLI
 clap = { version = "4.5", features = ["derive"] }
@@ -39,16 +39,14 @@ clap_complete = { version = "4.5", features = ["unstable-dynamic"] }
 
 # OCI
 oci-distribution = { version = "0.11", default-features = false, features = ["rustls-tls"] }
-oci-spec = "0.7"
 
 # Archive
-tar = "0.4"
+tar = "0.4.46"
 flate2 = "1.0"
 zstd = "0.13"
 
 # Terminal
-crossterm = "0.28"
-rpassword = "5"
+rpassword = "7"
 
 # Linux
 nix = { version = "0.29", features = ["fs", "mount", "signal", "process", "net", "ioctl", "socket", "user"] }
@@ -59,16 +57,20 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
-hex = "0.4"
 dirs = "6"
 rand = "0.8"
-ipnetwork = "0.20"
 futures = "0.3"
-bytes = "1"
-tabled = "0.17"
 which = "7"
 async-trait = "0.1"
 tempfile = "3"
 
 # Internal
 chvm-lib = { path = "crates/chvm-lib" }
+
+[profile.release]
+# Panics must keep unwinding (the default): in chvm-init a panicking handler
+# thread releases its resources and the guest carries on; with "abort" it would
+# take PID 1, and so the whole VM, down.
+strip = true
+lto = "fat"
+codegen-units = 1

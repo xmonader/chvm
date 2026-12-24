@@ -20,6 +20,13 @@ pub async fn execute(manager: &mut VmManager, args: &ConsoleArgs) -> anyhow::Res
         .await
         .map_err(|e| anyhow::anyhow!("cannot reach serial console of '{}': {e}", args.container))?;
 
-    console::console(&pty_path).await?;
-    Ok(())
+    // Exit instead of returning: a pending read of stdin would otherwise keep
+    // the runtime, and thus the process, alive until the next key press.
+    match console::console(&pty_path).await {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
 }

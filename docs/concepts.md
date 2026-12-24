@@ -19,12 +19,12 @@ An **image** is an OCI container image pulled from a registry (Docker Hub, GHCR,
 
 ```
 chvm pull alpine:latest
-  -> downloads OCI manifest + config + layers
+  -> downloads and verifies OCI manifest + config + layers
   -> extracts tar layers with whiteout handling
-  -> caches at ~/.chvm/images/<digest>/rootfs/
+  -> caches at /var/lib/chvm/images/<digest>/rootfs/
 ```
 
-Currently only **public images** are supported (anonymous auth). Private registries require credentials which are not yet implemented.
+Everything downloaded is verified against its digest. Private registries work after `chvm login`.
 
 ### VMs
 
@@ -38,12 +38,17 @@ A **VM** is an instance of an image running inside a Cloud Hypervisor microVM. E
 VMs go through these states:
 
 ```
-Created  --(start)-->  Running  --(stop/exit/crash)-->  Stopped
-                                                            |
-                                                        (start) -> Running again
+Created  --(start)-->  Running  --(stop, or the command exits)-->  Stopped
+                          |
+                          +------(crash)-----------------------------> Failed
+
+Created, Stopped --(start fails)--> Failed
+Stopped, Failed  --(start)--------> Running again
 
 Any state  --(rm -f)--> deleted from disk
 ```
+
+**Stopped** means the VM ended in an orderly way, whatever the exit code of its command. **Failed** means that the hypervisor or the guest crashed or was killed, or that the VM could not start. `chvm events` shows the reason.
 
 There is no "Removed" state -- `chvm rm` deletes the VM directory entirely.
 
@@ -53,7 +58,7 @@ chvm needs a Linux kernel binary (`vmlinux`) to boot VMs. Two options:
 
 | Kernel | Size | VirtioFS | Module injection | Boot speed |
 |--------|------|----------|-----------------|------------|
-| **Custom** (`vmlinux-chvm-6.6.70`) | ~23MB | Built-in | Not needed | Faster |
+| **Custom** (`vmlinux-chvm-6.12.123`) | ~23MB | Built-in | Not needed | Faster |
 | **Host-extracted** (`vmlinux-host`) | ~63MB | Usually missing | Required (vsock, virtiofs) | Slower |
 
 The custom kernel has all drivers compiled in (`CONFIG_MODULES=n`), so no module injection is needed. The host kernel requires vsock/virtiofs `.ko` files to be injected into the rootfs image at boot.
@@ -62,76 +67,77 @@ The custom kernel has all drivers compiled in (`CONFIG_MODULES=n`), so no module
 
 The **storage backend** determines how the rootfs is presented to the guest kernel.
 
-**Block (default):** Creates a sparse ext4 disk image from the OCI rootfs. Cloud Hypervisor presents it as `/dev/vda`. Works with any kernel.
+**VirtioFS (default):** Creates an overlay filesystem over the cached rootfs and serves it via `virtiofsd`. The kernel mounts it directly as the root filesystem. Requires a kernel with `CONFIG_FUSE_FS` and `CONFIG_VIRTIO_FS` (the custom kernel has these; the host kernel typically does not).
 
 ```
-OCI rootfs -> cp to ext4 image -> inject chvm-init + modules -> /dev/vda
-Kernel cmdline: root=/dev/vda rw
-```
-
-**VirtioFS:** Creates an overlay filesystem over the cached rootfs and serves it via `virtiofsd`. The kernel mounts it directly as the root filesystem. Requires a kernel with `CONFIG_FUSE_FS` and `CONFIG_VIRTIO_FS` (the custom kernel has these; the host kernel typically does not).
-
-```
-OCI rootfs (read-only) -> overlay (writable upper) -> inject chvm-init -> virtiofsd -> virtiofs mount
+OCI rootfs + chvm-init + modules (read-only) -> overlay (writable upper) -> virtiofsd -> virtiofs mount
 Kernel cmdline: root=rootfs rootfstype=virtiofs rw
 ```
 
+**Block:** Boots from an ext4 disk, `/dev/vda`. Every VM has its own qcow2 overlay over a base disk that all VMs of the image share. chvm falls back to it if the host cannot use virtiofs.
+
+```
+OCI rootfs + chvm-init + modules -> ext4 base image (read-only) -> qcow2 overlay per VM -> /dev/vda
+Kernel cmdline: root=/dev/vda rw
+```
+
+**Volumes** (`-v`) are independent of the backend: a `virtiofsd` per volume serves the host directory itself, so guest writes end up on the host.
+
 ### Networking
 
-**TAP (default):** Each VM gets a TAP device attached to a Linux bridge (`chvm0`, subnet `192.168.200.0/24`). The host acts as the gateway at `192.168.200.1`. NAT masquerading provides internet access. DNS is configured as `8.8.8.8`, `8.8.4.4`, `1.1.1.1`.
+**TAP (default):** Each VM gets a TAP device attached to a Linux bridge (`chvm0`, subnet `192.168.200.0/24`). The host acts as the gateway at `192.168.200.1`. NAT masquerading provides internet access. DNS is taken from the host.
 
 ```
 Internet <-- NAT --> chvm0 bridge (192.168.200.1) <-- TAP --> VM (192.168.200.x)
 ```
 
-IPs are dynamically allocated by scanning existing bridge devices to find the first unused address.
+A VM gets the first address that no other active VM has. VMs are isolated: they reach each other only through published ports, and other machines reach only published ports.
 
-**Mycelium:** Extends TAP networking with a peer-to-peer IPv6 overlay. The `mycelium` binary is injected into the guest and started by chvm-init. Each VM gets a globally-unique IPv6 address.
+**Mycelium (opt-in):** Extends TAP networking with a peer-to-peer IPv6 overlay. The `mycelium` binary is injected into the guest and started by chvm-init. Each VM gets a globally-unique IPv6 address.
 
 **None:** No network configuration. vsock (exec/attach) still works.
 
-**Port forwarding:** iptables DNAT rules forward host ports to guest ports. Supports TCP (default) and UDP (`-p 8080:80/udp`).
+**Port forwarding:** iptables DNAT rules forward host ports to guest ports. Supports TCP (default) and UDP (`-p 5353:53/udp`).
 
 ### vsock
 
 **Vsock** (virtio-socket) is the host-guest communication channel. It bypasses the network entirely -- it works even with `--network none`. Cloud Hypervisor acts as a proxy between a Unix socket on the host and `AF_VSOCK` inside the guest.
 
-Two ports are used:
-- **Port 1024** -- exec: send a JSON command, get streamed output + exit code
-- **Port 1025** -- shell: bidirectional PTY-based interactive session
+It is used to run commands and shells (`exec`, `attach`), to pass input to the VM's command (`run -i`), and to ask the guest to shut down. All of it goes to port 1024: a JSON request, then frames with input, output and the exit code. The output of the VM's own command goes to its log instead.
 
 ### chvm-init
 
 **chvm-init** is the guest init process (PID 1). It's a statically-linked musl binary that bootstraps the guest environment:
 
-1. Mount essential filesystems (`/proc`, `/sys`, `/dev`, `/run`)
+1. Mount essential filesystems (`/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/tmp`, `/run`)
 2. Create device nodes (`/dev/null`, `/dev/zero`, `/dev/random`, etc.)
-3. Detect if rootfs needs mounting (virtiofs) or is already mounted (block device)
-4. Configure network (static IP from kernel cmdline, or DHCP fallback)
-5. Load kernel modules if present (vsock, virtiofs)
-6. Mount virtiofs volumes
-7. Start mycelium daemon if configured
-8. Start vsock servers (exec on port 1024, shell on port 1025)
-9. Parse and execute the user's command from kernel cmdline
-10. On process exit, trigger ACPI poweroff
+3. Parse the kernel cmdline, and grow the root filesystem if its disk has grown
+4. Load kernel modules if present (vsock, virtiofs) and start reaping zombies
+5. Start the vsock server (port 1024) and the serial rescue shell
+6. Configure network (static IP from kernel cmdline, or DHCP fallback)
+7. Mount virtiofs volumes
+8. Start mycelium daemon if configured
+9. Run the user's command, as the user of the image or `--user`
+10. When it exits, stop all processes, unmount, report the exit code and power off
 
 ### Kernel Cmdline
 
 The kernel command line is the primary config transport from host to guest. Complex data (commands, environment variables) is base64-encoded:
 
 ```
-console=hvc0 root=/dev/vda rw init=/chvm-init
+console=ttyS0 console=hvc0 root=/dev/vda rw init=/chvm-init panic=1
   chvm.cmd=<base64(echo\0hello)>
   chvm.env=<base64(FOO=bar\0BAZ=qux)>
-  chvm.workdir=/app
+  chvm.workdir=<base64(/app)>
+  chvm.user=app
   chvm.ip=192.168.200.2/24
   chvm.gw=192.168.200.1
-  chvm.mycelium_peer=tcp://188.40.132.242:9651
-  chvm.mycelium_peer=tcp://136.243.47.186:9651
-  chvm.mount_0=/mnt/data
+  chvm.dns=192.168.1.1
+  chvm.mycelium_peer=tcp://188.40.132.242:9651,tcp://136.243.47.186:9651
+  chvm.mounts_b64=<base64(mount0=/mnt/data)>
 ```
 
-This avoids needing a secondary config file or network-based configuration.
+This avoids needing a secondary config file or network-based configuration. The line is limited to 2047 bytes, and it is visible in the host's process list, including the values of environment variables.
 
 ---
 
@@ -153,8 +159,8 @@ Here's every interaction when you run `chvm run -d --name myvm -e FOO=bar -p 808
    |
    | check image cache -> pull if missing
    | normalize reference: alpine:latest -> docker.io/library/alpine:latest
-   | download OCI manifest, config, layers (streaming to disk)
-   | extract layers to ~/.chvm/images/<digest>/rootfs/
+   | download and verify OCI manifest, config, layers (streaming to disk)
+   | extract layers to /var/lib/chvm/images/<digest>/rootfs/
    |
    | VmBuilder merges: CLI args + OCI image config + global defaults
    | generate VM ID (UUID), MAC address, vsock CID (FNV-1a hash)
@@ -166,16 +172,16 @@ Here's every interaction when you run `chvm run -d --name myvm -e FOO=bar -p 808
    |
    |-- Storage Backend (block or virtiofs)
    |   |
-   |   | [block]: create ext4 image, cp rootfs, inject chvm-init + modules
-   |   | [virtiofs]: create overlay, inject chvm-init, start virtiofsd
+   |   | [virtiofs]: create overlay over the prepared rootfs, start virtiofsd
+   |   | [block]: build the image's ext4 base if missing, create qcow2 overlay
    |   v
    |
    |-- Network Backend (tap, mycelium, or none)
    |   |
    |   | create TAP device, attach to chvm0 bridge
    |   | allocate IP from 192.168.200.0/24
+   |   | configure NAT, isolation and address pinning
    |   | configure iptables DNAT for port forwards
-   |   | configure NAT masquerade
    |   v
    |
    |-- Volume Mounts
@@ -187,7 +193,7 @@ Here's every interaction when you run `chvm run -d --name myvm -e FOO=bar -p 808
    |   |
    |   | assemble CH args: --kernel, --disk/--fs, --net, --vsock, --cmdline
    |   | spawn cloud-hypervisor process
-   |   | wait for API socket (up to 30s)
+   |   | save its PID, wait until it reports the VM as running (up to 30s)
    |   v
    |
    | update state.json (status: Running, PID)
@@ -199,25 +205,18 @@ Here's every interaction when you run `chvm run -d --name myvm -e FOO=bar -p 808
    |                                                 |
    |                                                 | mount /proc, /sys, /dev
    |                                                 | create device nodes
-   |                                                 | detect rootfs type
-   |                                                 | configure eth0 (IP/gateway/DNS)
+   |                                                 | parse /proc/cmdline, decode base64
    |                                                 | load kernel modules (if needed)
+   |                                                 |
+   |                                                 | start vsock server (port 1024)
+   |                                                 |
+   |                                                 | configure eth0 (IP/gateway/DNS)
    |                                                 | mount virtiofs volumes
    |                                                 | start mycelium (if configured)
    |                                                 |
-   |                                                 | start vsock exec server (port 1024)
-   |                                                 | start vsock shell server (port 1025)
-   |                                                 |
-   |                                                 | parse /proc/cmdline
-   |                                                 | decode base64 cmd/env
-   |                                                 | exec: sleep 3600
-   |                                                 v
-   |                                              6. User process runs
-   |                                                 |
-   |   [mycelium]: probe guest for IPv6 addr  <------|  (vsock exec)
-   |   store mycelium_ip in state.json               |
+   |                                                 | resolve the user, exec: sleep 3600
    v                                                 v
-   done (detached mode)                           VM running...
+   done (detached mode)                           6. User process runs
 ```
 
 ### The `chvm exec` Flow
@@ -229,10 +228,10 @@ Host                          Cloud Hypervisor              Guest VM
 chvm exec myvm ls /
   |
   v
-connect to ~/.chvm/vms/<id>/vsock.sock (Unix socket)
+connect to /var/lib/chvm/vms/<id>/vsock.sock (Unix socket)
   |
   | send "CONNECT 1024\n"
-  | recv "OK\n"
+  | recv "OK <port>\n"            (retried for up to 15s while the guest boots)
   |                           proxy: Unix socket <--> AF_VSOCK
   |
   | send JSON: {"cmd":["ls","/"],"env":[],"working_dir":null}
@@ -242,11 +241,9 @@ connect to ~/.chvm/vms/<id>/vsock.sock (Unix socket)
   |                                                     |
   |                                                  fork+exec: ls /
   |                                                     |
-  | recv "OUTPUT:bin\n"            <------- stdout -----|
-  | recv "OUTPUT:dev\n"            <------- stdout -----|
-  | recv "OUTPUT:etc\n"            <------- stdout -----|
-  | ...                                                 |
-  | recv JSON: {"exit_code":0}     <---- process exits -|
+  | recv frame: stdout "bin\ndev\n"  <------ stdout -----|
+  | recv frame: stderr "..."        <------ stderr -----|
+  | recv frame: exit 0              <---- process exits -|
   |
   v
 print output, exit with same code
@@ -260,27 +257,26 @@ Host                          Cloud Hypervisor              Guest VM
 
 chvm attach myvm
   |
-  | set terminal to raw mode (cfmakeraw)
-  |
   | connect to vsock.sock
-  | send "CONNECT 1025\n"
-  | recv "OK\n"
+  | send "CONNECT 1024\n"
+  | recv "OK <port>\n"
+  | set terminal to raw mode (cfmakeraw)
   |                           proxy: Unix socket <--> AF_VSOCK
+  | send JSON: {"shell":true,"stdin":true,"tty":[24,80]}
   |                                                     |
   |                                                     v
-  |                                                shell_handler
+  |                                                exec_handler
   |                                                     |
   |                                                  allocate PTY
-  |                                                  spawn /bin/ash
+  |                                                  spawn bash, ash or sh
   |                                                     |
-  | stdin -----> vsock -----> PTY master -----> shell   |
-  | stdout <---- vsock <----- PTY master <----- shell   |
-  |                                                     |
-  | (bidirectional byte stream)                         |
+  | stdin ---> frames ---> PTY master ---> shell        |
+  | stdout <-- frames <--- PTY master <--- shell        |
   |                                                     |
   | user types "exit"                                   |
   |                                                     v
-  | restore terminal mode (on drop)               shell exits
+  | recv frame: exit code  <----------------------- shell exits
+  | restore terminal mode
   v
 done
 ```
@@ -291,13 +287,15 @@ done
 chvm stop myvm
   |
   v
-send shutdown via CH REST API (Unix socket)
+ask the guest to shut down (vsock port 1024)
+  |   guest: SIGTERM to the command, SIGKILL if it takes too long, sync, unmount, power off
   |
-  | wait for process exit (up to 30s, then SIGKILL)
+  | wait for the hypervisor to exit (--time, 20s)
+  | if it does not: shut it down via CH REST API, then SIGTERM, then SIGKILL
   |
   | teardown network:
   |   delete TAP device
-  |   remove iptables DNAT rules
+  |   remove the VM's iptables and ebtables rules
   |
   | cleanup storage:
   |   kill virtiofsd processes
@@ -313,7 +311,7 @@ chvm rm myvm
 teardown network (idempotent, safe if already done)
   |
   | cleanup storage
-  | delete ~/.chvm/vms/<id>/ directory
+  | delete /var/lib/chvm/vms/<id>/ directory
   | remove from in-memory state map
   v
 done
@@ -353,11 +351,11 @@ state   Docker  TAP     Block    Cloud       Unix
                                         +-----+-----+
                                               |
                                     +---------+---------+
-                                    |         |         |
-                                    v         v         v
-                                  exec      shell     user
-                                  server    server    process
-                                 (1024)    (1025)
+                                    |                   |
+                                    v                   v
+                                  vsock               user
+                                  server              process
+                                  (1024)
 ```
 
 ### State Persistence
@@ -365,23 +363,25 @@ state   Docker  TAP     Block    Cloud       Unix
 All VM state is on disk as JSON + files:
 
 ```
-~/.chvm/
+/var/lib/chvm/
   config.json                    # Global config (defaults, paths)
   kernels/
-    vmlinux -> vmlinux-chvm-6.6.70   # Default kernel (symlink)
-    vmlinux-chvm-6.6.70              # Custom kernel (all drivers built-in)
+    vmlinux -> vmlinux-chvm-6.12.123   # Default kernel (symlink)
+    vmlinux-chvm-6.12.123              # Custom kernel (all drivers built-in)
     vmlinux-host                     # Host-extracted kernel
   images/
     index.json                   # Image cache index (ref -> digest mapping)
     <digest>/
       rootfs/                    # Extracted OCI layers (the filesystem tree)
-      rootfs.ext4.img            # Immutable ext4 base (chmod 0444); backing for per-VM qcow2 overlays
+      prepared-rootfs-base-v3/   # rootfs + chvm-init and modules (virtiofs backend)
+      rootfs-<key>.ext4.img      # Immutable ext4 base (chmod 0444); backing for per-VM qcow2 overlays
       layer-0-<hash>.tar.gz     # Raw downloaded layers
       layer-1-<hash>.tar.gz
-  bin/
-    chvm-init                    # Guest init binary (musl static)
-    mycelium                     # Mycelium binary (optional)
+  base-images/                   # ext4 bases of --rootfs directories
+  bin/                           # Optional: chvm-init, mycelium, busybox
+  public/                        # Copies for the chvm group, see security.md
   vms/
+    .locks/                      # One lock per VM and per state file
     <vm-id>/
       state.json                 # RuntimeState (config, status, transitions, schema_version)
       rootfs.qcow2               # Per-VM qcow2 overlay over the image base (block backend)
@@ -393,11 +393,12 @@ All VM state is on disk as JSON + files:
         virtiofsd.sock
       api.sock                   # Cloud Hypervisor REST API socket
       vsock.sock                 # Cloud Hypervisor vsock proxy socket
-      console.log                # Guest stdio output (hvc0)
+      console.log                # Output of the command, init and kernel (hvc0)
       cloud-hypervisor.log       # CH process log
+      cloud-hypervisor.stderr.log
+      *.log.1                    # Logs of the previous run
       mount-N/                   # Volume mount virtiofsd instances
         storage/
-          overlay/
           virtiofsd.sock
 ```
 
@@ -406,22 +407,22 @@ All VM state is on disk as JSON + files:
 When creating a VM, configuration is merged from multiple sources (later overrides earlier):
 
 ```
-1. Global defaults (hardcoded: 1 vCPU, 512MB, tap, block)
-2. config.json (~/.chvm/config.json)
+1. Global defaults (hardcoded: 1 vCPU, 512MB, tap, virtiofs)
+2. config.json (/var/lib/chvm/config.json)
 3. OCI image config (entrypoint, cmd, env, workdir)
 4. CLI arguments (--cpus, --memory, -e, -v, etc.)
 ```
 
 For the command to execute:
 ```
-1. CLI cmd args       -> used if provided
+1. CLI cmd args       -> used if provided; replaces entrypoint and cmd
 2. Image entrypoint + cmd -> used if no CLI cmd
 3. /bin/sh            -> fallback if nothing else
 ```
 
 For environment variables:
 ```
-1. Image env          -> base set
-2. CLI -e flags       -> appended (can override image env)
-3. Standard env       -> PATH, HOME, TERM (set by chvm-init)
+1. Standard env       -> PATH, HOME, TERM (set by chvm-init)
+2. Image env          -> overrides the standard ones
+3. CLI -e flags       -> overrides both
 ```

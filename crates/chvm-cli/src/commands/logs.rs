@@ -1,44 +1,44 @@
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Write};
+use std::time::Duration;
 
 use crate::cli::LogsArgs;
+use crate::commands::console_log::ConsoleLog;
+use chvm_lib::console::records::Source;
 use chvm_lib::vm::VmManager;
 
+/// How often to look whether a VM still runs.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 pub fn execute(manager: &mut VmManager, args: &LogsArgs) -> anyhow::Result<()> {
-    let logs = manager.logs(&args.container)?;
-    print!("{logs}");
+    let state = manager.get(&args.container)?;
+    let log = ConsoleLog::of(manager, &state);
+    show(log, args, || manager.is_active(&state.id))
+}
 
-    if args.follow {
-        // Get the log file path to tail
-        let state = manager.get(&args.container)?;
-        let vm_dir = manager.paths.vm_dir(&state.id);
-        let default_log = vm_dir.join("console.log");
-        let default_log_str = default_log.to_string_lossy();
-        let log_path = state
-            .vm_config
-            .log_path
-            .as_deref()
-            .unwrap_or(&default_log_str);
-
-        let mut file = std::fs::File::open(log_path)?;
-        // Seek to current end
-        let mut pos = file.seek(SeekFrom::End(0))?;
-
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-
-            let meta = std::fs::metadata(log_path)?;
-            let len = meta.len();
-            if len > pos {
-                file.seek(SeekFrom::Start(pos))?;
-                let mut buf = vec![0u8; (len - pos) as usize];
-                let n = file.read(&mut buf)?;
-                if n > 0 {
-                    print!("{}", String::from_utf8_lossy(&buf[..n]));
-                }
-                pos = len;
-            }
+/// Print a log, with `--follow` until the VM is not `active` any more.
+pub fn show(
+    mut log: ConsoleLog,
+    args: &LogsArgs,
+    mut active: impl FnMut() -> bool,
+) -> anyhow::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    let mut sink = |source, data: &[u8]| match (source, args.boot) {
+        (Source::Stdout, false) | (Source::Boot, true) => {
+            stdout.write_all(data)?;
+            stdout.flush()
         }
+        (Source::Stderr, false) => stderr.write_all(data),
+        (Source::Failure, false) => stderr.write_all(&failure(data)),
+        _ => Ok(()),
+    };
+    match log.copy(|| args.follow && active(), POLL_INTERVAL, &mut sink) {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
     }
+}
 
-    Ok(())
+/// The message for users about a workload that guest init could not run.
+pub fn failure(reason: &[u8]) -> Vec<u8> {
+    [b"chvm: ", reason].concat()
 }

@@ -22,7 +22,11 @@ impl NetworkBackend for MyceliumNetwork {
         "mycelium"
     }
 
-    async fn setup(&self, config: &SetupConfig) -> anyhow::Result<NetworkResult> {
+    async fn setup_with(
+        &self,
+        config: &SetupConfig,
+        options: &SetupOptions,
+    ) -> anyhow::Result<NetworkResult> {
         // Mycelium networking setup:
         // 1. Create network namespace for the VM
         // 2. Create veth pair
@@ -34,7 +38,7 @@ impl NetworkBackend for MyceliumNetwork {
 
         // We still use TAP for basic connectivity (needed for vsock proxy)
         let tap = super::tap::TapNetwork;
-        let mut result = tap.setup(config).await?;
+        let mut result = tap.setup_with(config, options).await?;
 
         result.mycelium_enabled = true;
         result.mycelium_peers = config.mycelium_peers.clone();
@@ -42,9 +46,9 @@ impl NetworkBackend for MyceliumNetwork {
         Ok(result)
     }
 
-    async fn teardown(&self, config: &TeardownConfig) -> anyhow::Result<()> {
+    async fn teardown(&self, vm_id: &str) -> anyhow::Result<()> {
         // Teardown TAP
         let tap = super::tap::TapNetwork;
-        tap.teardown(config).await
+        tap.teardown(vm_id).await
     }
 }

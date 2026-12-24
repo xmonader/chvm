@@ -1,16 +1,15 @@
 use crate::cli::PruneArgs;
-use chvm_lib::vm::state::VmState;
 use chvm_lib::vm::VmManager;
 
 pub async fn execute(manager: &mut VmManager, args: &PruneArgs) -> anyhow::Result<()> {
     let stopped = manager
         .list()
         .iter()
-        .filter(|s| s.status == VmState::Stopped)
+        .filter(|s| s.status.has_ended())
         .count();
 
     if stopped == 0 {
-        println!("No stopped containers to prune");
+        println!("No stopped or failed containers to prune");
         return Ok(());
     }
 
@@ -21,7 +20,9 @@ pub async fn execute(manager: &mut VmManager, args: &PruneArgs) -> anyhow::Resul
     use std::io::IsTerminal;
     if !args.yes
         && std::io::stdin().is_terminal()
-        && !confirm(&format!("Delete {stopped} stopped container(s)? [y/N] "))?
+        && !confirm(&format!(
+            "Delete {stopped} stopped or failed container(s)? [y/N] "
+        ))?
     {
         println!("Aborted.");
         return Ok(());

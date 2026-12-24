@@ -16,6 +16,9 @@ pub struct VmBuilder {
     kernel_path: Option<String>,
     cmd: Vec<String>,
     env: Vec<String>,
+    user: Option<String>,
+    working_dir: Option<String>,
+    stdio: StdioOptions,
     port_forwards: Vec<PortForward>,
     mounts: Vec<MountConfig>,
     mycelium_peers: Vec<String>,
@@ -41,6 +44,9 @@ impl VmBuilder {
             kernel_path: None,
             cmd: Vec::new(),
             env: Vec::new(),
+            user: None,
+            working_dir: None,
+            stdio: StdioOptions::default(),
             port_forwards: Vec::new(),
             mounts: Vec::new(),
             mycelium_peers: Vec::new(),
@@ -99,6 +105,23 @@ impl VmBuilder {
 
     pub fn env(mut self, env: Vec<String>) -> Self {
         self.env = env;
+        self
+    }
+
+    /// Run the command as `user[:group]` instead of the image's user.
+    pub fn user(mut self, user: String) -> Self {
+        self.user = Some(user);
+        self
+    }
+
+    /// Run the command in `dir` instead of the image's working directory.
+    pub fn working_dir(mut self, dir: String) -> Self {
+        self.working_dir = Some(dir);
+        self
+    }
+
+    pub fn stdio(mut self, stdio: StdioOptions) -> Self {
+        self.stdio = stdio;
         self
     }
 
@@ -174,22 +197,22 @@ impl VmBuilder {
 
         // Working directory
         let working_dir = self
-            .image_config
-            .as_ref()
-            .and_then(|ic| {
-                if ic.working_dir.is_empty() {
-                    None
-                } else {
-                    Some(ic.working_dir.clone())
-                }
-            })
+            .working_dir
+            .or_else(|| (self.image_config.as_ref()).map(|ic| ic.working_dir.clone()))
+            .filter(|dir| !dir.is_empty())
             .unwrap_or_else(|| "/".into());
+
+        let user = self
+            .user
+            .or_else(|| self.image_config.as_ref().map(|ic| ic.user.clone()))
+            .filter(|user| !is_root_user(user));
 
         // Build kernel cmdline
         let mut cmdline_builder = crate::hypervisor::cmdline::KernelCmdlineBuilder::new()
             .console("hvc0")
             .rw(true)
-            .init("/chvm-init");
+            .init("/chvm-init")
+            .raw("panic=1");
 
         match self.rootfs_type {
             RootfsType::VirtioFs => {
@@ -204,6 +227,7 @@ impl VmBuilder {
             .cmd(&cmd)
             .env(&env)
             .workdir(&working_dir)
+            .user(user.as_deref().unwrap_or_default())
             .build();
 
         let mac = generate_mac();
@@ -211,13 +235,13 @@ impl VmBuilder {
         let (block_disk_size_bytes, writable_quota_bytes) = match self.rootfs_type {
             RootfsType::VirtioBlock => (
                 self.block_disk_size_bytes
-                    .or(config.default_block_disk_size_mb.map(|mb| mb * 1024 * 1024)),
+                    .or(config.default_block_disk_size()),
                 None,
             ),
             RootfsType::VirtioFs => (
                 None,
                 self.writable_quota_bytes
-                    .or(config.default_virtiofs_quota_mb.map(|mb| mb * 1024 * 1024)),
+                    .or(config.default_virtiofs_quota()),
             ),
         };
 
@@ -253,6 +277,8 @@ impl VmBuilder {
                 cmd,
                 env,
                 working_dir: Some(working_dir),
+                user,
+                stdio: self.stdio,
             },
             mounts: self.mounts,
             log_path: Some(self.log_path),
@@ -260,6 +286,14 @@ impl VmBuilder {
             state_dir: Some(self.state_dir),
         }
     }
+}
+
+/// Guest init runs commands as root by default.
+fn is_root_user(user: &str) -> bool {
+    matches!(
+        user,
+        "" | "0" | "root" | "0:0" | "root:root" | "root:0" | "0:root"
+    )
 }
 
 /// Generate a random MAC address with the QEMU/KVM prefix 52:54:00.
@@ -387,7 +421,7 @@ mod tests {
         assert_eq!(vm_config.name, "test-vm");
         assert_eq!(vm_config.vcpu, 1);
         assert_eq!(vm_config.memory_mb, 512);
-        assert_eq!(vm_config.network.mode, NetworkMode::Mycelium);
+        assert_eq!(vm_config.network.mode, NetworkMode::Tap);
     }
 
     #[test]
@@ -516,6 +550,24 @@ mod tests {
     }
 
     #[test]
+    fn a_given_working_dir_replaces_that_of_the_image() {
+        let image_config = ImageConfig {
+            cmd: vec![],
+            entrypoint: vec![],
+            env: vec![],
+            working_dir: "/app".to_string(),
+            user: String::new(),
+            labels: HashMap::new(),
+        };
+        let init = VmBuilder::new("id".to_string(), "vm".to_string())
+            .image_config(image_config)
+            .working_dir("/srv".to_string())
+            .build(&Config::default())
+            .init;
+        assert_eq!(init.working_dir, Some("/srv".to_string()));
+    }
+
+    #[test]
     fn test_vm_builder_working_dir_default() {
         let config = Config::default();
         let builder = VmBuilder::new("id".to_string(), "vm".to_string())
@@ -612,6 +664,7 @@ mod tests {
             mount_type: None,
             read_only: false,
             tag: None,
+            socket: None,
         };
 
         let builder = VmBuilder::new("id".to_string(), "vm".to_string())
@@ -640,5 +693,30 @@ mod tests {
 
         let vm_config = builder.build(&config);
         assert_eq!(vm_config.network.mycelium_peers, peers);
+    }
+
+    #[test]
+    fn the_command_runs_as_the_user_of_the_image_unless_overridden() {
+        let build = |image_user: &str, cli_user: Option<&str>| {
+            let image = serde_json::json!({ "config": { "User": image_user } });
+            let mut builder = VmBuilder::new("id".into(), "vm".into())
+                .image_config(ImageConfig::from_oci_config(&image).unwrap());
+            if let Some(user) = cli_user {
+                builder = builder.user(user.into());
+            }
+            let vm = builder.build(&Config::default());
+            let param = vm
+                .kernel
+                .cmdline
+                .split(' ')
+                .find_map(|p| p.strip_prefix("chvm.user=").map(str::to_string));
+            assert_eq!(param, vm.init.user);
+            param
+        };
+        assert_eq!(build("app:app", None).as_deref(), Some("app:app"));
+        assert_eq!(build("app", Some("1000")).as_deref(), Some("1000"));
+        assert_eq!(build("app", Some("root")), None);
+        assert_eq!(build("", None), None);
+        assert_eq!(build("0:0", None), None);
     }
 }

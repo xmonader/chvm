@@ -11,12 +11,17 @@
 //!   without it qemu warns and guesses, which is a security footgun, and
 //!   declaring the wrong format makes qemu-img refuse the backing file.
 //! - Backing paths are absolute so instance dirs can be moved around.
-//! - Resizing is grow-only; shrinking corrupts the guest filesystem.
+//! - Resizing is grow-only (the guest grows the filesystem to match); shrinking corrupts the guest filesystem.
 
+use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tracing::{info, warn};
+
+use super::publish::{publish_new, staging_path};
 
 /// Disk image format reported for overlays (cloud-hypervisor `image_type=`).
 pub const QCOW2_FORMAT: &str = "qcow2";
@@ -43,7 +48,7 @@ pub fn qemu_img() -> Option<PathBuf> {
 pub const BASE_FORMAT_RAW: &str = "raw";
 
 /// Argument vector for `qemu-img create` (pure, for testability).
-fn create_args(base: &Path, dest: &Path, backing_format: &str) -> Vec<String> {
+fn create_args(base: &Path, dest: &Path, backing_format: &str, size_bytes: u64) -> Vec<String> {
     vec![
         "create".to_string(),
         "-f".to_string(),
@@ -53,6 +58,7 @@ fn create_args(base: &Path, dest: &Path, backing_format: &str) -> Vec<String> {
         "-b".to_string(),
         base.to_string_lossy().into_owned(),
         dest.to_string_lossy().into_owned(),
+        size_bytes.to_string(),
     ]
 }
 
@@ -65,26 +71,61 @@ fn resize_args(disk: &Path, size_bytes: u64) -> Vec<String> {
     ]
 }
 
-/// Argument vector for `qemu-img info --output=json` (pure, for testability).
-fn info_args(disk: &Path) -> Vec<String> {
-    vec![
-        "info".to_string(),
-        "--output=json".to_string(),
-        disk.to_string_lossy().into_owned(),
-    ]
+/// The qcow2 header fields chvm needs, read directly so that inspecting disks
+/// works without qemu-img.
+#[derive(Debug, PartialEq, Eq)]
+struct Qcow2Header {
+    virtual_size: u64,
+    backing_file: Option<PathBuf>,
 }
 
-/// Subset of the `qemu-img info --output=json` payload we consume.
-#[derive(Debug, serde::Deserialize)]
-struct QemuImgInfo {
-    #[serde(rename = "virtual-size")]
-    virtual_size: Option<u64>,
-    #[serde(rename = "backing-filename")]
-    backing_filename: Option<String>,
+fn read_header(disk: &Path) -> anyhow::Result<Qcow2Header> {
+    let mut file = std::fs::File::open(disk)
+        .map_err(|e| anyhow::anyhow!("open disk {}: {e}", disk.display()))?;
+    parse_header(&mut file)
+        .map_err(|e| anyhow::anyhow!("{} is not a usable qcow2 disk: {e}", disk.display()))
 }
 
-fn parse_info(json: &str) -> anyhow::Result<QemuImgInfo> {
-    Ok(serde_json::from_str(json)?)
+/// Layout (big-endian): magic at 0, backing name offset at 8 and length at
+/// 16, virtual size at 24. The format limits the name to 1023 bytes.
+fn parse_header(disk: &mut (impl Read + Seek)) -> anyhow::Result<Qcow2Header> {
+    let mut header = [0u8; 32];
+    disk.read_exact(&mut header)?;
+    if &header[..4] != b"QFI\xfb" {
+        anyhow::bail!("bad magic");
+    }
+    let be64 = |at: usize| u64::from_be_bytes(header[at..at + 8].try_into().unwrap());
+    let name_offset = be64(8);
+    let name_len = u32::from_be_bytes(header[16..20].try_into().unwrap()) as usize;
+
+    let backing_file = if name_offset == 0 {
+        None
+    } else {
+        if name_len == 0 || name_len > 1023 {
+            anyhow::bail!("bad backing file name length {name_len}");
+        }
+        let mut name = vec![0u8; name_len];
+        disk.seek(SeekFrom::Start(name_offset))?;
+        disk.read_exact(&mut name)?;
+        Some(PathBuf::from(OsString::from_vec(name)))
+    };
+    Ok(Qcow2Header {
+        virtual_size: be64(24),
+        backing_file,
+    })
+}
+
+/// Size for a new disk on top of a `base_size` byte base: the requested size,
+/// or the base's own. The disk cannot be smaller than the filesystem in it.
+pub(super) fn new_disk_size(base_size: u64, requested: Option<u64>) -> anyhow::Result<u64> {
+    match requested {
+        Some(size) if size < base_size => anyhow::bail!(
+            "requested disk size {size} bytes is smaller than the image's base disk \
+             ({base_size} bytes); request at least {base_size} bytes"
+        ),
+        Some(size) => Ok(size),
+        None => Ok(base_size),
+    }
 }
 
 fn run(qemu_img: &Path, args: &[String], what: &str) -> anyhow::Result<()> {
@@ -98,26 +139,14 @@ fn run(qemu_img: &Path, args: &[String], what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn info(qemu_img: &Path, disk: &Path) -> anyhow::Result<QemuImgInfo> {
-    let output = Command::new(qemu_img).args(info_args(disk)).output()?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "qemu-img info failed for {}: {}",
-            disk.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    parse_info(&String::from_utf8_lossy(&output.stdout))
-}
-
 /// Create a qcow2 overlay at `dest` with `base` as its backing file.
 ///
 /// `backing_format` must match the base's actual format (`raw` for the ext4
 /// bases chvm builds — declaring the wrong format makes qemu-img refuse the
 /// backing file). The base path is canonicalized so the overlay records an
-/// absolute backing path that survives moves of the VM dir. When
-/// `size_bytes` is given and exceeds the overlay's virtual size, it is grown
-/// (grow-only).
+/// absolute backing path that survives moves of the VM dir. The virtual size
+/// is `size_bytes`, or the base's size; less than the base is an error.
+/// `dest` appears only once complete, and an existing one is never replaced.
 pub fn create_overlay(
     base: &Path,
     dest: &Path,
@@ -127,34 +156,37 @@ pub fn create_overlay(
     let qemu_img = qemu_img().ok_or_else(|| anyhow::anyhow!("qemu-img not found"))?;
     let base_abs = std::fs::canonicalize(base)
         .map_err(|e| anyhow::anyhow!("canonicalize base image {}: {e}", base.display()))?;
+    let base_size = if backing_format == QCOW2_FORMAT {
+        read_header(&base_abs)?.virtual_size
+    } else {
+        std::fs::metadata(&base_abs)?.len()
+    };
+    let size = new_disk_size(base_size, size_bytes)?;
 
-    run(
+    let staged = staging_path(dest);
+    if let Err(e) = run(
         &qemu_img,
-        &create_args(&base_abs, dest, backing_format),
+        &create_args(&base_abs, &staged, backing_format, size),
         "create",
-    )?;
+    ) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    publish_new(&staged, dest)?;
     info!(
         base = %base_abs.display(),
         dest = %dest.display(),
+        size,
         "Created qcow2 overlay disk"
     );
-
-    if let Some(size) = size_bytes {
-        resize_grow_only_with(&qemu_img, dest, size)?;
-    }
     Ok(())
 }
 
-/// Grow `disk` to `size_bytes` if that is larger than its current virtual
-/// size. A smaller request is logged and skipped (shrinking would corrupt
-/// the guest filesystem).
+/// Grow an existing `disk` to `size_bytes` if that is larger than its current
+/// virtual size. A smaller request is logged and skipped: the VM already owns
+/// a disk that is big enough, and shrinking would corrupt it.
 pub fn resize_grow_only(disk: &Path, size_bytes: u64) -> anyhow::Result<()> {
-    let qemu_img = qemu_img().ok_or_else(|| anyhow::anyhow!("qemu-img not found"))?;
-    resize_grow_only_with(&qemu_img, disk, size_bytes)
-}
-
-fn resize_grow_only_with(qemu_img: &Path, disk: &Path, size_bytes: u64) -> anyhow::Result<()> {
-    let current = info(qemu_img, disk)?.virtual_size.unwrap_or(0);
+    let current = read_header(disk)?.virtual_size;
     if size_bytes <= current {
         if size_bytes < current {
             warn!(
@@ -167,7 +199,8 @@ fn resize_grow_only_with(qemu_img: &Path, disk: &Path, size_bytes: u64) -> anyho
         return Ok(());
     }
 
-    run(qemu_img, &resize_args(disk, size_bytes), "resize")?;
+    let qemu_img = qemu_img().ok_or_else(|| anyhow::anyhow!("qemu-img not found"))?;
+    run(&qemu_img, &resize_args(disk, size_bytes), "resize")?;
     info!(
         disk = %disk.display(),
         size = size_bytes,
@@ -178,8 +211,7 @@ fn resize_grow_only_with(qemu_img: &Path, disk: &Path, size_bytes: u64) -> anyho
 
 /// Return the backing file recorded in `disk`, if any.
 pub fn backing_file(disk: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let qemu_img = qemu_img().ok_or_else(|| anyhow::anyhow!("qemu-img not found"))?;
-    Ok(info(&qemu_img, disk)?.backing_filename.map(PathBuf::from))
+    Ok(read_header(disk)?.backing_file)
 }
 
 #[cfg(test)]
@@ -194,6 +226,7 @@ mod tests {
             Path::new("/data/images/digest/rootfs.ext4.img"),
             Path::new("/data/vms/vm1/rootfs.qcow2"),
             BASE_FORMAT_RAW,
+            64 * MIB,
         );
         assert_eq!(
             args,
@@ -206,6 +239,7 @@ mod tests {
                 "-b",
                 "/data/images/digest/rootfs.ext4.img",
                 "/data/vms/vm1/rootfs.qcow2",
+                "67108864",
             ]
         );
     }
@@ -223,42 +257,46 @@ mod tests {
         );
     }
 
+    fn header(name_offset: u64, name: &[u8], size: u64) -> std::io::Cursor<Vec<u8>> {
+        let mut disk = b"QFI\xfb\0\0\0\x03".to_vec();
+        disk.extend(name_offset.to_be_bytes());
+        disk.extend((name.len() as u32).to_be_bytes());
+        disk.extend(16u32.to_be_bytes());
+        disk.extend(size.to_be_bytes());
+        disk.resize(name_offset.max(104) as usize, 0);
+        disk.extend(name);
+        std::io::Cursor::new(disk)
+    }
+
     #[test]
-    fn info_args_request_json_output() {
-        let args = info_args(Path::new("/data/vms/vm1/rootfs.qcow2"));
-        assert_eq!(
-            args,
-            vec!["info", "--output=json", "/data/vms/vm1/rootfs.qcow2"]
+    fn header_reports_size_and_backing_file() {
+        let parsed = parse_header(&mut header(512, b"/img/base", 128 * MIB)).unwrap();
+        assert_eq!(parsed.virtual_size, 128 * MIB);
+        assert_eq!(parsed.backing_file, Some(PathBuf::from("/img/base")));
+
+        let parsed = parse_header(&mut header(0, b"", 64 * MIB)).unwrap();
+        assert_eq!(parsed.backing_file, None);
+    }
+
+    #[test]
+    fn header_rejects_other_and_truncated_files() {
+        assert!(parse_header(&mut std::io::Cursor::new(vec![0u8; 4096])).is_err());
+        assert!(parse_header(&mut std::io::Cursor::new(b"QFI\xfb".to_vec())).is_err());
+        let mut cut = header(512, b"/img/base", MIB);
+        cut.get_mut().truncate(515);
+        assert!(parse_header(&mut cut).is_err());
+    }
+
+    #[test]
+    fn new_disk_size_never_goes_below_the_base() {
+        assert_eq!(new_disk_size(100, None).unwrap(), 100);
+        assert_eq!(new_disk_size(100, Some(100)).unwrap(), 100);
+        assert_eq!(new_disk_size(100, Some(250)).unwrap(), 250);
+        let err = new_disk_size(100, Some(99)).unwrap_err().to_string();
+        assert!(
+            err.contains("99 bytes") && err.contains("100 bytes"),
+            "{err}"
         );
-    }
-
-    #[test]
-    fn parse_info_reads_backing_file_and_virtual_size() {
-        let json = r#"{
-            "virtual-size": 134217728,
-            "filename": "/data/vms/vm1/rootfs.qcow2",
-            "format": "qcow2",
-            "backing-filename": "/data/images/digest/rootfs.ext4.img"
-        }"#;
-        let info = parse_info(json).unwrap();
-        assert_eq!(info.virtual_size, Some(128 * MIB));
-        assert_eq!(
-            info.backing_filename.as_deref(),
-            Some("/data/images/digest/rootfs.ext4.img")
-        );
-    }
-
-    #[test]
-    fn parse_info_without_backing_file() {
-        let json = r#"{"virtual-size": 67108864, "format": "qcow2"}"#;
-        let info = parse_info(json).unwrap();
-        assert_eq!(info.virtual_size, Some(64 * MIB));
-        assert_eq!(info.backing_filename, None);
-    }
-
-    #[test]
-    fn parse_info_rejects_malformed_json() {
-        assert!(parse_info("not json").is_err());
     }
 
     fn qemu_img_tests_enabled() -> Option<PathBuf> {
@@ -318,18 +356,24 @@ mod tests {
         assert_eq!(virtual_size(&overlay), 128 * MIB);
     }
 
-    /// Env-gated integration test: a resize smaller than the current virtual
-    /// size is skipped, never applied.
+    /// Env-gated integration test against the real qemu-img binary.
     #[test]
-    fn resize_never_shrinks() {
+    fn existing_overlay_is_grown_but_never_shrunk() {
         let Some(_qemu) = qemu_img_tests_enabled() else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let base = create_base(dir.path(), "base.qcow2", 64 * MIB);
+        let base = create_base(dir.path(), "base.img", 64 * MIB);
         let overlay = dir.path().join("rootfs.qcow2");
-        create_overlay(&base, &overlay, BASE_FORMAT_RAW, Some(32 * MIB)).unwrap();
 
+        assert!(create_overlay(&base, &overlay, BASE_FORMAT_RAW, Some(32 * MIB)).is_err());
+        assert!(!overlay.exists());
+
+        create_overlay(&base, &overlay, BASE_FORMAT_RAW, None).unwrap();
+        resize_grow_only(&overlay, 32 * MIB).unwrap();
         assert_eq!(virtual_size(&overlay), 64 * MIB);
+        resize_grow_only(&overlay, 96 * MIB).unwrap();
+        assert_eq!(virtual_size(&overlay), 96 * MIB);
+        assert_eq!(read_header(&overlay).unwrap().virtual_size, 96 * MIB);
     }
 }

@@ -1,5 +1,7 @@
 # Build artifacts
 /target/
+/target-*/
+/dist/
 
 # Editor/IDE
 .vscode/
@@ -16,8 +18,8 @@ Thumbs.db
 # Test artifacts
 tests/results/
 
-# Runtime data (user-specific)
-.chvm/
-
 # Local runtime binary injection dir
 /bin/
+
+# Claude Code (settings, worktrees)
+.claude/

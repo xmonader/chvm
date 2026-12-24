@@ -14,6 +14,18 @@ chvm [--verbose] <command>
 | `-h, --help`    | Print help                            |
 | `-V, --version` | Print version                         |
 
+Logs go to stderr and show only warnings and errors by default. `RUST_LOG` selects a different level.
+
+### Privileges
+
+| Who | Commands |
+| --- | -------- |
+| Any user | `version`, `login`, `logout`, `doctor` (without `--gc`) |
+| Root, or members of the `chvm` group | `list`, `logs`, `inspect`, `events`, `images` |
+| Root only | everything else, including `pull`, `exec`, `attach`, `console`, `stats`, `kernel`, `images rm` and `doctor --gc --dry-run` |
+
+Use `sudo` or `doas`. All users see the same VMs. `sudo chvm setup` creates the `chvm` group; add a user with `sudo usermod -aG chvm <user>`, who then has to log in again. See [what the group can see](security.md#the-chvm-group). The examples below leave out `sudo` for brevity.
+
 ---
 
 ### VM Name/ID Resolution
@@ -26,12 +38,14 @@ All commands that accept a `<CONTAINER>` argument resolve it in this order:
 
 If a prefix matches multiple VMs, you'll get an error listing the ambiguous matches.
 
+Names have up to 63 letters, digits, `_`, `.` and `-`, start with a letter or digit, and must not be a prefix of an existing VM's ID.
+
 ### Shell Completions
 
-Tab completion for commands, flags, and VM names/IDs is installed automatically by `make install`. To activate in your current session:
+Tab completion for commands, flags, and VM names/IDs is installed by `make install`. Names and IDs of VMs are completed only for root and members of the `chvm` group, also after `sudo`. To activate in your current session:
 
 ```bash
-source ~/.local/share/bash-completion/completions/chvm
+source <(COMPLETE=bash chvm)
 ```
 
 For zsh or fish, generate completions manually:
@@ -65,11 +79,13 @@ Registry selection is automatic based on the image reference format:
 - `alpine:latest` -- defaults to `docker.io/library/alpine:latest`
 - `myuser/myimage` -- defaults to `docker.io/myuser/myimage:latest`
 - `ghcr.io/user/repo:v1` -- uses GitHub Container Registry as-is
-- References containing a `.` in the hostname part are treated as custom registries
+- `localhost/image`, `localhost:5000/image` -- the first component is a registry if it is `localhost` or contains a `.` or `:`
 
 Credentials are resolved from `~/.docker/config.json` (see `chvm login`). If no credentials are found, anonymous access is used.
 
-Images are cached in `~/.chvm/images/`. Re-pulling a cached image is a no-op.
+Images are cached in `/var/lib/chvm/images/`. `chvm pull` always asks the registry for the current image and downloads only layers that are not cached yet; `run` and `create` use a cached image without asking.
+
+The manifest, the config and every layer are verified against their sha256 or sha512 digests. Only `linux/amd64` images are supported. If the registry does not have the image or denies access, chvm looks for it in the local Docker or Podman.
 
 ---
 
@@ -81,25 +97,46 @@ Create and start a VM in one step.
 chvm run [OPTIONS] <IMAGE> [CMD...]
 ```
 
+All options of chvm must come **before** the image. Everything after the image is the guest's command, including its flags: `chvm run --rm alpine:latest ls -la /`. A command replaces both the entrypoint and the default command of the image.
+
 | Option                               | Default        | Description                                          |
 | ------------------------------------ | -------------- | ---------------------------------------------------- |
 | `--name <NAME>`                      | auto-generated | VM name                                              |
-| `--cpus <N>`                         | 1              | Number of vCPUs                                      |
-| `--memory <N>`                       | 512            | Memory in MB                                         |
-| `--storage <TYPE>`                   | block          | Storage backend: `block` or `virtiofs`               |
+| `--cpus <N>`                         | 1              | Number of vCPUs, at most the CPUs of the host        |
+| `--memory <SIZE>`                    | 512            | Memory in MB, or with a suffix: `512m`, `1g`         |
+| `--storage <TYPE>`                   | virtiofs       | Storage backend: `block` or `virtiofs`               |
+| `--disk-size <SIZE>`                 |                | Root disk size, `block` only (`2G`, `1536M`)         |
+| `--storage-quota <SIZE>`             |                | Limit on what the guest can write to its root filesystem, `virtiofs` only |
 | `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, or `none`           |
 | `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable) |
-| `-e, --env <KEY=VALUE>`              |                | Environment variable (repeatable)                    |
+| `-e, --env <NAME[=VALUE]>`           |                | Environment variable (repeatable), see [below](#environment-of-the-command) |
+| `-u, --user <USER[:GROUP]>`          | image's user   | User to run the command as, by name or ID            |
+| `-w, --workdir <DIR>`                | image's        | Directory to run the command in; must exist in the guest |
 | `-v, --volume <HOST:GUEST[:ro]>`     |                | Volume mount (repeatable)                            |
 | `--kernel <PATH>`                    |                | Custom kernel path                                   |
 | `-d, --detach`                       | false          | Run in background                                    |
+| `-i, --interactive`                  | false          | Pass stdin to the command                            |
+| `-t, --tty`                          | false          | Run the command in a terminal                        |
+| `--show-boot`                        | false          | Also print the messages of the guest's kernel and init, on stderr; not with `-d` |
 | `--rm`                               | false          | Remove VM when it exits                              |
-| `--rootfs <DIR>`                     |                | Use local rootfs directory instead of image          |
-| `--mycelium-peers <ADDR>`            |                | Mycelium peer addresses (repeatable)                 |
+| `--rootfs <DIR>`                     |                | Use local rootfs directory; `<IMAGE>` is still required, but ignored |
+| `--mycelium-peers <ADDR>`            | from config    | Mycelium peer addresses (repeatable), only with `--network mycelium` |
+
+`--memory` must have room for the guest's kernel: at least 45 MB for the custom kernel, and about 82 MB for one extracted from an Ubuntu host. Less is refused with the exact minimum. The workload needs memory on top of that.
+
+Suffixes of sizes are `k`, `m`, `g` and `t`, in upper or lower case, for powers of 1024. Without one, `--memory` is in MB, and `--disk-size` and `--storage-quota` are in bytes.
+
+Defaults for `--cpus`, `--memory`, `--storage`, `--disk-size`, `--storage-quota`, `--network` and `--kernel` can be set in [config.json](#configjson). The command, environment and settings are passed on the kernel command line, which is limited to 2047 bytes; a VM that exceeds it is refused.
 
 ```bash
 # Foreground (blocks until exit)
 chvm run --rm alpine:latest echo "hello world"
+
+# Interactive shell
+chvm run --rm -it alpine:latest sh
+
+# In a pipe
+tar c src | chvm run --rm -i alpine:latest sh -c 'tar x && ls -R' > listing
 
 # Detached
 chvm run -d --name myvm alpine:latest sleep 3600
@@ -115,6 +152,55 @@ chvm run -d \
   alpine:latest /app/server
 ```
 
+With `-d`, `chvm run` prints only the VM ID, once the VM runs.
+
+#### Environment of the Command
+
+`-e NAME=VALUE` sets a variable. `-e NAME` passes on the value it has in chvm's own environment, and does nothing if it is not set there. Values set with `-e` override those of the image.
+
+`sudo` and `doas` remove most variables before chvm sees them, so with `-e NAME` keep the variable explicitly:
+
+```bash
+export API_URL=http://192.168.200.1:9000
+sudo --preserve-env=API_URL chvm run --rm -e API_URL alpine:latest env
+```
+
+This does not make a value secret, see [Known limitations](security.md#known-limitations).
+
+#### Input and Output
+
+In the foreground, `chvm run` writes exactly what the command writes, stdout to stdout and stderr to stderr. Messages of chvm go to stderr. The messages of the guest's kernel and init are shown, on stderr, with `--show-boot` or if the VM or guest init fails.
+
+| Options | stdin of the command | stdout and stderr | `Ctrl+C` |
+| ------- | -------------------- | ----------------- | -------- |
+| none    | Empty                | Separate          | Stops the VM gracefully, the second one forces it |
+| `-i`    | stdin of chvm, up to its end | Separate  | As above |
+| `-it`   | Your terminal        | One terminal      | Goes to the command |
+
+- `-t` needs a terminal on stdin, unless you also use `-d`. For piped input use `-i` alone.
+- With `-it`, `Ctrl+P, Ctrl+Q` leaves the VM running in the background, and so does closing the terminal. You cannot connect to the command again, but `chvm exec -it` opens a shell and `chvm logs` shows its output.
+- Without `-i`, a shell has nothing to read and ends at once. `chvm run -d alpine:latest` therefore stops right away; `-dit` keeps its shell running.
+- Without `-t`, output goes to a pipe. Many programs then write it in blocks, so it appears late; Python for example needs `-u` or `PYTHONUNBUFFERED=1`.
+- If the reader of the output goes away, as in `chvm run alpine:latest yes | head -1`, the VM is stopped and the exit code is 141.
+- If chvm itself is killed, the VM keeps running, and its output is in the logs. With `-i` its input ends.
+- SIGTERM to chvm stops the VM like `Ctrl+C`.
+
+#### Exit Codes
+
+A foreground `chvm run` exits with the code of the guest's command. Other codes:
+
+| Code | Meaning |
+| ---- | ------- |
+| 125  | chvm, the VM or the guest init failed, for example because the image or `--user` does not exist |
+| 126  | The command cannot be executed |
+| 127  | The command was not found |
+| 128+n | The command was killed by signal n |
+| 137  | The VM was killed before the command reported a code |
+
+With `-d`, `chvm run` exits with 0 as soon as the VM runs. How the command ends is shown by `chvm list --all`. The exception is a command that does not exist in the image: `chvm run -d` then exits with 127 and leaves no VM. This is not checked if the VM has volumes, which may contain the command.
+
+A VM that fails to start is removed, with or without `--rm`, and the end of its logs is printed. If the command cannot be started, the reason is on stderr.
+
 ---
 
 ### chvm create
@@ -125,7 +211,7 @@ Create a VM without starting it.
 chvm create [OPTIONS] <IMAGE> [CMD...]
 ```
 
-Takes the same options as `chvm run` except `-d` and `--rm`. The VM is created in `Created` state and can be started later with `chvm start`.
+Takes the same options as `chvm run` except `-d`, `--rm` and `--show-boot`. Prints only the ID of the VM, which is created in `Created` state and can be started later with `chvm start`.
 
 ```bash
 chvm create --name worker alpine:latest /usr/bin/worker
@@ -136,43 +222,50 @@ chvm start worker
 
 ### chvm start
 
-Start a created or stopped VM.
+Start created, stopped or failed VMs.
 
 ```
-chvm start <CONTAINER>
+chvm start <CONTAINER>...
 ```
 
 `<CONTAINER>` can be the VM name, full ID, or a unique ID prefix.
+
+`start`, `stop` and `rm` accept several VMs and handle them one after the other. They print each one that is done, go on after a failure, and exit with 1 if there was any.
 
 ---
 
 ### chvm stop
 
-Stop a running VM.
+Stop running VMs.
 
 ```
-chvm stop <CONTAINER>
+chvm stop [-t SECONDS] <CONTAINER>...
 ```
 
-Sends a graceful shutdown request via the Cloud Hypervisor API. If the VM doesn't stop within 30 seconds, it is force-killed.
+| Option                 | Default | Description                                                   |
+| ---------------------- | ------- | ------------------------------------------------------------- |
+| `-t, --time <SECONDS>` | 20      | How long each guest may take to shut down; `0` forces it at once |
+
+The guest is asked to shut down: the command gets SIGTERM (also SIGHUP if it has a terminal and ignores SIGTERM, as an interactive shell does), and SIGKILL if it is still running after three quarters of `--time` (or 5 seconds before its end, if that is later). The rest of the time is for ending other processes, syncing the filesystems and powering off. If the VM is still running 2 seconds after `--time`, or the guest does not answer, the hypervisor is shut down, which is like cutting the power.
 
 ---
 
 ### chvm rm
 
-Remove a VM.
+Remove VMs.
 
 ```
-chvm rm [-f] <CONTAINER>
+chvm rm [-f] <CONTAINER>...
 ```
 
 | Option        | Description                          |
 | ------------- | ------------------------------------ |
-| `-f, --force` | Remove even if running (stops first) |
+| `-f, --force` | Remove even if running, without a graceful shutdown |
 
 ```bash
 chvm rm myvm           # Remove stopped VM
 chvm rm -f myvm        # Force remove running VM
+chvm rm web db         # Remove several
 ```
 
 ---
@@ -187,8 +280,10 @@ chvm exec [OPTIONS] <CONTAINER> <CMD...>
 
 | Option                  | Description                           |
 | ----------------------- | ------------------------------------- |
-| `-e, --env <KEY=VALUE>` | Set environment variable (repeatable) |
+| `-e, --env <NAME[=VALUE]>` | Set environment variable (repeatable). Without a value, pass on [that of chvm](#environment-of-the-command) |
 | `-w, --workdir <DIR>`   | Set working directory                 |
+| `-i, --interactive`     | Pass stdin to the command             |
+| `-t, --tty`             | Run the command in a terminal         |
 
 ```bash
 chvm exec myvm echo hello
@@ -196,9 +291,15 @@ chvm exec myvm ls -la /
 chvm exec myvm ping -c 4 8.8.8.8
 chvm exec -e DB=prod myvm env
 chvm exec -w /tmp myvm pwd
+chvm exec -it myvm sh
+chvm exec -i myvm sh -c 'cat > /tmp/file' < file
 ```
 
-Options like `-e` and `-w` must come before the container name. Everything after the container name is the command. A `--` separator before the command is optional.
+Options like `-e` and `-i` must come before the container name. Everything after the container name is the command. A `--` separator before the command is optional.
+
+The command runs as root, whatever `--user` the VM has. Without `-i` its stdin is empty. `-t` needs a terminal on stdin; every key then goes to the command, so end a shell with `exit`. `chvm exec` returns the command's exit code, 126 if it cannot be executed or 127 if it is not found. If you interrupt it, the command in the guest is ended too.
+
+Right after a start, `exec` and `attach` wait up to 15 seconds for the guest to be ready.
 
 ---
 
@@ -210,13 +311,12 @@ Attach an interactive shell to a running VM.
 chvm attach <CONTAINER>
 ```
 
-Opens a PTY-based shell session. The shell is determined by what's available in the guest (`bash`, `ash`, or `sh`). Detach with `Ctrl+P, Ctrl+Q` (leaves the VM running), or type `exit` to end the shell.
+Like `chvm exec -it`, but takes the first shell the guest has of `bash`, `ash` and `sh`, and `Ctrl+P, Ctrl+Q` ends the session. It is a new shell, not a connection to the command of the VM. It returns the exit code of the shell, and needs a terminal on stdin.
 
 ```bash
 chvm attach myvm
 # You're now inside the VM
-# Ctrl+P, Ctrl+Q to detach (VM keeps running)
-# Type 'exit' to end the shell
+# Ctrl+P, Ctrl+Q or 'exit' to leave (VM keeps running)
 ```
 
 ---
@@ -231,7 +331,7 @@ chvm console <CONTAINER>
 
 Attaches your terminal to the VM's serial port (ttyS0). The kernel is booted with `console=ttyS0 console=hvc0`, so kernel messages and early panics appear here even when guest init or the vsock path (used by `exec`/`attach`) is broken, and chvm-init keeps a rescue `/bin/sh` running on the serial port.
 
-Detach with `Ctrl+Q` (minicom-style; the VM keeps running). The console also exits by itself when the VM shuts down.
+Detach with `Ctrl+Q` (minicom-style; the VM keeps running). The console also exits by itself when the VM shuts down. Only one `chvm console` can be connected to a VM at a time.
 
 ```bash
 chvm console myvm
@@ -240,7 +340,7 @@ chvm console myvm
 # Ctrl-Q to detach
 ```
 
-Use this as the first diagnostic step when a VM won't boot, when `chvm attach` can't connect, or when `chvm logs` stops early — everything the kernel printed before init died is visible here. Normal `chvm logs` output is unaffected: guest init stdio still goes to `console.log` via the virtio console (hvc0).
+Use this as the first diagnostic step when a VM won't boot, when `chvm attach` can't connect, or when `chvm logs --boot` stops early — everything the kernel printed before init died is visible here.
 
 ---
 
@@ -249,37 +349,46 @@ Use this as the first diagnostic step when a VM won't boot, when `chvm attach` c
 List VMs.
 
 ```
-chvm list [-a]
+chvm list [-a] [-q]
 ```
 
 Aliases: `chvm ps`, `chvm ls`
 
-| Option      | Description                          |
-| ----------- | ------------------------------------ |
-| `-a, --all` | Show all VMs (default: running only) |
+| Option        | Description                          |
+| ------------- | ------------------------------------ |
+| `-a, --all`   | Show all VMs (default: running only) |
+| `-q, --quiet` | Print only the IDs                   |
+
+A VM that ended by itself or was stopped is `stopped`, followed by the exit code of its command, if it reported one: `stopped (3)`. A VM that crashed or could not start is `failed`. `PORTS` shows the published ports of running VMs, as `HOST->GUEST/PROTOCOL`.
 
 ```bash
 chvm list              # Running VMs only
 chvm list --all        # All VMs including stopped
 chvm ps                # Alias
 chvm ls -a             # Alias with --all
+chvm rm -f $(chvm list -aq)   # Remove all VMs
 ```
 
 ---
 
 ### chvm logs
 
-Show VM console output.
+Show the output of a VM's command.
 
 ```
-chvm logs [-f] <CONTAINER>
+chvm logs [-f] [--boot] <CONTAINER>
 ```
 
 | Option         | Description       |
 | -------------- | ----------------- |
-| `-f, --follow` | Follow log output |
+| `-f, --follow` | Print new output until the VM stops |
+| `--boot`       | Show the messages of the guest's kernel and init instead |
 
-Shows the serial console log from the guest kernel and init process.
+Shows the output since the last start of the VM, stdout on stdout and stderr on stderr. To see only errors, use `chvm logs myvm 2>&1 >/dev/null`. A command with a terminal (`-t`) has only stdout. The output of `chvm exec` and `chvm attach` is not logged.
+
+`-f` ends when the VM stops or is removed; it does not go on with the next start.
+
+Both kinds of output are in `console.log` in the VM's directory, which grows as long as the VM runs. The log of the run before is kept as `console.log.1`. The file marks what the command wrote with control characters, so read it with `chvm logs`.
 
 ---
 
@@ -291,42 +400,93 @@ Show detailed VM information as JSON.
 chvm inspect <CONTAINER> [--check-mycelium-health]
 ```
 
-Returns the full `RuntimeState` including VM config, network state, storage state, timestamps, and process IDs. For VMs using mycelium networking, the `network_state.mycelium_ip` field contains the VM's globally-unique IPv6 address.
+Returns the full `RuntimeState` including VM config, network state, storage state, timestamps, and process IDs. It contains the values of environment variables. Members of the `chvm` group get a summary without secrets, with `vm_config.init.program` and `vm_config.init.env_names` instead of `cmd` and `env`; `--check-mycelium-health` has no effect for them.
 
-Use `--check-mycelium-health` to probe the guest and update the `mycelium_health` status before displaying. Without this flag, inspect returns instantly using the last known state.
+For VMs using mycelium networking, `--check-mycelium-health` asks the guest for its address and health, and updates `network_state.mycelium_ip` and `network_state.mycelium_health` before displaying. Without this flag, inspect returns instantly using the last known state; `mycelium_ip` is `null` until the first check.
 
 ```bash
 # Show full state
 chvm inspect myvm
 
-# Extract just the mycelium IP
-chvm inspect myvm | jq '.network_state.mycelium_ip'
-
 # Include a live mycelium health check
 chvm inspect myvm --check-mycelium-health
+
+# Extract just the mycelium IP
+chvm inspect myvm --check-mycelium-health | jq -r '.network_state.mycelium_ip'
+```
+
+---
+
+### chvm stats
+
+Show resource usage of a running VM: CPU, memory, network and block I/O.
+
+```
+chvm stats [--json] <CONTAINER>
+```
+
+CPU and memory are those of the VM's hypervisor process, measured over half a second. 100% CPU is one CPU of the host, so a VM with 2 vCPUs can use 200%. The memory is what the VM really takes on the host, including the page cache of the guest, which rarely gives back what it has used once. For the view from inside, run `chvm exec <CONTAINER> free -m`. The `virtiofsd` processes of the VM are not included.
+
+`--json` prints the same as `cpu_percent`, `cpu_seconds`, `memory_used_bytes` and `counters`.
+
+Needs root, because it asks the hypervisor.
+
+---
+
+### chvm events
+
+Show the state transitions of a VM with their times (UTC) and reasons. The last 32 are kept.
+
+```
+chvm events <CONTAINER>
 ```
 
 ---
 
 ### chvm images
 
-List cached OCI images.
+List or remove cached OCI images.
 
 ```
 chvm images
+chvm images rm <IMAGE>
+chvm rmi <IMAGE>
 ```
 
-Shows reference, digest, size, and pull date for all cached images.
+`chvm images` shows reference, digest, size, and pull date for all cached images. `chvm rmi` is short for `chvm images rm`; both accept a reference or a digest and refuse to remove an image that a VM uses.
+
+---
+
+### chvm login
+
+Log in to a container registry.
+
+```
+chvm login [-u USERNAME] [-p PASSWORD | --password-stdin] [SERVER]
+chvm logout [SERVER]
+```
+
+`SERVER` defaults to `docker.io`. What is not given is asked for. Prefer `--password-stdin` in scripts: a password in `-p` is visible in the process list.
+
+```bash
+echo "$TOKEN" | chvm login -u myuser --password-stdin ghcr.io
+```
+
+Credentials are stored base64-encoded, **not encrypted**, in `~/.docker/config.json`, readable only by you. Docker's credential helpers (`credsStore`, `credHelpers`) are left alone but not used.
 
 ---
 
 ### chvm prune
 
-Remove all stopped VMs.
+Remove all stopped and failed VMs.
 
 ```
-chvm prune
+chvm prune [-y]
 ```
+
+| Option      | Description                                                           |
+| ----------- | --------------------------------------------------------------------- |
+| `-y, --yes` | Skip the confirmation prompt, which is only shown on a terminal anyway |
 
 ---
 
@@ -335,7 +495,7 @@ chvm prune
 Check system requirements and optionally clean up leaked resources.
 
 ```
-chvm doctor [--gc]
+chvm doctor [--gc [--dry-run]]
 ```
 
 Checks for:
@@ -344,24 +504,30 @@ Checks for:
 - virtiofsd binary
 - Kernel availability
 - mkfs.ext4
-- iptables
+- iptables, ebtables and settings that affect guest networking
 - ip (iproute2)
 - /dev/kvm access
 - Data directory
+
+Exits with 1 if a required check fails.
 
 **Garbage collection (`--gc`):**
 
 When passed `--gc`, doctor also cleans up leaked host resources left behind by crashed or killed VM processes:
 
-- Detects VMs marked as Running whose process has died, tears down their network interfaces and storage, and marks them as Stopped
-- Removes orphaned TAP devices (`tap-*`) not belonging to any running VM
-- Removes orphaned iptables NAT rules referencing the chvm subnet (`192.168.200.0/24`) not belonging to any running VM
+- Marks VMs recorded as running whose process has died as Failed (or Stopped, if their command had finished), and releases their network and storage
+- Removes TAP devices and firewall rules recorded for, or tagged with the ID of, VMs that are not running
+- Kills `virtiofsd` processes of VMs that are not running
+- Gives the data directory back to the user who called `sudo`/`doas`
+
+VMs that another chvm is working on are skipped, and so are rules of VMs it does not know, which may belong to another `CHVM_HOME`. `--dry-run` prints what would be removed and changes nothing.
 
 ```bash
+sudo chvm doctor --gc --dry-run
 sudo chvm doctor --gc
 ```
 
-> **Note:** The `--gc` flag requires root privileges since it modifies network interfaces and iptables rules.
+> **Note:** The `--gc` flag requires root privileges, also with `--dry-run`.
 
 ---
 
@@ -375,8 +541,11 @@ chvm setup [COMPONENT]
 
 Components: `all` (default), `kernel`, `network`
 
-- `kernel`: Extracts the host kernel and sets it as default
-- `network`: Creates the chvm0 bridge and enables NAT
+- `all`: Creates the `chvm` group and the data directory, gives the group access to it, extracts the host kernel, and sets a default kernel if there is none
+- `kernel`: Only extracts the host kernel; choose the default with `chvm kernel set-default`
+- `network`: Nothing to do; the bridge and the firewall rules are created when the first VM starts
+
+It can be repeated at any time.
 
 ---
 
@@ -390,7 +559,7 @@ chvm kernel <SUBCOMMAND>
 
 | Subcommand           | Description                                            |
 | -------------------- | ------------------------------------------------------ |
-| `list`               | List available kernels in `~/.chvm/kernels/`           |
+| `list`               | List available kernels in `/var/lib/chvm/kernels/`           |
 | `set-default <NAME>` | Set the default kernel (creates vmlinux symlink)       |
 | `extract-host`       | Extract vmlinux from the running host kernel           |
 | `check [PATH]`       | Check kernel capabilities (vsock, virtiofs, IPv6, TUN) |
@@ -420,7 +589,7 @@ Displays chvm version and the detected Cloud Hypervisor version.
 
 ### TAP Networking (Default)
 
-chvm creates a Linux bridge (`chvm0`) with subnet `192.168.200.0/24`. Each VM gets a TAP device attached to this bridge and is dynamically assigned the first unused IP in the range `192.168.200.2-254` (scanning existing bridge devices to avoid collisions).
+chvm creates a Linux bridge (`chvm0`) with subnet `192.168.200.0/24`. Each VM gets a TAP device attached to this bridge and the first address in the range `192.168.200.2-254` that no active VM has. A VM may get another address on its next start.
 
 ```
 Host (192.168.200.1)
@@ -432,9 +601,13 @@ Host (192.168.200.1)
        +-- tap-<vm2> --- VM2 (192.168.200.3)
 ```
 
-NAT masquerading is configured so VMs can access the internet through the host's default route. DNS is configured as 8.8.8.8 / 8.8.4.4 / 1.1.1.1 inside the guest.
+NAT masquerading is configured so VMs can access the internet through the host's default route. The guest uses the host's DNS servers, or 8.8.8.8, 8.8.4.4 and 1.1.1.1 if the host has none that a guest can reach.
 
-If no static IP is passed via the kernel cmdline, the guest init falls back to DHCP, trying `dhclient` and `udhcpc` in order.
+VMs cannot connect to each other directly, and ports that are not published are not reachable from other machines. The host itself can reach a VM at its address, and VMs can reach services that listen on the host. See the [firewall rules](security.md#network-isolation).
+
+Starting fails if the host already has a route that overlaps `192.168.200.0/24`.
+
+If no static IP is passed via the kernel cmdline, the guest init falls back to DHCP.
 
 ### Port Forwarding
 
@@ -447,24 +620,32 @@ chvm run -d --name web -p 8080:80 -p 8443:443 alpine:latest sleep 3600
 chvm run -d --name dns -p 5353:53/udp alpine:latest sleep 3600
 ```
 
-This creates iptables DNAT rules that forward traffic from the host port to the VM's assigned IP and guest port. Both external and localhost access are supported. Rules are automatically cleaned up when the VM is stopped or removed.
+This creates iptables DNAT rules that forward traffic from the host port to the VM's assigned IP and guest port. The port is reachable from other machines, from the host (including `127.0.0.1`, but not IPv6 `::1`), and from other VMs through the host's address. Rules are automatically cleaned up when the VM is stopped or removed.
+
+A VM does not start if a host port is taken, by another active VM or by any program that listens on it, because the rules would take over its traffic. It does not matter which IPv4 address the program listens on, except that addresses in `127.0.0.0/8` other than `127.0.0.1` are left alone: the resolver on `127.0.0.53:53` does not get in the way of `-p 53:53/udp`. A program that listens only on IPv6 does not either.
+
+While the VM runs, its `cloud-hypervisor` process holds the port, so a program that wants to listen on it later fails with "Address already in use". This is not possible if something like that resolver or an outgoing connection uses the same port number; then a program started later gets no traffic on the published port.
+
+> **Docker hosts:** if `net.bridge.bridge-nf-call-iptables` is 1, as Docker usually sets it, VMs cannot reach each other's published ports. Access from the host and from other machines is not affected. `chvm doctor` reports this.
 
 ### Mycelium Networking
 
-[Mycelium](https://github.com/threefoldtech/mycelium) provides a peer-to-peer IPv6 overlay network. Each VM gets a globally-unique IPv6 address derived from a generated key pair.
+[Mycelium](https://github.com/threefoldtech/mycelium) provides a peer-to-peer IPv6 overlay network. Each VM gets a globally-unique IPv6 address derived from a generated key pair. It is only used with `--network mycelium`, or if the config makes it the default.
+
+> **Note:** With the default public peers, every service that listens on the VM's mycelium address can be reached by anyone on that network. chvm does not filter it.
 
 #### Setup
 
 Download the mycelium binary (one-time step):
 
 ```bash
-mkdir -p ~/.chvm/bin
+sudo install -d -m 755 /usr/local/lib/chvm
 curl -sL https://github.com/threefoldtech/mycelium/releases/download/v0.7.3/mycelium-x86_64-unknown-linux-musl.tar.gz \
-  | tar xz -C ~/.chvm/bin/
-chmod +x ~/.chvm/bin/mycelium
+  | sudo tar xz --no-same-owner -C /usr/local/lib/chvm
+sudo chmod 755 /usr/local/lib/chvm/mycelium
 ```
 
-The mycelium binary is automatically injected into the guest rootfs when `--network mycelium` is used. It is searched in: `./bin/mycelium`, `/usr/local/bin/mycelium`, `/usr/bin/mycelium`, and `~/.chvm/bin/mycelium`.
+The mycelium binary is automatically injected into the guest rootfs when `--network mycelium` is used. See [Helper Binaries](#helper-binaries) for where it is searched.
 
 #### Running
 
@@ -479,18 +660,10 @@ After boot, the guest will have both a TAP interface (`eth0`) for local/internet
 
 #### Inspecting the Mycelium Address
 
-The VM's mycelium IPv6 address is automatically probed after boot and stored in the VM state:
+Mycelium starts next to the guest's command and needs a moment to get its address. Ask for it, and for the health of the mycelium process, with:
 
 ```bash
-chvm inspect myc1 | jq '.network_state.mycelium_ip'
-# "5d7:bb4e:d6e5:1e5a:2056:279a:5190:1c62"
-```
-
-To also check the live health status of the mycelium process:
-
-```bash
-chvm inspect myc1 --check-mycelium-health | jq '.network_state.mycelium_health'
-# "healthy"
+chvm inspect myc1 --check-mycelium-health | jq '.network_state | {mycelium_ip, mycelium_health}'
 ```
 
 You can also query it from inside the guest:
@@ -516,7 +689,7 @@ chvm run -d --name myc2 --network mycelium \
   alpine:latest sleep 3600
 
 # Get myc2's address
-MYC2_IP=$(chvm inspect myc2 | jq -r '.network_state.mycelium_ip')
+MYC2_IP=$(chvm inspect myc2 --check-mycelium-health | jq -r '.network_state.mycelium_ip')
 
 # Ping from myc1 to myc2
 chvm exec myc1 ping -6 -c 4 "$MYC2_IP"
@@ -534,16 +707,7 @@ Disables all network configuration. The VM has no external connectivity but vsoc
 
 ## Storage
 
-### Block Device (Default)
-
-The default `block` backend creates a sparse ext4 image from the OCI rootfs:
-
-1. Calculates required size (1.5x rootfs + overhead, minimum 256MB)
-2. Creates sparse file and formats with mkfs.ext4
-3. Copies rootfs contents, injects chvm-init and kernel modules
-4. Cloud Hypervisor presents it as a virtio-block device (`/dev/vda`)
-
-### VirtioFS Backend
+### VirtioFS Backend (Default)
 
 The `virtiofs` backend uses virtiofsd to share the rootfs:
 
@@ -551,23 +715,29 @@ The `virtiofs` backend uses virtiofsd to share the rootfs:
 chvm run -d --storage virtiofs --name myvm alpine:latest sleep 3600
 ```
 
-Creates an overlay filesystem (to allow writes without modifying the cached rootfs), injects `chvm-init` into the overlay, and launches virtiofsd. The kernel boots with `root=rootfs rootfstype=virtiofs` and mounts the virtiofs share directly as the root filesystem.
+Creates an overlay filesystem on the host, so that writes do not modify the cached rootfs, and launches virtiofsd on it. The kernel boots with `root=rootfs rootfstype=virtiofs` and mounts the virtiofs share directly as the root filesystem.
+
+What the guest writes takes space on the host without a limit, unless `--storage-quota` sets one. The quota is a filesystem image of that size, which keeps its data across restarts.
 
 **Requirements:**
 
 - `virtiofsd` installed (typically at `/usr/libexec/virtiofsd` or `/usr/lib/qemu/virtiofsd` — check with `chvm doctor`)
 - A kernel with `CONFIG_FUSE_FS=y` and `CONFIG_VIRTIO_FS=y`
 
-The custom kernel built by `scripts/build-kernel.sh` (`vmlinux-chvm-6.6.70`) has both drivers compiled in and works out of the box. The host-extracted kernel (`vmlinux-host`) typically lacks virtiofs support and will kernel panic when used with `--storage virtiofs`. If you need virtiofs, use the custom kernel:
+The custom kernel built by `scripts/build-kernel.sh` has both drivers compiled in. The host-extracted kernel (`vmlinux-host`) typically has not. If a requirement is missing, chvm warns and uses the block backend; with an explicit `--storage virtiofs`, it fails instead.
+
+### Block Device
+
+The `block` backend boots from an ext4 disk (`/dev/vda`):
+
+1. Once per image, a base disk is built from the rootfs with `chvm-init` and the kernel modules in it. It is never changed afterwards.
+2. Each VM gets a qcow2 overlay on that base, which is instant and holds only what the VM writes. Without `qemu-img`, it gets a full copy.
 
 ```bash
-# Build and set the custom kernel as default
-bash scripts/build-kernel.sh
-chvm kernel set-default vmlinux-chvm-6.6.70
-
-# Now virtiofs works
-chvm run --rm --storage virtiofs alpine:latest echo hello
+chvm run -d --storage block --disk-size 4G --name myvm alpine:latest sleep 3600
 ```
+
+The base has room for 1.5 times the image's content and is at least 512MB. `--disk-size` makes the VM's disk bigger; the guest grows the filesystem at boot. A size below the base is an error.
 
 ### Volume Mounts
 
@@ -578,7 +748,9 @@ chvm run -d -v /host/path:/guest/path alpine:latest sleep 3600
 chvm run -d -v /data:/mnt/data:ro alpine:latest sleep 3600    # read-only
 ```
 
-Each volume mount runs its own virtiofsd instance. The guest init mounts them at the specified paths using virtiofs.
+The host path must be an existing directory, and the guest path must be absolute. Each volume mount runs its own virtiofsd instance on the host directory itself: **what the guest writes changes the files on the host**, and it writes as root. The guest init mounts the volumes at the specified paths using virtiofs.
+
+`:ro` is enforced on the host, by virtiofsd's `--readonly` option. If the installed virtiofsd does not have it (1.10.0 does not), read-only volumes are refused. A volume that cannot be set up makes the start fail.
 
 ---
 
@@ -586,39 +758,67 @@ Each volume mount runs its own virtiofsd instance. The guest init mounts them at
 
 ### Data Directory
 
-Default: `~/.chvm/`
+Default: `/var/lib/chvm`, for every user.
 
-Override with `CHVM_HOME` environment variable. When running under `sudo`/`doas`, chvm resolves the original user's home directory via `SUDO_USER` or `DOAS_USER`.
+Override with the `CHVM_HOME` environment variable. The directory, and those above it, must not be writable by users other than root and the one calling `sudo`/`doas`; see [Security](security.md#data-directory). VMs in different data directories do not know of each other, but share the network.
 
 ### config.json
 
-Location: `~/.chvm/config.json`
+Location: `/var/lib/chvm/config.json`
 
 ```json
 {
-  "base_dir": "/home/user/.chvm",
-  "default_vcpu": 1,
-  "default_memory_mb": 512,
-  "default_network_mode": "tap",
-  "default_storage_backend": "block",
-  "default_bridge": "chvm0",
-  "kernel_path": null,
-  "virtiofsd_bin": null,
-  "cloud_hypervisor_bin": null
+  "default_vcpu": 2,
+  "default_memory_mb": 1024,
+  "default_storage_backend": "block"
 }
 ```
 
-All fields are optional and fall back to defaults if not specified. Set `kernel_path` to override the default kernel, `virtiofsd_bin` to specify a custom virtiofsd path, or `cloud_hypervisor_bin` to override the CH binary location.
+All fields are optional. Command-line options take precedence over them. A file with an unknown field or an invalid value is an error.
+
+| Field | Default | Description |
+| ----- | ------- | ----------- |
+| `default_vcpu` | `1` | Number of vCPUs |
+| `default_memory_mb` | `512` | Memory in MB |
+| `default_network_mode` | `"tap"` | `tap`, `mycelium` or `none` |
+| `default_storage_backend` | `"virtiofs"` | `virtiofs` or `block` |
+| `default_block_disk_size_mb` | `null` | Default for `--disk-size`, in MB |
+| `default_virtiofs_quota_mb` | `null` | Default for `--storage-quota`, in MB |
+| `default_bridge` | `"chvm0"` | Name of the bridge, up to 15 characters |
+| `default_mycelium_peers` | two public peers | Peers for `--network mycelium` without `--mycelium-peers` |
+| `kernel_path` | `null` | Kernel to boot instead of the default one |
+| `virtiofsd_bin` | `null` | virtiofsd to use instead of the one found |
+| `cloud_hypervisor_bin` | `null` | Cloud Hypervisor to use instead of the one found; `CHVM_CH_BIN` takes precedence |
 
 ### Environment Variables
 
-| Variable      | Description                                  |
-| ------------- | -------------------------------------------- |
-| `CHVM_HOME`   | Override data directory (default: `~/.chvm`) |
-| `CHVM_CH_BIN` | Override Cloud Hypervisor binary path        |
-| ----------    | -------------                                |
-| `CHVM_HOME`   | Override data directory (default: `~/.chvm`) |
-| `CHVM_CH_BIN` | Override Cloud Hypervisor binary path        |
+| Variable                 | Description                                                             |
+| ------------------------ | ----------------------------------------------------------------------- |
+| `CHVM_HOME`              | Data directory (default: `/var/lib/chvm`)                               |
+| `CHVM_CH_BIN`            | Cloud Hypervisor binary                                                 |
+| `CHVM_INIT_BIN`          | `chvm-init` binary to put into guests (absolute path)                   |
+| `CHVM_MYCELIUM_BIN`      | `mycelium` binary to put into guests (absolute path)                    |
+| `CHVM_BUSYBOX_BIN`       | Static `busybox` binary to put into guests (absolute path)              |
+| `CHVM_QEMU_IMG`          | `qemu-img` binary                                                       |
+| `CHVM_MAX_IMAGE_BYTES`   | Limit on the size of an image, in bytes (default: 64 GiB)               |
+| `CHVM_MAX_IMAGE_ENTRIES` | Limit on the number of files in an image (default: 5000000)             |
+| `DOCKER_CONFIG`          | Directory of Docker's `config.json` (default: `~/.docker`)              |
+| `RUST_LOG`               | Log level, for example `debug`                                          |
+
+`sudo` and `doas` do not pass these on by default. Set them on the command line: `sudo CHVM_HOME=/srv/chvm chvm list`.
+
+### Helper Binaries
+
+chvm puts `chvm-init` into every guest, `mycelium` into guests that use it, and `busybox`, if there is one, to provide `ip` in guests that lack it. It uses the first one found in:
+
+1. The path in `CHVM_INIT_BIN`, `CHVM_MYCELIUM_BIN` or `CHVM_BUSYBOX_BIN`
+2. The build output next to it, if chvm runs from a cargo target directory
+3. The directory of the `chvm` executable
+4. `bin/` in the data directory
+5. `/usr/local/lib/chvm`, `/usr/local/bin`, `/usr/lib/chvm`
+6. `/usr/bin` for mycelium, `/usr/bin` and `/bin` for busybox
+
+When running as root, chvm ignores files that are not owned by root, or that others can write to. In the first two places, they may also belong to the user who called `sudo`/`doas`.
 
 ---
 
@@ -635,27 +835,27 @@ This builds a ~23MB kernel with vsock, virtiofs, TUN, IPv6, and PVH support all 
 - Is 3x smaller (23MB vs 64MB)
 - Boots faster
 - Eliminates module injection into the rootfs image
-- Eliminates the `load_kernel_modules()` step in the guest init
+- Has no modules to load in the guest init
 
-The script downloads the kernel source from kernel.org, applies a minimal config, and builds a stripped `vmlinux`. Output: `~/.chvm/kernels/vmlinux-chvm-6.6.70`.
+The script downloads the kernel source from kernel.org, checks it against the published checksums (and their signature, if `gpg` is installed), applies a minimal config, and builds a stripped `vmlinux`. Output: `/var/lib/chvm/kernels/vmlinux-chvm-6.12.123`.
 
 ```bash
-# Build with defaults (kernel 6.6.70)
+# Build with defaults (kernel 6.12.123)
 bash scripts/build-kernel.sh
 
 # Build a specific version
-bash scripts/build-kernel.sh --version 6.12.5
+bash scripts/build-kernel.sh --version 6.12.100
 
 # Set as default
-chvm kernel set-default vmlinux-chvm-6.6.70
+sudo chvm kernel set-default vmlinux-chvm-6.12.123
 ```
 
 ### Build Requirements
 
-- `gcc`, `make`, `flex`, `bison`, `bc`
+- `curl`, `gcc`, `make`, `flex`, `bison`, `bc`
 - `libelf-dev`, `libssl-dev`
 
-On Ubuntu/Debian: `sudo apt install gcc make flex bison bc libelf-dev libssl-dev`
+On Ubuntu/Debian: `sudo apt install curl gcc make flex bison bc libelf-dev libssl-dev`
 
 ---
 
@@ -682,7 +882,7 @@ Extract a kernel from your running host:
 
 ```bash
 sudo chvm kernel extract-host
-chvm kernel list
+sudo chvm kernel list
 ```
 
 ### "virtiofsd not found"
@@ -703,15 +903,17 @@ Run `chvm doctor` to check all dependencies:
 chvm doctor
 ```
 
-Check Cloud Hypervisor logs:
+If a start fails, chvm prints the end of the guest's and the hypervisor's logs. The full logs are in the VM's directory; those of the previous run have `.1` appended:
 
 ```bash
-cat ~/.chvm/vms/<vm-id>/cloud-hypervisor.log
+sudo cat /var/lib/chvm/vms/<vm-id>/console.log
+sudo cat /var/lib/chvm/vms/<vm-id>/cloud-hypervisor.log
+sudo cat /var/lib/chvm/vms/<vm-id>/cloud-hypervisor.stderr.log
 ```
 
 ### exec/attach times out
 
-The guest needs a few seconds to boot and start the vsock servers. Wait 3-5 seconds after `chvm run -d` before using `chvm exec` or `chvm attach`.
+Both wait up to 15 seconds for the guest to boot, so there is no need to sleep after `chvm run -d`. If they still time out, look at `chvm logs --boot` and connect with `chvm console`.
 
 ### Network connectivity issues
 
@@ -719,14 +921,11 @@ Verify the bridge exists and NAT is configured:
 
 ```bash
 ip link show chvm0
-iptables -t nat -L POSTROUTING -n
+sudo iptables -t nat -S | grep chvm
+sudo chvm doctor
 ```
 
-Re-setup networking:
-
-```bash
-sudo chvm setup network
-```
+The bridge and the rules shared by all VMs are checked and repaired whenever a VM starts.
 
 ---
 
@@ -734,31 +933,29 @@ sudo chvm setup network
 
 ### Kernel
 
-**Kernel module injection uses the host kernel version.** When creating a block device image, chvm injects vsock/virtiofs modules from `/lib/modules/$(uname -r)/`. If you boot the VM with a different kernel version (e.g., a custom-built kernel), these modules will fail to load due to version mismatch. This does not affect custom kernels built with `CONFIG_MODULES=n` (all drivers built-in), since module injection is automatically skipped.
+**Kernel module injection uses the host kernel version.** chvm injects vsock/virtiofs modules from `/lib/modules/$(uname -r)/`. If you boot the VM with a different kernel version (e.g., a custom-built kernel), these modules will fail to load due to version mismatch, and the guest init warns about those whose driver is missing. This does not affect custom kernels, which have all drivers built in.
 
-**`chvm kernel check` requires embedded config.** Capability detection (`chvm kernel check`) only works on kernels built with `CONFIG_IKCONFIG=y`. For kernels without embedded config, the check will report "could not detect kernel capabilities" even if the kernel is functional.
+**`chvm kernel check` needs the kernel's config.** It is read from the kernel itself (`CONFIG_IKCONFIG=y`), or from `/proc/config.gz` or `/boot/config-<release>` if they belong to the same release. Otherwise the capabilities are unknown, even if the kernel is functional.
 
 ### Custom Kernel Build
 
 **x86_64 only.** The build script and kernel config target x86_64 / amd64 only. ARM64 / aarch64 is not currently supported.
 
-**Build requires ~5GB disk space.** The kernel source download (~120MB), extraction (~900MB), and build artifacts (~3GB) need approximately 5GB of free space in the build directory (`/tmp/chvm-kernel-build` by default). The script warns if disk space is low but does not abort.
+**Build requires ~5GB disk space.** The kernel source download (~120MB), extraction (~900MB), and build artifacts (~3GB) need approximately 5GB of free space in the build directory (a new one below `$TMPDIR` or `/tmp`, deleted afterwards; `--build-dir` names one to keep). The script warns if disk space is low but does not abort.
 
 **Dependency hints are best-effort.** The build script detects your package manager (apt, dnf, pacman, apk, zypper) and suggests appropriate install commands. If your system uses a different package manager, you'll need to install the equivalent packages manually: `gcc`, `make`, `flex`, `bison`, `bc`, `libelf-dev`, `libssl-dev`.
 
 **GCC 15+ compatibility patch is fragile.** Kernel versions older than ~6.8 need a patch for GCC 15's C23 `bool`/`true`/`false` keywords. The script applies this automatically, but the patch uses pattern matching on kernel source files and may break with unusual kernel versions or significant source changes.
 
-### VirtioFS Storage
+### Module Injection
 
-**VirtioFS requires kernel virtiofs support.** The `--storage virtiofs` backend needs a kernel with `CONFIG_FUSE_FS=y` and `CONFIG_VIRTIO_FS=y`. The host-extracted kernel (`vmlinux-host`) typically does not have these, causing a kernel panic (`VFS: Unable to mount root fs`). Use the custom kernel (`vmlinux-chvm-6.6.70`) built by `scripts/build-kernel.sh`, which has both drivers compiled in.
-
-**VirtioFS requires virtiofsd.** The `virtiofsd` binary is needed but is often installed to non-standard paths like `/usr/libexec/virtiofsd` or `/usr/lib/qemu/virtiofsd`. chvm searches these paths automatically. On Ubuntu/Debian: `sudo apt install virtiofsd`.
-
-### Storage and Module Injection
-
-**Module decompression is best-effort.** When injecting kernel modules, compressed `.ko.zst`, `.ko.xz`, and `.ko.gz` variants are decompressed using host tools (`zstd`, `xz`, `gzip`). If these tools are missing, the compressed modules are silently skipped. Run `chvm doctor` to check for missing tools.
+**Module decompression is best-effort.** `.ko.zst` and `.ko.gz` modules are decompressed by chvm itself, `.ko.xz` needs the `xz` tool on the host. A module that cannot be read is skipped with a warning.
 
 **No `depmod` is run.** Injected modules are copied flat into `/lib/modules/` without running `depmod` to build dependency metadata. The guest init loads modules in a hardcoded dependency order, which works for the specific vsock/virtiofs modules but may not generalize to other module sets.
+
+### Security
+
+See [Known Limitations](security.md#known-limitations) in the security model.
 
 ---
 
@@ -773,7 +970,7 @@ Run an nginx web server in a VM and access it from any other mycelium node — n
 sudo chvm run -d --name web --network mycelium \
   --mycelium-peers tcp://188.40.132.242:9651 \
   --mycelium-peers tcp://136.243.47.186:9651 \
-  alpine:latest -- sh -c "\
+  alpine:latest sh -c "\
     apk add --no-cache nginx && \
     mkdir -p /var/www /run/nginx && \
     echo 'hello from chvm' > /var/www/index.html && \
@@ -788,15 +985,15 @@ server {
 EOF
     nginx -g 'daemon off;'"
 
-# Get the VM's mycelium IPv6 address
-WEB_IP=$(sudo chvm inspect web | jq -r '.network_state.mycelium_ip')
+# Get the VM's mycelium IPv6 address (null until mycelium is up in the guest)
+WEB_IP=$(sudo chvm inspect web --check-mycelium-health | jq -r '.network_state.mycelium_ip')
 echo "Web server at: http://[$WEB_IP]/"
 
 # Access it from another VM on the same mycelium network
 sudo chvm run --rm --network mycelium \
   --mycelium-peers tcp://188.40.132.242:9651 \
   --mycelium-peers tcp://136.243.47.186:9651 \
-  alpine:latest -- sh -c "apk add --no-cache curl && curl -s http://[$WEB_IP]/"
+  alpine:latest sh -c "apk add --no-cache curl && curl -s http://[$WEB_IP]/"
 # Output: hello from chvm
 ```
 
@@ -811,7 +1008,7 @@ Mount your source code into a VM for isolated builds:
 sudo chvm run --rm \
   -v /home/user/myproject:/src:ro \
   -v /tmp/build-output:/out \
-  alpine:latest -- sh -c "\
+  alpine:latest sh -c "\
     apk add --no-cache gcc musl-dev make && \
     cd /src && make && cp build/myapp /out/"
 
@@ -828,13 +1025,13 @@ PEERS="--mycelium-peers tcp://188.40.132.242:9651 --mycelium-peers tcp://136.243
 
 # Start a Redis-like key-value store
 sudo chvm run -d --name kv --network mycelium $PEERS \
-  alpine:latest -- sh -c "apk add --no-cache redis && redis-server --bind :: --protected-mode no"
+  alpine:latest sh -c "apk add --no-cache redis && redis-server --bind :: --protected-mode no"
 
 # Start an app server that connects to the KV store
-KV_IP=$(sudo chvm inspect kv | jq -r '.network_state.mycelium_ip')
+KV_IP=$(sudo chvm inspect kv --check-mycelium-health | jq -r '.network_state.mycelium_ip')
 sudo chvm run -d --name app --network mycelium $PEERS \
   -e REDIS_HOST="$KV_IP" \
-  alpine:latest -- sh -c "\
+  alpine:latest sh -c "\
     apk add --no-cache redis && \
     redis-cli -h $KV_IP SET greeting 'hello from chvm' && \
     redis-cli -h $KV_IP GET greeting"
@@ -852,7 +1049,7 @@ Run a service in an isolated VM but expose it on the host for local development:
 sudo chvm run -d --name devserver \
   -p 8080:8000 \
   -v /home/user/site:/srv:ro \
-  alpine:latest -- sh -c "\
+  alpine:latest sh -c "\
     apk add --no-cache python3 && \
     cd /srv && python3 -m http.server 8000"
 
@@ -869,12 +1066,12 @@ Use `--rm` to run one-off commands in a fully isolated VM that cleans up after i
 
 ```bash
 # Run an untrusted script in an isolated VM
-sudo chvm run --rm alpine:latest -- sh -c "\
+sudo chvm run --rm alpine:latest sh -c "\
     wget -qO- https://example.com/script.sh | sh"
 
 # Compile and test something without polluting the host
 sudo chvm run --rm --cpus 2 --memory 1024 \
-  alpine:latest -- sh -c "\
+  alpine:latest sh -c "\
     apk add --no-cache gcc musl-dev && \
     echo '#include <stdio.h>
     int main() { printf(\"hello from VM\\n\"); return 0; }' > test.c && \

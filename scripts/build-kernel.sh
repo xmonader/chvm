@@ -6,19 +6,22 @@
 # Adapted from UVM's build-kernel.sh for Cloud Hypervisor + chvm.
 #
 # Usage:
-#   bash scripts/build-kernel.sh [--version 6.6.70] [--output-dir ~/.chvm/kernels]
+#   bash scripts/build-kernel.sh [--version 6.12.123] [--output-dir /var/lib/chvm/kernels]
+#
+# The source tarball is checked against kernel.org's signed list of SHA-256
+# checksums. The signature on that list is verified too if gpg is installed.
 #
 # Requirements:
-#   gcc, make, flex, bison, bc, libelf-dev, libssl-dev
+#   curl, gcc, make, flex, bison, bc, libelf-dev, libssl-dev
 #
 
 set -euo pipefail
 
-# Defaults
-KERNEL_VERSION="${KERNEL_VERSION:-6.6.70}"
-KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
-OUTPUT_DIR="${OUTPUT_DIR:-${HOME}/.chvm/kernels}"
-BUILD_DIR="/tmp/chvm-kernel-build"
+# Defaults. The version is a longterm release, see https://www.kernel.org.
+DEFAULT_KERNEL_VERSION=6.12.123
+KERNEL_VERSION="${KERNEL_VERSION:-${DEFAULT_KERNEL_VERSION}}"
+OUTPUT_DIR="${OUTPUT_DIR:-${CHVM_HOME:-/var/lib/chvm}/kernels}"
+BUILD_DIR=""
 JOBS="$(nproc)"
 OUTPUT_NAME=""
 
@@ -27,7 +30,6 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --version)
             KERNEL_VERSION="$2"
-            KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
             shift 2
             ;;
         --output-dir)
@@ -48,9 +50,9 @@ while [[ $# -gt 0 ]]; do
             echo "Build a minimal Linux kernel for chvm microVMs."
             echo ""
             echo "Options:"
-            echo "  --version VERSION   Kernel version to build (default: 6.6.70)"
-            echo "  --output-dir DIR    Output directory (default: ~/.chvm/kernels)"
-            echo "  --build-dir DIR     Build directory (default: /tmp/chvm-kernel-build)"
+            echo "  --version VERSION   Kernel version to build (default: ${DEFAULT_KERNEL_VERSION})"
+            echo "  --output-dir DIR    Output directory (default: ${CHVM_HOME:-/var/lib/chvm}/kernels)"
+            echo "  --build-dir DIR     Build directory, kept for reuse (default: a new one, deleted afterwards)"
             echo "  --jobs N            Number of parallel build jobs (default: nproc)"
             echo "  -h, --help          Show this help"
             exit 0
@@ -62,7 +64,20 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# It ends up in URLs and paths.
+if [[ ! "${KERNEL_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "ERROR: '${KERNEL_VERSION}' is not a kernel release, such as ${DEFAULT_KERNEL_VERSION}."
+    exit 1
+fi
+KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
 OUTPUT_NAME="vmlinux-chvm-${KERNEL_VERSION}"
+
+if [[ -z "${BUILD_DIR}" ]]; then
+    BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/chvm-kernel-build.XXXXXX")"
+    trap 'rm -rf "${BUILD_DIR}"' EXIT
+else
+    mkdir -p "${BUILD_DIR}"
+fi
 
 echo "=== chvm kernel builder ==="
 echo "  Kernel version: ${KERNEL_VERSION}"
@@ -99,6 +114,7 @@ check_dep() {
 
 echo "Checking build dependencies..."
 MISSING=0
+check_dep curl || MISSING=1
 check_dep gcc || MISSING=1
 check_dep make || MISSING=1
 check_dep flex || MISSING=1
@@ -123,7 +139,7 @@ echo ""
 
 # ---- Check disk space ----
 
-AVAIL_KB=$(df -k "${BUILD_DIR%/*}" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
+AVAIL_KB=$(df -k "${BUILD_DIR}" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
 NEED_KB=$((5 * 1024 * 1024))  # 5GB
 if [[ "$AVAIL_KB" -gt 0 ]] && [[ "$AVAIL_KB" -lt "$NEED_KB" ]]; then
     AVAIL_MB=$(( AVAIL_KB / 1024 ))
@@ -133,25 +149,77 @@ fi
 
 # ---- Download kernel source ----
 
-KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/linux-${KERNEL_VERSION}.tar.xz"
-KERNEL_TARBALL="${BUILD_DIR}/linux-${KERNEL_VERSION}.tar.xz"
+KERNEL_BASE_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x"
+TARBALL_NAME="linux-${KERNEL_VERSION}.tar.xz"
+KERNEL_TARBALL="${BUILD_DIR}/${TARBALL_NAME}"
 KERNEL_SRC="${BUILD_DIR}/linux-${KERNEL_VERSION}"
 
-mkdir -p "${BUILD_DIR}"
+# The key that signs the checksum lists, autosigner@kernel.org, and where
+# kernel.org publishes it. See https://www.kernel.org/signature.html
+AUTOSIGNER_KEY=B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1
+AUTOSIGNER_KEY_URL="https://www.kernel.org/.well-known/openpgpkey/hu/ew8uiogxwri7d3fuioqgt7u1d5sngorx?l=autosigner"
 
-if [[ -d "${KERNEL_SRC}" ]]; then
-    echo "Kernel source already exists at ${KERNEL_SRC}"
-else
-    if [[ -f "${KERNEL_TARBALL}" ]]; then
-        echo "Tarball already downloaded."
-    else
-        echo "Downloading linux-${KERNEL_VERSION}..."
-        curl -L --progress-bar -o "${KERNEL_TARBALL}" "${KERNEL_URL}"
+fetch() {
+    curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 "$@"
+}
+
+# Verify the signature on the checksum list, writing the signed text to $2.
+verify_signature() {
+    local signed="$1" output="$2" home status
+    home="$(mktemp -d "${BUILD_DIR}/gnupg.XXXXXX")"
+    if ! fetch --silent --show-error -o "${home}/key" "${AUTOSIGNER_KEY_URL}" \
+        || ! gpg --homedir "${home}" --batch --quiet --import "${home}/key"; then
+        echo "ERROR: could not get the kernel.org signing key ${AUTOSIGNER_KEY}."
+        return 1
     fi
+    # Whatever key was served: only a signature by the pinned one counts.
+    status="$(gpg --homedir "${home}" --batch --quiet --status-fd 1 \
+        --output "${output}" --decrypt "${signed}" 2>/dev/null)" || true
+    rm -rf "${home}"
+    if ! grep -q "^\[GNUPG:\] VALIDSIG .*${AUTOSIGNER_KEY}\$" <<< "${status}"; then
+        echo "ERROR: the signature on kernel.org's checksum list is not valid."
+        return 1
+    fi
+}
 
-    echo "Extracting..."
-    tar -xf "${KERNEL_TARBALL}" -C "${BUILD_DIR}"
+# Always checked, also for a tarball left in --build-dir by an earlier run.
+verify_tarball() {
+    local list="${BUILD_DIR}/sha256sums" expected
+    fetch --silent --show-error -o "${list}.asc" "${KERNEL_BASE_URL}/sha256sums.asc"
+    rm -f "${list}"
+    if command -v gpg &>/dev/null; then
+        verify_signature "${list}.asc" "${list}" || return 1
+        echo "Signature on the checksum list is valid."
+    else
+        echo "WARNING: gpg not found; the checksum list is only protected by HTTPS."
+        cp "${list}.asc" "${list}"
+    fi
+    expected="$(awk -v name="${TARBALL_NAME}" '$2 == name { print $1 }' "${list}")"
+    if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: kernel.org lists no checksum for ${TARBALL_NAME}."
+        return 1
+    fi
+    echo "${expected}  ${KERNEL_TARBALL}" | sha256sum --check --quiet || return 1
+    echo "Checksum of ${TARBALL_NAME} is valid."
+}
+
+if [[ -f "${KERNEL_TARBALL}" ]]; then
+    echo "Tarball already downloaded."
+else
+    echo "Downloading ${TARBALL_NAME}..."
+    # Under another name until complete, so a partial file is never reused.
+    fetch --progress-bar -o "${KERNEL_TARBALL}.part" "${KERNEL_BASE_URL}/${TARBALL_NAME}"
+    mv "${KERNEL_TARBALL}.part" "${KERNEL_TARBALL}"
 fi
+if ! verify_tarball; then
+    rm -f "${KERNEL_TARBALL}"
+    exit 1
+fi
+
+# Always from the verified tarball: an existing tree may be incomplete.
+echo "Extracting..."
+rm -rf "${KERNEL_SRC}"
+tar -xf "${KERNEL_TARBALL}" -C "${BUILD_DIR}"
 
 echo ""
 
@@ -213,6 +281,9 @@ CONFIG_KVM_GUEST=y
 CONFIG_X86_64=y
 CONFIG_64BIT=y
 CONFIG_PVH=y
+# Cloud Hypervisor describes the CPUs by x2APIC entries; without this the guest
+# ignores them and runs on one CPU whatever --cpus says.
+CONFIG_X86_X2APIC=y
 
 # Memory
 CONFIG_COMPACTION=y
@@ -270,6 +341,8 @@ CONFIG_HW_RANDOM_VIRTIO=y
 # Vsock
 CONFIG_VSOCKETS=y
 CONFIG_VIRTIO_VSOCKETS=y
+# Without loopback, guest processes cannot reach chvm-init's root exec agent.
+CONFIG_VSOCKETS_LOOPBACK=n
 
 # VirtioFS / FUSE
 CONFIG_FUSE_FS=y
@@ -404,15 +477,23 @@ strip --strip-debug "${KERNEL_SRC}/vmlinux"
 VMLINUX_SIZE=$(wc -c < "${KERNEL_SRC}/vmlinux")
 echo "  vmlinux size (stripped): $(( VMLINUX_SIZE / 1048576 ))MB"
 
-mkdir -p "${OUTPUT_DIR}"
-cp "${KERNEL_SRC}/vmlinux" "${OUTPUT_DIR}/${OUTPUT_NAME}"
-chmod 644 "${OUTPUT_DIR}/${OUTPUT_NAME}"
+# Only this needs root, and only for a directory of root.
+ELEVATE=""
+if ! { mkdir -p "${OUTPUT_DIR}" && [[ -w "${OUTPUT_DIR}" ]]; } 2>/dev/null && [[ "$(id -u)" -ne 0 ]]; then
+    ELEVATE="$(command -v doas || command -v sudo || true)"
+    echo "  Installing to ${OUTPUT_DIR} as root"
+fi
+if ! ${ELEVATE} install -D -m 0644 "${KERNEL_SRC}/vmlinux" "${OUTPUT_DIR}/${OUTPUT_NAME}"; then
+    trap - EXIT
+    echo "ERROR: could not install the kernel. It is kept at ${KERNEL_SRC}/vmlinux"
+    exit 1
+fi
 
 echo ""
 echo "=== Installed: ${OUTPUT_DIR}/${OUTPUT_NAME} ==="
 echo ""
 echo "To use this kernel:"
-echo "  chvm kernel set-default ${OUTPUT_NAME}"
+echo "  sudo chvm kernel set-default ${OUTPUT_NAME}"
 echo ""
 echo "Or run directly:"
 echo "  sudo chvm run --kernel ${OUTPUT_DIR}/${OUTPUT_NAME} --rm alpine:latest echo hello"

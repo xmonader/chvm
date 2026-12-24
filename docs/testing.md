@@ -2,290 +2,179 @@
 
 ## Overview
 
-chvm uses a shell-based integration test suite that exercises the full CLI and VM lifecycle end-to-end. Tests run against real Cloud Hypervisor VMs using real OCI images.
+chvm has Rust unit tests and a shell-based integration test suite. The integration suite exercises the full CLI and VM lifecycle end-to-end, against real Cloud Hypervisor VMs using real OCI images. It uses a lightweight bash test harness with no external test framework dependencies.
 
-The test suite consists of 14 numbered suites covering build verification, CLI parsing, image management, VM lifecycle, exec/attach, networking, storage, kernel management, mycelium, and rootfs/storage backends. The suite uses a lightweight bash test harness with no external test framework dependencies.
+| Command | What it runs | Needs |
+| ------- | ------------ | ----- |
+| `make unit-test` | Unit tests of all crates | |
+| `make integration-test` | Integration suite | Root, KVM, internet |
+| `make test` | Both | |
+| `make lint` | Format check and clippy | |
+| `make ci` | Lint, unit tests, release build: what has to pass before a merge | |
+| `make shellcheck`, `make audit`, `make deny` | Shell scripts; known vulnerabilities; licenses and sources of dependencies | `shellcheck`, `cargo-audit`, `cargo-deny` |
 
-## Running Tests
+## Running Integration Tests
 
 ### Full Suite
 
 ```bash
-# Run all tests (requires root for VM operations)
-sudo bash tests/run_tests.sh
+# As your own user: it builds first, then elevates itself with doas or sudo
+bash tests/run_tests.sh
 ```
 
 The runner:
-1. Builds the workspace in release mode
-2. Builds chvm-init with musl target
-3. Runs each numbered suite in order
-4. Aggregates and displays final results
-5. Cleans up any leftover test VMs
+1. Builds the workspace in release mode with the musl target, unless `CHVM` names a binary
+2. Re-runs itself as root
+3. Creates a private `CHVM_HOME` below `/var/tmp` and copies a guest kernel into it. The VMs, images and kernels in `/var/lib/chvm` are not touched
+4. Runs each numbered suite in order
+5. Looks for VMs, processes and mounts that the suites left behind. Each counts as a failure
+6. Deletes the private `CHVM_HOME` and displays the results. The exit code is 1 if anything failed
+
+It refuses to start while other chvm VMs are running, because all of them share one network.
+
+Required tools: `cloud-hypervisor`, `curl`, `ip`, `iptables`, `jq`. Tests that need something else, such as `virtiofsd`, `expect` or a mycelium binary, are skipped with the reason if it is missing.
 
 ### Individual Suites
 
+Name them by number or the beginning of the file name:
+
 ```bash
-# Run a specific suite
-sudo bash tests/04_vm_lifecycle.sh
-
-# Run the expect-based attach test
-sudo expect tests/07_attach.expect test-attach-vm
+bash tests/run_tests.sh 04
+bash tests/run_tests.sh 04 21_volumes
+make integration-test SUITES="04 21"
 ```
 
-### Expected Results
+The suites cannot be run directly, only through the runner.
 
-```
-Total: 79 tests — 75 pass, 0 fail, 4 skip
-ALL TESTS PASSED
-```
+### Environment
 
-The 4 skips are expected:
-- `cargo build` -- skipped when running as root without cargo
-- `kernel set-default` -- requires multiple kernels
-- `mycelium ping` (x2) -- route convergence too slow in CI
+| Variable           | Description |
+| ------------------ | ----------- |
+| `CHVM`             | Test this binary, with the `chvm-init` next to it, instead of building one |
+| `CHVM_TEST_KERNEL` | Guest kernel. Default: that of `/var/lib/chvm`, or else the host's |
+| `CHVM_TEST_VIRTIOFSD` | Use this `virtiofsd` instead of the installed one |
+| `CHVM_MYCELIUM_BIN` | Put this `mycelium` into guests instead of the installed one |
+| `CHVM_TEST_TMPDIR` | Where to create the private `CHVM_HOME` (default: `/var/tmp`) |
+| `TIMEOUT`          | Seconds to wait for a VM to change its state (default: 60) |
 
-With the custom kernel (`vmlinux-chvm-6.6.70`), all storage and log tests pass. With the host-extracted kernel, the virtiofs test may skip (kernel lacks `CONFIG_VIRTIO_FS`) and the logs test may skip (empty console output).
+With the custom kernel, all storage tests can run. The host-extracted kernel usually cannot boot from virtiofs, so the tests that need that are skipped.
 
 ## Test Structure
 
 ```
 tests/
-  run_tests.sh          # Main test runner
-  helpers.sh            # Shared test harness
-  01_build.sh           # Build verification (no root)
-  02_cli_basics.sh      # CLI parsing (no root)
-  03_image_management.sh # OCI pull & cache (root)
-  04_vm_lifecycle.sh    # VM lifecycle (root)
-  05_vm_inspection.sh   # List, logs, inspect (root)
-  06_exec.sh            # Exec via vsock (root)
-  07_attach.expect      # Interactive attach (root, expect)
-  08_networking.sh      # TAP networking (root)
-  09_port_forwarding.sh # Port forwards (root)
-  10_resources.sh       # CPU, memory, env (root)
-  11_storage.sh         # Volume mounts (root)
-  12_kernel.sh          # Kernel management (partial root)
-  13_mycelium.sh        # Mycelium networking (root, internet)
-  14_rootfs.sh          # Rootfs and storage backends (root)
+  run_tests.sh             # Main test runner
+  helpers.sh               # Shared test harness
+  01_build.sh              # The binaries under test are usable
+  02_cli_basics.sh         # Help, aliases, invalid commands
+  03_image_management.sh   # OCI pull & cache
+  04_vm_lifecycle.sh       # run, create, start, stop, rm
+  05_vm_inspection.sh      # list, logs, inspect
+  06_exec.sh               # Exec via vsock
+  07_attach.expect         # Interactive attach (expect)
+  08_networking.sh         # TAP networking, NAT, DNS
+  09_port_forwarding.sh    # Port forward configuration
+  10_resources.sh          # CPU, memory, env, working directory
+  11_storage.sh            # Reading host directories through volumes
+  12_kernel.sh             # Kernel management
+  13_mycelium.sh           # Mycelium networking (mycelium binary)
+  14_rootfs.sh             # Local rootfs, both storage backends
+  15_nginx.sh              # Nginx through port forwards and mycelium
+  16_redis.sh              # Redis through port forwards and mycelium
+  17_gc.sh                 # doctor --gc, crashed VMs
+  18_stats.sh              # stats, stats --json
+  19_console.sh            # Serial rescue console (expect)
+  20_exit_codes.sh         # Exit codes of run, options of the guest command
+  21_volumes.sh            # Volume writes, :ro, volumes after a restart
+  22_graceful_stop.sh      # The workload gets SIGTERM on stop
+  23_disk_size.sh          # --disk-size
+  24_published_ports.sh    # Traffic through ports, conflicts with VMs and programs
+  25_restart_resources.sh  # Restarts leak no TAPs, rules or processes
+  26_storage_quota.sh      # --storage-quota keeps its data
+  27_group_access.sh       # permissions, and what the chvm group and others can see
+  28_stdio.sh              # stdin, stdout, stderr and terminals of run and exec, logs
 ```
 
-Suites are numbered for execution order. Later suites depend on images pulled by earlier ones (e.g., suite 03 pulls alpine:latest, which suites 04-11 use).
+The beginning of each file says what it covers.
 
 ## Test Harness
 
 ### helpers.sh
 
-The shared harness provides:
+Commands are passed to the assertions as separate words, not as a string.
 
 **Assertion functions:**
 
 | Function | Purpose |
 |----------|---------|
-| `assert_success "$desc" "$cmd"` | Run command, expect exit 0 |
-| `assert_failure "$desc" "$cmd"` | Run command, expect non-zero exit |
-| `assert_output "$desc" "$cmd" "$expected"` | Run command, check stdout contains substring |
-| `assert_exit "$desc" "$cmd" "$code"` | Run command, check specific exit code |
-| `pass "$desc"` | Record a passing test |
-| `fail "$desc"` | Record a failing test |
-| `skip "$desc" "$reason"` | Record a skipped test |
+| `assert_success DESC CMD...` | Run command, expect exit 0 |
+| `assert_failure DESC CMD...` | Run command, expect non-zero exit |
+| `assert_output DESC EXPECTED CMD...` | Run command, expect exit 0 and output that contains a substring |
+| `assert_exit DESC CODE CMD...` | Run command, check specific exit code |
+| `assert_contains DESC EXPECTED TEXT` | Text contains a substring |
+| `assert_line DESC EXPECTED TEXT` | One whole line of the text equals the expected one |
+| `assert_eq DESC EXPECTED ACTUAL` | Two values are equal |
+| `pass DESC`, `fail DESC [DETAIL...]` | Record a result |
+| `skip DESC REASON` | Record a skipped test, only for something the host lacks |
 
 **VM helpers:**
 
 | Function | Purpose |
 |----------|---------|
-| `wait_vm_running "$name" "$timeout"` | Poll `chvm list` until VM is running |
-| `wait_vm_stopped "$name" "$timeout"` | Poll `chvm list --all` until VM is stopped |
-| `cleanup_vm "$name"` | Force stop + rm, ignore errors |
-| `cleanup_all` | Remove all test VMs matching `$TEST_PREFIX` |
-
-**Reporting:**
-
-| Function | Purpose |
-|----------|---------|
-| `test_start "$suite"` | Print suite header, reset counters |
-| `test_end` | Print pass/fail/skip summary |
-| `export_results` | Write results to `$RESULTS_FILE` for aggregation |
+| `start_vm NAME [RUN_ARG...]` | `chvm run -d` and wait until it runs; records a failure if it does not |
+| `require_vm NAME [RUN_ARG...]` | The same, but ends the suite on failure |
+| `run_fg [RUN_ARG...]` | `chvm run` in the foreground, with a time limit |
+| `exec_in NAME CMD...` | `chvm exec`, with a time limit |
+| `vm_status NAME`, `vm_ip NAME`, `vm_field NAME JQ_FILTER` | Read the VM's state |
+| `wait_vm_running NAME [TIMEOUT]`, `wait_vm_stopped`, `wait_vm_status NAME STATUS` | Wait for a state |
+| `retry ATTEMPTS DELAY CMD...` | Repeat a command until it succeeds |
+| `make_volume VAR` | Create a host directory that is removed when the suite ends |
+| `require_virtiofsd` | Skip the rest of the suite if volumes cannot work |
 
 ### Test naming
 
-Each test VM is named with a unique prefix `test_<PID>` to avoid collision with user VMs. The prefix is generated from the runner's PID and exported as `$TEST_PREFIX`.
+Names of test VMs start with `$TEST_PREFIX-`, where the prefix is `test_<PID of the runner>`.
 
 ### Cleanup
 
-Each suite installs a trap handler that calls `cleanup_all` on exit (including errors). The main runner also performs a final sweep to remove any test VMs that weren't cleaned up.
-
-## Suite Details
-
-### 01_build.sh -- Build Verification
-
-Tests that don't require root:
-- `cargo build --workspace` succeeds (skipped when cargo unavailable)
-- Binary exists and is executable
-- `chvm --help` exits 0 and mentions "Cloud Hypervisor"
-- `chvm version` contains version string
-
-### 02_cli_basics.sh -- CLI Parsing
-
-Tests CLI help output and basic commands:
-- `--help` lists all expected subcommands
-- `run --help` shows all expected flags
-- `chvm doctor` exits 0
-- `chvm list` and `chvm images` exit 0 (empty tables)
-- Invalid subcommand exits non-zero
-- Command aliases (`ps`, `ls`) work
-
-### 03_image_management.sh -- OCI Pull & Cache
-
-Tests image pulling from Docker Hub:
-- Pull busybox:latest and alpine:latest
-- `chvm images` lists both images
-- Re-pulling same image is fast (cache hit)
-- Pulling non-existent image fails with error
-
-### 04_vm_lifecycle.sh -- Core Lifecycle
-
-The largest suite, testing the full VM lifecycle:
-- Run foreground with `--rm` and verify output
-- Run detached, verify Running status
-- Stop running VM, verify Stopped status
-- Remove stopped VM, verify removed
-- Create + Start workflow
-- Force remove running VM
-- `--rm` auto-cleanup after exit
-- Error cases: stop already-stopped, rm non-existent
-- Prune removes all stopped VMs
-
-### 05_vm_inspection.sh -- List, Logs, Inspect
-
-Tests VM introspection commands:
-- `chvm list` shows running VMs
-- `chvm list --all` includes stopped VMs
-- `chvm inspect` outputs expected JSON fields
-- `chvm logs` contains boot messages
-- Status filtering (running vs all)
-
-### 06_exec.sh -- Command Execution
-
-Tests exec via vsock:
-- `exec echo hello` returns correct output
-- `exec ls /` contains expected directories
-- `-e FOO=bar` passes environment variables
-- `-w /tmp` sets working directory
-- `exec false` returns non-zero exit code
-
-### 07_attach.expect -- Interactive Attach
-
-TCL expect script that tests the interactive shell:
-- Starts a detached VM
-- Attaches and waits for shell prompt
-- Sends `echo EXPECT_TEST_OK` and verifies response
-- Sends `ls /` and verifies output
-- Exits cleanly
-
-### 08_networking.sh -- TAP Networking
-
-Tests network configuration inside the VM:
-- VM eth0 has an IP address in 192.168.200.0/24
-- Gateway reachability (may skip depending on host config)
-- Internet access via NAT (may skip)
-- DNS resolution (may skip)
-
-### 09_port_forwarding.sh -- Port Forwards
-
-Tests port forwarding setup:
-- VM with `-p 18080:8080` starts successfully
-- iptables DNAT rule exists for the port
-- `chvm inspect` shows port forward configuration
-
-### 10_resources.sh -- Resource Configuration
-
-Tests CPU, memory, and environment settings:
-- `--memory 256` allocates approximately 256MB
-- `-e TESTVAR=hello123` passes environment variable
-- Multiple `-e` flags all take effect
-- `--cpus 2` creates VM with 2 vCPUs
-
-### 11_storage.sh -- Volume Mounts
-
-Tests virtiofs volume mounts:
-- Mounted directory contents are visible in guest
-- File contents are readable
-- Nested directories are accessible
-
-### 12_kernel.sh -- Kernel Management
-
-Tests kernel management commands:
-- `chvm kernel list` exits 0
-- `chvm kernel check` shows capability output
-- `chvm kernel extract-host` extracts the host kernel
-- `chvm kernel set-default` creates default symlink
-
-### 13_mycelium.sh -- Mycelium Networking
-
-Tests mycelium peer-to-peer IPv6 overlay networking:
-- Two VMs started with `--network mycelium --mycelium-peers <public_peer>`
-- Both VMs have a `mycelium` TUN interface
-- Both VMs assigned unique mycelium IPv6 addresses
-- Both VMs connected to the public peer (TCP ESTABLISHED)
-- VM-to-VM ping via mycelium IPv6 (may skip — route convergence takes ~60s)
-- Mycelium IP visible in `chvm inspect` output
-- Mycelium health status reported via `chvm inspect --check-mycelium-health`
-- Mycelium auto-restart after crash
-Requires: mycelium binary at `~/.chvm/bin/mycelium` and internet access to reach the public peer. Skipped entirely if mycelium binary is not found.
-
-### 14_rootfs.sh -- Rootfs & Storage Backends
-
-Tests local rootfs and storage backend options:
-- Run a command using `--rootfs` with a cached OCI rootfs directory
-- Verify filesystem structure from local rootfs
-- Run with `--storage virtiofs` backend (requires virtiofsd + kernel with virtiofs support; skips gracefully if either is missing)
+When a suite ends, for whatever reason, the harness runs the commands registered with `on_exit`, removes the suite's VMs, and reports the results. A suite that ends early without a result counts as a failure.
 
 ## Unit Tests
 
-Three modules include inline Rust unit tests:
-
-**`hypervisor/cmdline.rs`:**
-- Tests basic cmdline building
-- Tests base64 command encoding
-
-**`oci/registry.rs`:**
-- Tests reference normalization (simple names, tags, user/repo, full references)
-
-**`vm/state.rs`:**
-- Tests `NetworkMode` serialization, deserialization, Display, and FromStr
-
-Run with:
+Unit tests are inline in the modules of all three crates. Run them with:
 
 ```bash
 cargo test --workspace
 ```
+
+They need neither root nor KVM. The firewall test in `network/netns_tests.rs`, which checks the packet paths in unprivileged network namespaces, is ignored by default because it needs iptables, ebtables and unprivileged user namespaces. Run it with `cargo test -p chvm-lib netns -- --ignored`.
+
+## Continuous Integration
+
+GitHub Actions runs on every pull request and on `main` (`.github/workflows/ci.yml`): format check, clippy, unit tests, the static release build, `cargo audit` and `cargo deny`, and shellcheck. A job that boots VMs with a part of the integration suite is experimental and cannot fail the workflow.
+
+A tag `v<version>`, which must match the version in `Cargo.toml`, makes `.github/workflows/release.yml` publish a GitHub release with `chvm-<version>-x86_64-linux-musl.tar.gz` and `SHA256SUMS`. `make dist` builds the same files in `dist/`.
 
 ## Writing New Tests
 
 To add a new test suite:
 
 1. Create `tests/NN_name.sh` with the next number
-2. Source the helpers:
+2. Source the helpers, start the suite, and end it with `test_end`:
    ```bash
    #!/bin/bash
-   set -euo pipefail
-   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-   PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-   cd "$PROJECT_DIR"
-   source "$SCRIPT_DIR/helpers.sh"
-   ```
-3. Start the suite:
-   ```bash
-   test_start "NN -- Suite Name"
-   ```
-4. Write tests using assertion functions:
-   ```bash
-   assert_success "description" "$CHVM some-command"
-   assert_output "description" "$CHVM some-command" "expected output"
-   ```
-5. End and export:
-   ```bash
+   # NN_name.sh — What this covers
+   # shellcheck source=tests/helpers.sh
+   source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
+
+   test_start "NN — Suite Name"
+
+   VM="${TEST_PREFIX}-name"
+   require_vm "$VM" alpine:latest sleep 3600
+   assert_output "exec prints hello" "hello" exec_in "$VM" echo hello
+
    test_end
-   export_results
    ```
+3. Run it with `bash tests/run_tests.sh NN`
 
 The runner automatically picks up new `[0-9]*.sh` and `[0-9]*.expect` files.
