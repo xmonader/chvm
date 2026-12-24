@@ -215,8 +215,8 @@ pub struct VmArgs {
     #[arg(short, long)]
     pub publish: Vec<String>,
 
-    /// Environment variables (KEY=VALUE)
-    #[arg(short, long)]
+    /// Environment variable; without =VALUE, the one that chvm itself has
+    #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
 
     /// User to run the command as (USER[:GROUP], default: the image's user)
@@ -310,8 +310,8 @@ pub struct ExecArgs {
     )]
     container_and_cmd: Vec<String>,
 
-    /// Environment variables
-    #[arg(short, long)]
+    /// Environment variable; without =VALUE, the one that chvm itself has
+    #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
 
     /// Working directory

@@ -109,7 +109,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--storage-quota <SIZE>`             |                | Limit on what the guest can write to its root filesystem, `virtiofs` only |
 | `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, or `none`           |
 | `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable) |
-| `-e, --env <KEY=VALUE>`              |                | Environment variable (repeatable)                    |
+| `-e, --env <NAME[=VALUE]>`           |                | Environment variable (repeatable), see [below](#environment-of-the-command) |
 | `-u, --user <USER[:GROUP]>`          | image's user   | User to run the command as, by name or ID            |
 | `-v, --volume <HOST:GUEST[:ro]>`     |                | Volume mount (repeatable)                            |
 | `--kernel <PATH>`                    |                | Custom kernel path                                   |
@@ -139,6 +139,19 @@ chvm run -d \
 ```
 
 In the foreground, `chvm run` prints the VM ID and then the output of the VM. The first `Ctrl+C` (or SIGTERM) stops the VM gracefully, a second one forces it.
+
+#### Environment of the Command
+
+`-e NAME=VALUE` sets a variable. `-e NAME` passes on the value it has in chvm's own environment, and does nothing if it is not set there. Values set with `-e` override those of the image.
+
+`sudo` and `doas` remove most variables before chvm sees them, so with `-e NAME` keep the variable explicitly:
+
+```bash
+export API_URL=http://192.168.200.1:9000
+sudo --preserve-env=API_URL chvm run --rm -e API_URL alpine:latest env
+```
+
+This does not make a value secret, see [Known limitations](security.md#known-limitations).
 
 #### Exit Codes
 
@@ -230,7 +243,7 @@ chvm exec [OPTIONS] <CONTAINER> <CMD...>
 
 | Option                  | Description                           |
 | ----------------------- | ------------------------------------- |
-| `-e, --env <KEY=VALUE>` | Set environment variable (repeatable) |
+| `-e, --env <NAME[=VALUE]>` | Set environment variable (repeatable). Without a value, pass on [that of chvm](#environment-of-the-command) |
 | `-w, --workdir <DIR>`   | Set working directory                 |
 
 ```bash

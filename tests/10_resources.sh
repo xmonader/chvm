@@ -23,4 +23,13 @@ env_output=$(run_fg --rm -e A=1 -e B=hello123 --name "${TEST_PREFIX}-env" alpine
 assert_line "First -e reaches the workload" "A=1" "$env_output"
 assert_line "Second -e reaches the workload" "B=hello123" "$env_output"
 
+env_output=$(FROM_HOST=inherited run_fg --rm -e FROM_HOST -e NOT_SET --name "${TEST_PREFIX}-inherit" \
+    alpine:latest env 2>&1) || true
+assert_line "-e NAME passes on the value of chvm's environment" "FROM_HOST=inherited" "$env_output"
+assert_failure "-e NAME of an unset variable is skipped" grep -q NOT_SET <<< "$env_output"
+assert_eq "exec -e NAME does the same" "inherited" \
+    "$(FROM_HOST=inherited "$CHVM" exec -e FROM_HOST "$VM" printenv FROM_HOST 2>/dev/null | clean_output)"
+assert_failure "A variable without a name is refused" \
+    "$CHVM" create --network none --name "${TEST_PREFIX}-noname" -e =x alpine:latest
+
 test_end

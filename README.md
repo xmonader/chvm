@@ -236,6 +236,9 @@ sudo chvm run --rm --cpus 2 --memory 1024 alpine:latest free -m
 # Environment variables
 sudo chvm run --rm -e DB_HOST=localhost -e DB_PORT=5432 alpine:latest env
 
+# The value DB_HOST has in the environment of chvm, which sudo filters
+sudo --preserve-env=DB_HOST chvm run --rm -e DB_HOST alpine:latest env
+
 # Another user than the image's
 sudo chvm run --rm --user nobody alpine:latest id
 ```
