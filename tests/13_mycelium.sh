@@ -1,102 +1,49 @@
 #!/bin/bash
-# 13_mycelium.sh — Mycelium networking tests (root needed)
+# 13_mycelium.sh — Mycelium networking tests (needs a mycelium binary)
 # Tests: mycelium interface creation, IPv6 address assignment, VM-to-VM ping,
 #        auto-restart on crash, health status reporting
 #
 # NOTE: VM-to-VM ping via mycelium requires route convergence through a shared
 # peer. With a public peer, this takes ~60 seconds. The ping tests use retries
-# with backoff to account for this.
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$PROJECT_DIR"
-source "$SCRIPT_DIR/helpers.sh"
-
-trap trap_cleanup EXIT
+# with backoff to account for this, and skip rather than fail when the public
+# peers, which are not ours, do not cooperate.
+# shellcheck source=tests/helpers.sh
+source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 
 test_start "13 — Mycelium Networking"
 
-# --- Prerequisites ---
-
-# Check mycelium binary exists (chvm handles finding it during image creation)
-REAL_USER="${SUDO_USER:-${DOAS_USER:-}}"
-REAL_HOME="$HOME"
-if [ -n "$REAL_USER" ]; then
-    REAL_HOME=$(eval echo "~$REAL_USER" 2>/dev/null || echo "$HOME")
+if ! mycelium=$(find_mycelium); then
+    skip "Mycelium networking tests" "mycelium is not installed"
+    test_end
 fi
-
-MYCELIUM_FOUND=false
-for candidate in "$REAL_HOME/.chvm/bin/mycelium" "$HOME/.chvm/bin/mycelium" /usr/local/bin/mycelium /usr/bin/mycelium ./bin/mycelium; do
-    if [ -x "$candidate" ]; then
-        MYCELIUM_FOUND=true
-        pass "Mycelium binary available ($candidate)"
-        break
-    fi
-done
-
-if ! $MYCELIUM_FOUND; then
-    skip "Mycelium binary available" "mycelium not found — skipping all mycelium tests"
-    test_end || true
-    export_results
-    exit 0
-fi
+pass "Mycelium binary available ($mycelium)"
 
 # --- Start two VMs with mycelium pointing to public peers ---
 
+VM_NETWORK=mycelium
 VM1_NAME="${TEST_PREFIX}-myc1"
 VM2_NAME="${TEST_PREFIX}-myc2"
 # Use multiple public peers for faster route convergence
 # Full list: https://github.com/threefoldtech/mycelium#hosted-public-nodes
-PUBLIC_PEERS="tcp://188.40.132.242:9651,tcp://136.243.47.186:9651,tcp://185.69.166.7:9651,tcp://65.21.231.58:9651,tcp://209.159.146.190:9651"
-
-cleanup_mycelium() {
-    cleanup_vm "$VM1_NAME" 2>/dev/null || true
-    cleanup_vm "$VM2_NAME" 2>/dev/null || true
-}
-trap cleanup_mycelium EXIT
-
-# Split comma-separated peers into separate --mycelium-peers flags
 PEER_ARGS=()
-IFS=',' read -ra PEER_ARRAY <<< "$PUBLIC_PEERS"
-for p in "${PEER_ARRAY[@]}"; do
-    PEER_ARGS+=(--mycelium-peers "$p")
+for peer in 188.40.132.242 136.243.47.186 185.69.166.7 65.21.231.58 209.159.146.190; do
+    PEER_ARGS+=(--mycelium-peers "tcp://$peer:9651")
 done
 
-$CHVM run -d --name "$VM1_NAME" \
-    --network mycelium \
-    "${PEER_ARGS[@]}" \
-    alpine:latest sleep 3600 >/dev/null 2>&1
+require_vm "$VM1_NAME" "${PEER_ARGS[@]}" alpine:latest sleep 3600
+require_vm "$VM2_NAME" "${PEER_ARGS[@]}" alpine:latest sleep 3600
+pass "Two VMs started with mycelium networking"
 
-if wait_vm_running "$VM1_NAME" 30; then
-    pass "VM1 started with mycelium networking"
-else
-    fail "VM1 started with mycelium networking" "Timeout"
-    test_end || true
-    export_results
-    exit 0
-fi
-
-$CHVM run -d --name "$VM2_NAME" \
-    --network mycelium \
-    "${PEER_ARGS[@]}" \
-    alpine:latest sleep 3600 >/dev/null 2>&1
-
-if wait_vm_running "$VM2_NAME" 30; then
-    pass "VM2 started with mycelium networking"
-else
-    fail "VM2 started with mycelium networking" "Timeout"
-    test_end || true
-    export_results
-    exit 0
-fi
-
-# Wait for vsock + mycelium startup
-sleep 8
+# mycelium starts alongside the workload; give it time to get its address.
+has_mycelium_address() {
+    [[ "$(exec_in "$1" ip -6 addr show dev mycelium scope global 2>&1)" == *inet6* ]]
+}
+retry 15 2 has_mycelium_address "$VM1_NAME" || true
+retry 15 2 has_mycelium_address "$VM2_NAME" || true
 
 # --- Test: VM1 has mycelium interface ---
 
-vm1_ifaces=$($CHVM exec "$VM1_NAME" -- ip link show 2>&1) || true
+vm1_ifaces=$(exec_in "$VM1_NAME" ip link show 2>&1) || true
 if echo "$vm1_ifaces" | grep -q "mycelium"; then
     pass "VM1 has mycelium TUN interface"
 else
@@ -106,7 +53,7 @@ fi
 
 # --- Test: VM2 has mycelium interface ---
 
-vm2_ifaces=$($CHVM exec "$VM2_NAME" -- ip link show 2>&1) || true
+vm2_ifaces=$(exec_in "$VM2_NAME" ip link show 2>&1) || true
 if echo "$vm2_ifaces" | grep -q "mycelium"; then
     pass "VM2 has mycelium TUN interface"
 else
@@ -117,7 +64,7 @@ fi
 # --- Test: Get VM1 mycelium IPv6 address ---
 
 VM1_IP=""
-vm1_addr=$($CHVM exec "$VM1_NAME" -- ip -6 addr show dev mycelium scope global 2>&1) || true
+vm1_addr=$(exec_in "$VM1_NAME" ip -6 addr show dev mycelium scope global 2>&1) || true
 if echo "$vm1_addr" | grep -q "inet6"; then
     VM1_IP=$(echo "$vm1_addr" | grep "inet6" | head -1 | awk '{print $2}' | cut -d/ -f1)
     pass "VM1 has mycelium IPv6 address ($VM1_IP)"
@@ -129,7 +76,7 @@ fi
 # --- Test: Get VM2 mycelium IPv6 address ---
 
 VM2_IP=""
-vm2_addr=$($CHVM exec "$VM2_NAME" -- ip -6 addr show dev mycelium scope global 2>&1) || true
+vm2_addr=$(exec_in "$VM2_NAME" ip -6 addr show dev mycelium scope global 2>&1) || true
 if echo "$vm2_addr" | grep -q "inet6"; then
     VM2_IP=$(echo "$vm2_addr" | grep "inet6" | head -1 | awk '{print $2}' | cut -d/ -f1)
     pass "VM2 has mycelium IPv6 address ($VM2_IP)"
@@ -150,14 +97,14 @@ fi
 
 # --- Test: Both VMs connected to public peer ---
 
-vm1_peer=$($CHVM exec "$VM1_NAME" -- netstat -tn 2>&1) || true
+vm1_peer=$(exec_in "$VM1_NAME" netstat -tn 2>&1) || true
 if echo "$vm1_peer" | grep -q ":9651.*ESTABLISHED"; then
     pass "VM1 connected to public mycelium peer"
 else
     skip "VM1 connected to public mycelium peer" "No ESTABLISHED connection to any peer"
 fi
 
-vm2_peer=$($CHVM exec "$VM2_NAME" -- netstat -tn 2>&1) || true
+vm2_peer=$(exec_in "$VM2_NAME" netstat -tn 2>&1) || true
 if echo "$vm2_peer" | grep -q ":9651.*ESTABLISHED"; then
     pass "VM2 connected to public mycelium peer"
 else
@@ -171,7 +118,7 @@ fi
 ping_ok=false
 if [ -n "$VM2_IP" ]; then
     for attempt in 1 2 3 4 5 6; do
-        ping_output=$($CHVM exec "$VM1_NAME" -- ping -6 -c 3 -W 15 "$VM2_IP" 2>&1) || true
+        ping_output=$(exec_in "$VM1_NAME" ping -6 -c 3 -W 15 "$VM2_IP" 2>&1) || true
         if echo "$ping_output" | grep -q "bytes from"; then
             ping_ok=true
             break
@@ -191,7 +138,7 @@ fi
 # --- Test: VM2 can ping VM1 via mycelium ---
 
 if [ -n "$VM1_IP" ] && $ping_ok; then
-    ping_output=$($CHVM exec "$VM2_NAME" -- ping -6 -c 3 -W 15 "$VM1_IP" 2>&1) || true
+    ping_output=$(exec_in "$VM2_NAME" ping -6 -c 3 -W 15 "$VM1_IP" 2>&1) || true
     if echo "$ping_output" | grep -q "bytes from"; then
         pass "VM2 can ping VM1 via mycelium ($VM1_IP)"
     else
@@ -205,7 +152,7 @@ fi
 
 # --- Test: Mycelium address visible via inspect ---
 
-vm1_inspect_ip=$($CHVM inspect "$VM1_NAME" --check-mycelium-health 2>&1) || true
+vm1_inspect_ip=$("$CHVM" inspect "$VM1_NAME" --check-mycelium-health 2>&1) || true
 if echo "$vm1_inspect_ip" | grep -q "mycelium_ip"; then
     pass "Mycelium IP visible in chvm inspect"
 else
@@ -228,7 +175,7 @@ fi
 
 # --- Test: Record original mycelium PID ---
 
-original_pid=$($CHVM exec "$VM1_NAME" -- pidof mycelium 2>&1) || true
+original_pid=$(exec_in "$VM1_NAME" pidof mycelium 2>&1) || true
 if [ -n "$original_pid" ]; then
     pass "Mycelium process running (PID $original_pid)"
 else
@@ -239,11 +186,11 @@ fi
 
 if [ -n "$original_pid" ]; then
     # Kill the mycelium process inside the guest
-    $CHVM exec "$VM1_NAME" -- kill -9 "$original_pid" >/dev/null 2>&1 || true
+    exec_in "$VM1_NAME" kill -9 "$original_pid" >/dev/null 2>&1 || true
 
     # Verify it's dead
     sleep 1
-    dead_check=$($CHVM exec "$VM1_NAME" -- pidof mycelium 2>&1) || true
+    dead_check=$(exec_in "$VM1_NAME" pidof mycelium 2>&1) || true
     if [ -z "$dead_check" ] || [ "$dead_check" != "$original_pid" ]; then
         pass "Mycelium process killed successfully"
     else
@@ -253,7 +200,7 @@ if [ -n "$original_pid" ]; then
     # --- Test: Health status shows unhealthy while mycelium is dead ---
 
     if [ -z "$dead_check" ]; then
-        killed_health=$($CHVM inspect "$VM1_NAME" --check-mycelium-health 2>&1) || true
+        killed_health=$("$CHVM" inspect "$VM1_NAME" --check-mycelium-health 2>&1) || true
         if echo "$killed_health" | grep -q '"mycelium_health": "unhealthy"'; then
             pass "Mycelium health is 'unhealthy' after kill"
         else
@@ -265,7 +212,7 @@ if [ -n "$original_pid" ]; then
     restart_ok=false
     for attempt in 1 2 3 4 5; do
         sleep 2
-        new_pid=$($CHVM exec "$VM1_NAME" -- pidof mycelium 2>&1) || true
+        new_pid=$(exec_in "$VM1_NAME" pidof mycelium 2>&1) || true
         if [ -n "$new_pid" ] && [ "$new_pid" != "$original_pid" ]; then
             restart_ok=true
             break
@@ -284,7 +231,7 @@ if [ -n "$original_pid" ]; then
         iface_recovered=false
         for attempt in 1 2 3 4 5; do
             sleep 2
-            recovered_addr=$($CHVM exec "$VM1_NAME" -- ip -6 addr show dev mycelium scope global 2>&1) || true
+            recovered_addr=$(exec_in "$VM1_NAME" ip -6 addr show dev mycelium scope global 2>&1) || true
             if echo "$recovered_addr" | grep -q "inet6"; then
                 iface_recovered=true
                 RECOVERED_IP=$(echo "$recovered_addr" | grep "inet6" | head -1 | awk '{print $2}' | cut -d/ -f1)
@@ -300,7 +247,7 @@ if [ -n "$original_pid" ]; then
 
         # --- Test: Health status shows healthy after restart ---
 
-        health_inspect=$($CHVM inspect "$VM1_NAME" --check-mycelium-health 2>&1) || true
+        health_inspect=$("$CHVM" inspect "$VM1_NAME" --check-mycelium-health 2>&1) || true
         if echo "$health_inspect" | grep -q '"mycelium_health": "healthy"'; then
             pass "Mycelium health is 'healthy' after restart"
         else
@@ -311,9 +258,4 @@ else
     skip "Mycelium auto-restart tests" "Mycelium process not running, cannot test restart"
 fi
 
-# Cleanup
-cleanup_vm "$VM1_NAME"
-cleanup_vm "$VM2_NAME"
-
 test_end
-export_results
