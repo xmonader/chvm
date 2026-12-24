@@ -108,7 +108,6 @@ impl StorageBackend for VirtioFsBackend {
                 "usr/bin/mycelium",
                 "mycelium",
                 &["/usr/local/bin/mycelium", "/usr/bin/mycelium"],
-                Some(".chvm/bin/mycelium"),
             )?;
         }
 

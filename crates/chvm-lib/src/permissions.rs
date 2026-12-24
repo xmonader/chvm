@@ -13,6 +13,15 @@ pub fn is_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
 
+/// The user who called chvm through sudo or doas.
+pub fn invoker_uid() -> Option<u32> {
+    let name = std::env::var("SUDO_USER")
+        .or_else(|_| std::env::var("DOAS_USER"))
+        .ok()?;
+    let user = nix::unistd::User::from_name(&name).ok()??;
+    Some(user.uid.as_raw())
+}
+
 /// Whether the effective user belongs to the `chvm` access group, either via
 /// a supplementary group or the primary group.
 pub fn in_access_group() -> bool {

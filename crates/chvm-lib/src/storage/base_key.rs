@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::utils::invoking_user_home;
-
 /// Bump when the way bases are built changes in a way the inputs don't show.
 const LAYOUT_VERSION: &str = "1";
 
@@ -60,10 +58,10 @@ pub(super) fn current(inject_mycelium: bool) -> anyhow::Result<String> {
         .join(release.trim())
         .join("kernel");
     let injected = Injected {
-        chvm_init: hash_first(CHVM_INIT_PATHS, Some(".chvm/bin/chvm-init"))?,
-        busybox: hash_first(BUSYBOX_PATHS, None)?,
+        chvm_init: hash_first(CHVM_INIT_PATHS)?,
+        busybox: hash_first(BUSYBOX_PATHS)?,
         mycelium: if inject_mycelium {
-            Some(hash_first(MYCELIUM_PATHS, Some(".chvm/bin/mycelium"))?)
+            Some(hash_first(MYCELIUM_PATHS)?)
         } else {
             None
         },
@@ -97,9 +95,8 @@ fn hash_modules(modules_dir: &Path) -> anyhow::Result<Vec<Option<String>>> {
         .collect()
 }
 
-fn hash_first(paths: &[&str], home_suffix: Option<&str>) -> anyhow::Result<Option<String>> {
-    let in_home = home_suffix.and_then(|suffix| invoking_user_home().map(|h| h.join(suffix)));
-    hash_first_path(paths.iter().map(PathBuf::from).chain(in_home))
+fn hash_first(paths: &[&str]) -> anyhow::Result<Option<String>> {
+    hash_first_path(paths.iter().map(PathBuf::from))
 }
 
 /// Hash the first candidate that exists.
