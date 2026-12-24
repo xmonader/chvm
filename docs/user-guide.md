@@ -119,6 +119,8 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--rootfs <DIR>`                     |                | Use local rootfs directory; `<IMAGE>` is still required, but ignored |
 | `--mycelium-peers <ADDR>`            | from config    | Mycelium peer addresses (repeatable), only with `--network mycelium` |
 
+`--memory` must have room for the guest's kernel: at least 45 MB for the custom kernel, and about 82 MB for one extracted from an Ubuntu host. Less is refused with the exact minimum. The workload needs memory on top of that.
+
 Suffixes of sizes are `k`, `m`, `g` and `t`, in upper or lower case, for powers of 1024. Without one, `--memory` is in MB, and `--disk-size` and `--storage-quota` are in bytes.
 
 Defaults for `--cpus`, `--memory`, `--storage`, `--disk-size`, `--storage-quota`, `--network` and `--kernel` can be set in [config.json](#configjson). The command, environment and settings are passed on the kernel command line, which is limited to 2047 bytes; a VM that exceeds it is refused.

@@ -35,4 +35,9 @@ assert_eq "exec -e NAME does the same" "inherited" \
 assert_failure "A variable without a name is refused" \
     "$CHVM" create --network none --name "${TEST_PREFIX}-noname" -e =x alpine:latest
 
+rc=0
+output=$(run_fg --rm --memory 16 --name "${TEST_PREFIX}-tiny" alpine:latest true 2>&1) || rc=$?
+assert_eq "Too little memory for the kernel is refused" 125 "$rc"
+assert_contains "The error names the minimum" "needs at least" "$output"
+
 test_end

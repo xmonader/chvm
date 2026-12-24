@@ -405,6 +405,8 @@ impl VmManager {
     /// running. On error the caller releases whatever `state` says was taken.
     async fn launch(&mut self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
         check_volumes(&state.vm_config.mounts)?;
+        // The default kernel may be another one by now.
+        check_memory(&state.vm_config)?;
         self.release_leftovers(state).await?;
         let ch_bin =
             hypervisor::process::resolve_ch_binary(self.config.cloud_hypervisor_bin.as_deref())?;
@@ -455,7 +457,9 @@ impl VmManager {
             vmm.kill().await;
             return Err(e);
         }
-        vmm.wait_until_running(START_TIMEOUT).await?;
+        vmm.wait_until_running(START_TIMEOUT)
+            .await
+            .map_err(|e| hint_at_memory(e, state.vm_config.memory_mb))?;
 
         state.start_in_progress = false;
         // A completed start cancels any stop request recorded by an earlier
@@ -953,6 +957,7 @@ impl VmManager {
         if let Some(user) = &vm_config.init.user {
             validate_user(user)?;
         }
+        check_memory(&vm_config)?;
         hypervisor::cmdline::check_length(&expected_cmdline(&vm_config))?;
         Ok(vm_config)
     }
@@ -1462,6 +1467,38 @@ fn validate_storage_options(storage_backend: &str, opts: &CreateOptions) -> Resu
         other => Err(ChvmError::ConfigError(format!(
             "invalid storage backend: {other}"
         ))),
+    }
+}
+
+/// Refuse less memory than the kernel needs to be loaded.
+fn check_memory(config: &VmConfig) -> Result<()> {
+    let kernel = Path::new(&config.kernel.path);
+    match crate::kernel::required_memory_mb(kernel) {
+        Some(required) if u64::from(config.memory_mb) < required => {
+            Err(ChvmError::ConfigError(format!(
+                "{} MB of memory is not enough: the kernel {} needs at least {required} MB, \
+                 and the workload more",
+                config.memory_mb,
+                kernel.display()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The hypervisor calls a kernel that does not fit into memory invalid.
+fn hint_at_memory(error: ChvmError, memory_mb: u32) -> ChvmError {
+    const PLENTY_MB: u32 = 256;
+    match error {
+        ChvmError::ProcessError(message)
+            if memory_mb < PLENTY_MB && message.contains("Kernel Loader") =>
+        {
+            ChvmError::ProcessError(format!(
+                "{message}\nThe VM may have too little memory for its kernel: \
+                 it has {memory_mb} MB, try --memory {PLENTY_MB}"
+            ))
+        }
+        error => error,
     }
 }
 
@@ -3219,6 +3256,39 @@ mod tests {
         opts.working_dir = Some("etc".into());
         let err = manager.create(opts).await.unwrap_err().to_string();
         assert!(err.contains("absolute path"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn memory_that_does_not_fit_the_kernel_is_refused() {
+        let (tmp, mut manager, mut opts) = creatable();
+        let kernel = tmp.path().join("vmlinux");
+        let segment = (1, 16 << 20, 20 << 20);
+        std::fs::write(&kernel, crate::kernel::tests::vmlinux(&[segment])).unwrap();
+        opts.memory_mb = Some(43);
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(
+            err.contains("43 MB") && err.contains("at least 44 MB"),
+            "{err}"
+        );
+
+        let mut opts = create_options(&kernel, &tmp.path().join("rootfs"));
+        opts.memory_mb = Some(44);
+        let state = manager.create(opts).await.unwrap();
+        // The kernel is replaced by a bigger one.
+        let segment = (1, 16 << 20, 60 << 20);
+        std::fs::write(&kernel, crate::kernel::tests::vmlinux(&[segment])).unwrap();
+        let err = manager.start(&state.id).await.unwrap_err().to_string();
+        assert!(err.contains("at least 84 MB"), "{err}");
+    }
+
+    #[test]
+    fn an_invalid_kernel_with_little_memory_gets_a_hint() {
+        let error = |text: &str| ChvmError::ProcessError(text.into());
+        let invalid = "Kernel Loader: Invalid bzImage";
+        let hint = |e, mb| hint_at_memory(e, mb).to_string().contains("--memory");
+        assert!(hint(error(invalid), 64));
+        assert!(!hint(error(invalid), 512));
+        assert!(!hint(error("no KVM"), 64));
     }
 
     #[test]
