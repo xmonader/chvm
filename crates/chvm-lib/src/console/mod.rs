@@ -135,7 +135,9 @@ fn open_pty(path: &Path) -> Result<AsyncFd<File>> {
             with_context(e)
         });
     }
-    AsyncFd::new(pty).map_err(with_context)
+    // SAFETY: the `AsyncFd` owns the file, which therefore stays open, and it is
+    // only ever borrowed immutably, so its descriptor never changes.
+    unsafe { AsyncFd::register(pty) }.map_err(|e| with_context(e.into()))
 }
 
 /// Why the relay between the terminal and the serial line ended.
