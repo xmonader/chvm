@@ -367,6 +367,10 @@ pub struct ListArgs {
     /// Show all containers (default shows only running)
     #[arg(short, long)]
     pub all: bool,
+
+    /// Print only the IDs
+    #[arg(short, long)]
+    pub quiet: bool,
 }
 
 #[derive(clap::Args)]

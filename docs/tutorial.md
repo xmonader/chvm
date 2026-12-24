@@ -223,7 +223,7 @@ Verify it stopped:
 sudo chvm list --all
 ```
 
-The VM should show status `stopped`. Remove it:
+The VM should show status `stopped`, with the exit code of its command. Remove it:
 
 ```bash
 sudo chvm rm tutorial-vm

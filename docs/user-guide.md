@@ -315,22 +315,24 @@ Use this as the first diagnostic step when a VM won't boot, when `chvm attach` c
 List VMs.
 
 ```
-chvm list [-a]
+chvm list [-a] [-q]
 ```
 
 Aliases: `chvm ps`, `chvm ls`
 
-| Option      | Description                          |
-| ----------- | ------------------------------------ |
-| `-a, --all` | Show all VMs (default: running only) |
+| Option        | Description                          |
+| ------------- | ------------------------------------ |
+| `-a, --all`   | Show all VMs (default: running only) |
+| `-q, --quiet` | Print only the IDs                   |
 
-A VM that ended by itself or was stopped is `stopped`, whatever its exit code. A VM that crashed or could not start is `failed`.
+A VM that ended by itself or was stopped is `stopped`, followed by the exit code of its command, if it reported one: `stopped (3)`. A VM that crashed or could not start is `failed`. `PORTS` shows the published ports of running VMs, as `HOST->GUEST/PROTOCOL`.
 
 ```bash
 chvm list              # Running VMs only
 chvm list --all        # All VMs including stopped
 chvm ps                # Alias
 chvm ls -a             # Alias with --all
+chvm rm -f $(chvm list -aq)   # Remove all VMs
 ```
 
 ---

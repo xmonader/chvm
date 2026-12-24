@@ -164,8 +164,11 @@ sudo chvm prune
 # List running VMs
 sudo chvm list
 
-# List all VMs (including stopped)
+# List all VMs (including stopped, with their exit codes)
 sudo chvm list --all
+
+# Only the IDs, for scripts
+sudo chvm list -q
 
 # Show detailed VM info as JSON
 sudo chvm inspect myvm
