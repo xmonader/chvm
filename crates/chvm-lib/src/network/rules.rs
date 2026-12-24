@@ -146,7 +146,7 @@ fn is_rule_spec(mut spec: &[String]) -> bool {
         let known = match flag.as_str() {
             "-m" => matches!(value.as_str(), "comment" | "addrtype" | "conntrack"),
             "-j" => matches!(value.as_str(), "ACCEPT" | "DROP" | "DNAT" | "MASQUERADE"),
-            "-p" => matches!(value.as_str(), "tcp" | "udp" | "ARP" | "IPv4"),
+            "-p" => matches!(value.as_str(), "tcp" | "udp" | "ARP" | "IPv4" | "IPv6"),
             "-s" | "-d" | "-i" | "-o" | "--dport" | "--dst-type" | "--ctstate" | "--comment"
             | "--to-destination" | "--ip-src" | "--ip-proto" | "--ip-dport" | "--arp-ip-src" => {
                 !value.starts_with(['-', '!'])
@@ -301,7 +301,10 @@ pub fn bridge_rules(bridge: &str) -> Vec<Rule> {
 /// enabled. PREROUTING rather than FORWARD, because only it precedes both the
 /// bridge's MAC learning and the split into bridged and host-bound frames.
 ///
-/// IPv6 is not filtered: chvm assigns no IPv6 address to compare with.
+/// All IPv6 is dropped, as chvm assigns no IPv6 address to anyone. The bridge
+/// has IPv6 disabled as well (see [`super::bridge::ensure_bridge`]), which
+/// keeps guests from the host even without ebtables; the rule here also covers
+/// frames bridged to other guests.
 pub fn anti_spoof_rules(vm_id: &str, vm_ip: &str, mac: Option<&str>) -> Vec<Rule> {
     let (tap, ip) = (tap_device_name(vm_id), bare_ip(vm_ip));
     let mut specs = Vec::new();
@@ -309,6 +312,7 @@ pub fn anti_spoof_rules(vm_id: &str, vm_ip: &str, mac: Option<&str>) -> Vec<Rule
         specs.push(format!("-i {tap} -s ! {mac} -j DROP"));
     }
     specs.extend([
+        format!("-p IPv6 -i {tap} -j DROP"),
         format!("-p ARP -i {tap} --arp-ip-src ! {ip} -j DROP"),
         // A DHCP client has no address yet.
         format!("-p IPv4 -i {tap} --ip-src 0.0.0.0 --ip-proto udp --ip-dport 67 -j ACCEPT"),
@@ -711,12 +715,13 @@ mod tests {
             specs,
             [
                 "-i tap-01234567 -s ! 52:54:00:00:00:01 -j DROP",
+                "-p IPv6 -i tap-01234567 -j DROP",
                 "-p ARP -i tap-01234567 --arp-ip-src ! 192.168.200.2 -j DROP",
                 "-p IPv4 -i tap-01234567 --ip-src 0.0.0.0 --ip-proto udp --ip-dport 67 -j ACCEPT",
                 "-p IPv4 -i tap-01234567 --ip-src ! 192.168.200.2 -j DROP",
             ]
         );
-        assert_eq!(anti_spoof_rules(VM, "192.168.200.2", None).len(), 3);
+        assert_eq!(anti_spoof_rules(VM, "192.168.200.2", None).len(), 4);
     }
 
     #[test]
