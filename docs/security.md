@@ -64,7 +64,7 @@ The rules for the default bridge, in the order a packet meets them. The full tab
 | ----- | ---- |
 | Bridge port | Isolated: guests cannot send to each other directly |
 | `net.ipv6.conf.chvm0.disable_ipv6=1` | The host has no IPv6 address on the bridge and drops all IPv6 that arrives on it, to itself or to be routed on |
-| `ebtables` nat PREROUTING, per VM | Drops all IPv6 frames, and frames whose MAC address, ARP sender or IPv4 source is not the one assigned to the VM |
+| `ebtables` nat PREROUTING, per VM | Drops all IPv6 and VLAN-tagged frames, and frames whose MAC address, ARP sender or IPv4 source is not the one assigned to the VM |
 | `iptables` raw PREROUTING | Drops packets from or to `127.0.0.0/8` that do not come from the host itself. Added with the first published port, because forwarding `127.0.0.1` needs `route_localnet` on the bridge |
 | `iptables` nat | DNAT for published ports; masquerading for traffic from guests that leaves the bridge |
 | `iptables` filter `CHVM-FWD-chvm0` | To guests: replies, and connections to published ports (`CHVM-PUB-chvm0`); everything else is dropped. From guests: allowed if the source is in the subnet |
@@ -96,7 +96,7 @@ What chvm does **not** provide (and you should not expect):
 - **There is no IPv6 networking.** chvm assigns no IPv6 addresses, and blocks IPv6 between guests and the host, including link-local. A mycelium daemon on the host therefore does not discover guests on `chvm0` by itself; they peer over IPv4. A bridge that already existed when you upgraded chvm is closed at the next VM start.
 - **The mycelium overlay is not filtered.** It is IPv6 that only exists inside the guest and reaches its peers encrypted over IPv4: whatever a VM serves on its mycelium address can be reached by everyone on that network.
 - **With `net.bridge.bridge-nf-call-iptables=1`**, which Docker usually sets, guests cannot reach each other's published ports. Isolation is not weakened.
-- **Without `ebtables`**, VMs start with a warning, and a guest can use the addresses of others. The host stays closed to IPv6, which needs no `ebtables`. `chvm doctor` reports a missing `ebtables` and `br_netfilter` setting.
+- **Without `ebtables`**, VMs start with a warning, and a guest can use the addresses of others, also in frames tagged with VLAN id 0. The host stays closed to IPv6, which needs no `ebtables`. `chvm doctor` reports a missing `ebtables` and `br_netfilter` setting.
 - **Early versions changed the owner of host files.** If you have used a chvm that kept its data in `~/.chvm`, check the host: see [Upgrading](upgrading.md).
 
 ## Reporting

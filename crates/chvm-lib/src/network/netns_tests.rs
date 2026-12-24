@@ -13,7 +13,7 @@
 //! peer lives in a "guest" network namespace.
 
 use std::io::{Read, Write};
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
@@ -251,6 +251,52 @@ fn check_guest_cannot_reach_host_over_ipv6() {
     exec::add_rule(&drop_rule).unwrap();
 }
 
+/// Guest B cannot spoof its address in a frame tagged with VLAN id 0, which
+/// the host would take like an untagged one.
+fn check_guest_cannot_tag_past_the_filters() {
+    let socket = UdpSocket::bind("192.168.200.1:5302").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let delivered = || {
+        within("bbbbbbbb", || {
+            let guest = UdpSocket::bind("192.168.200.77:0").unwrap();
+            guest.send_to(b"spoofed", "192.168.200.1:5302").unwrap();
+        });
+        socket.recv(&mut [0; 16]).is_ok()
+    };
+    // Not from sysfs, which shows the namespace it was mounted in.
+    let link = sh(&format!("ip -o link show dev {BRIDGE}"));
+    let mut words = link.split_whitespace();
+    words.find(|w| *w == "link/ether").unwrap();
+    let bridge_mac = words.next().unwrap();
+
+    for (protocol, rule) in [("802.1Q", "802_1Q"), ("802.1ad", "0x88a8")] {
+        let ip = "ip -n bbbbbbbb";
+        sh(&format!(
+            "{ip} link add link eth0 name v0 type vlan proto {protocol} id 0"
+        ));
+        sh(&format!("{ip} link set v0 up"));
+        sh(&format!("{ip} addr add 192.168.200.77/32 dev v0"));
+        sh(&format!("{ip} route add 192.168.200.1/32 dev v0"));
+        // Replies arrive untagged, so resolving the host would fail.
+        sh(&format!(
+            "{ip} neigh add 192.168.200.1 lladdr {} dev v0",
+            bridge_mac
+        ));
+        assert!(!delivered(), "{protocol}");
+
+        let drop_rule = rules::anti_spoof_rules(B.id, B.ip, None)
+            .into_iter()
+            .find(|r| r.spec.iter().any(|s| s == rule))
+            .unwrap();
+        exec::remove_rule(&drop_rule.delete_command()).unwrap();
+        assert!(delivered(), "{protocol}: the probe itself must work");
+        exec::add_rule(&drop_rule).unwrap();
+        sh(&format!("{ip} link delete v0"));
+    }
+}
+
 /// A guest that routes 127.0.0.1 to the host instead of its own loopback.
 fn check_guest_cannot_reach_host_loopback() {
     let ns = "ip netns exec bbbbbbbb";
@@ -317,6 +363,7 @@ async fn scenario() {
         check_paths("A", *value == 1);
         check_guest_cannot_spoof();
         check_guest_cannot_reach_host_over_ipv6();
+        check_guest_cannot_tag_past_the_filters();
 
         let owned = start(&OPEN, &[], false).await;
         serve("dddddddd", "0.0.0.0:80", "open");
