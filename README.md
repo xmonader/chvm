@@ -9,7 +9,6 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 - **Docker-like CLI** -- `chvm run`, `chvm exec`, `chvm attach`, `chvm console`, `chvm stop`, `chvm rm`
 - **OCI image support** -- Pull images from Docker Hub and other OCI-compatible registries
 - **Registry authentication** -- `chvm login`/`chvm logout` with credentials stored in `~/.docker/config.json`
-- **Fast boot** -- MicroVMs start in 2-5 seconds
 - **Copy-on-write disks** -- Per-VM qcow2 overlays over an immutable per-image base: instant disk creation, grow-only resize
 - **TAP networking** -- Bridge-based networking with NAT, port forwarding, and DNS
 - **Mycelium networking** -- Opt-in peer-to-peer IPv6 overlay network with automatic binary injection
