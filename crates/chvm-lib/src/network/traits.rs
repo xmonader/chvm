@@ -40,6 +40,8 @@ pub struct NetworkResult {
     pub bridge: Option<String>,
     pub mycelium_enabled: bool,
     pub mycelium_peers: Vec<String>,
+    /// The second NIC of `mycelium-host`.
+    pub mycelium_link: Option<crate::network::mycelium_host::Link>,
     /// Everything setup created for this VM. Persist it, and pass it to
     /// [`crate::network::teardown_owned`] to undo the setup.
     pub ownership: NetworkOwnership,

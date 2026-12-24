@@ -227,6 +227,7 @@ The whole line must fit into 2047 bytes, which is checked when a VM is created a
 - `chvm.gw=192.168.200.1` -- Gateway
 - `chvm.dns=192.168.1.1` -- DNS servers
 - `chvm.mycelium_peer=tcp://...,tcp://...` -- Mycelium peers
+- `chvm.myc6=<address>,<mac>,<mtu>` -- The second NIC of `mycelium-host`
 - `chvm.mounts_b64=...` -- Volume mount mappings
 
 ---
@@ -294,7 +295,19 @@ Extends TAP networking by passing mycelium peer addresses to the guest via kerne
 
 `chvm inspect --check-mycelium-health` probes the guest (via vsock exec) for its mycelium IPv6 address and process, and updates `network_state.mycelium_ip` and `network_state.mycelium_health`. Until then, `mycelium_ip` is `null`.
 
+### Mycelium-Host Backend
+
+**File:** `crates/chvm-lib/src/network/mycelium_host.rs`
+
+TAP networking plus a routed TAP `tap6-<id>` for one address of the host node's /64: `ip6tables` and `iptables` rules, a `/128` route, and a policy rule with a routing table of its own that sends the VM's overlay traffic to the chosen node's TUN. The module's comment has the full rule set. `--check-mycelium-health` checks that the host's node still owns the address and that the guest has it.
+
 The binary is searched like [chvm-init](user-guide.md#helper-binaries).
+
+### LanNetwork
+
+**File:** `crates/chvm-lib/src/network/lan.rs`
+
+For `--network lan`: adds the VM's TAP to a bridge that the host already has, with per-VM `ebtables` filters and, where `br_netfilter` is active, rules accepting its frames in `FORWARD`. It changes nothing else about the bridge. In the guest, `chvm-init` gets the address with its own DHCP client (`dhcp.rs`), and tells the host over vsock which one it has. See [Security](security.md#lan-mode).
 
 ---
 

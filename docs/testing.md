@@ -106,6 +106,9 @@ tests/
   26_storage_quota.sh      # --storage-quota keeps its data
   27_group_access.sh       # permissions, and what the chvm group and others can see
   28_stdio.sh              # stdin, stdout, stderr and terminals of run and exec, logs
+  29_disks.sh              # Data disks: persistence, one VM at a time, :ro, removal
+  30_lan.sh                # --network lan, in network namespaces with a DHCP server
+  31_mycelium_host.sh      # --network mycelium-host, in network namespaces of its own
 ```
 
 The beginning of each file says what it covers.
@@ -160,7 +163,7 @@ Unit tests are inline in the modules of all three crates. Run them with:
 cargo test --workspace
 ```
 
-They need neither root nor KVM. The firewall test in `network/netns_tests.rs`, which checks the packet paths in unprivileged network namespaces, is ignored by default because it needs iptables, ebtables and unprivileged user namespaces. Run it with `cargo test -p chvm-lib netns -- --ignored`.
+They need neither root nor KVM. The firewall test in `network/netns_tests.rs`, which checks the packet paths in unprivileged network namespaces, is ignored by default because it needs iptables, ebtables and unprivileged user namespaces. `network/lan_netns_tests.rs` does the same for LAN mode, and `network/mycelium_host_netns_tests.rs` for the filters of `mycelium-host`, which needs ip6tables. Run them with `cargo test -p chvm-lib netns -- --ignored`.
 
 ## Continuous Integration
 

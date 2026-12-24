@@ -107,13 +107,17 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--storage <TYPE>`                   | virtiofs       | Storage backend: `block` or `virtiofs`               |
 | `--disk-size <SIZE>`                 |                | Root disk size, `block` only (`2G`, `1536M`)         |
 | `--storage-quota <SIZE>`             |                | Limit on what the guest can write to its root filesystem, `virtiofs` only |
-| `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, or `none`           |
+| `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, `mycelium-host`, `lan`, or `none` |
+| `--bridge <NAME>`                    | from config    | Bridge of the host to join, only with `--network lan` |
+| `--ip <ADDRESS/PREFIX>`              | from DHCP      | Static address, only with `--network lan`            |
+| `--gateway <ADDRESS>`                |                | Default gateway of `--ip`                            |
 | `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable); not without a network |
 | `-e, --env <NAME[=VALUE]>`           |                | Environment variable (repeatable), see [below](#environment-of-the-command) |
 | `--env-file <FILE>`                  |                | File of environment variables (repeatable), see [below](#environment-of-the-command) |
 | `-u, --user <USER[:GROUP]>`          | image's user   | User to run the command as, by name or ID            |
 | `-w, --workdir <DIR>`                | image's        | Directory to run the command in; must exist in the guest |
 | `-v, --volume <HOST:GUEST[:ro]>`     |                | Volume mount (repeatable)                            |
+| `--disk <NAME:PATH[:ro]>`            |                | Attach a [data disk](#data-disks) (repeatable)       |
 | `--kernel <PATH>`                    |                | Custom kernel path                                   |
 | `-d, --detach`                       | false          | Run in background                                    |
 | `-i, --interactive`                  | false          | Pass stdin to the command                            |
@@ -122,6 +126,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--rm`                               | false          | Remove VM when it exits                              |
 | `--rootfs <DIR>`                     |                | Use local rootfs directory; `<IMAGE>` is still required, but ignored |
 | `--mycelium-peers <ADDR>`            | from config    | Mycelium peer addresses (repeatable), only with `--network mycelium` |
+| `--mycelium-expose <PORT>`           | none           | What the overlay may connect to: `PORT`, `PORT/udp` or `all` (repeatable), only with `--network mycelium-host` |
 
 `--memory` must have room for the guest's kernel: at least 45 MB for the custom kernel, and about 82 MB for one extracted from an Ubuntu host. Less is refused with the exact minimum. The workload needs memory on top of that.
 
@@ -379,7 +384,7 @@ Aliases: `chvm ps`, `chvm ls`
 | `-a, --all`   | Show all VMs (default: running only) |
 | `-q, --quiet` | Print only the IDs                   |
 
-A VM that ended by itself or was stopped is `stopped`, followed by the exit code of its command, if it reported one: `stopped (3)`. A VM that crashed or could not start is `failed`. `PORTS` shows the published ports of running VMs, as `HOST->GUEST/PROTOCOL`.
+A VM that ended by itself or was stopped is `stopped`, followed by the exit code of its command, if it reported one: `stopped (3)`. A VM that crashed or could not start is `failed`. `PORTS` shows the published ports of running VMs, as `HOST->GUEST/PROTOCOL`, and for a VM in [LAN mode](#lan-networking) its address.
 
 ```bash
 chvm list              # Running VMs only
@@ -510,6 +515,20 @@ chvm prune [-y]
 
 ---
 
+### chvm disk
+
+Manage [data disks](#data-disks).
+
+```
+chvm disk create <NAME> --size <SIZE>
+chvm disk list                          # or ls
+chvm disk rm <NAME>...                  # or remove
+```
+
+`list` shows each disk's capacity, the space it takes up on the host, and the VMs it is attached to, with those that are running marked. All of these need root.
+
+---
+
 ### chvm doctor
 
 Check system requirements and optionally clean up leaked resources.
@@ -627,7 +646,7 @@ VMs cannot connect to each other directly, and ports that are not published are 
 
 Starting fails if the host already has a route that overlaps `192.168.200.0/24`.
 
-If no static IP is passed via the kernel cmdline, the guest init falls back to DHCP.
+If no static IP is passed via the kernel cmdline, the guest init falls back to a DHCP client of the image. (LAN mode uses its own.)
 
 ### Port Forwarding
 
@@ -650,7 +669,7 @@ While the VM runs, its `cloud-hypervisor` process holds the port, so a program t
 
 ### Mycelium Networking
 
-[Mycelium](https://github.com/threefoldtech/mycelium) provides a peer-to-peer IPv6 overlay network. Each VM gets a globally-unique IPv6 address derived from a generated key pair. It is only used with `--network mycelium`, or if the config makes it the default.
+[Mycelium](https://github.com/threefoldtech/mycelium) provides a peer-to-peer IPv6 overlay network. With `--network mycelium`, described here, every VM runs a node of its own; to use the node of the host instead, see [Mycelium Through the Host](#mycelium-through-the-host). Each VM gets a globally-unique IPv6 address derived from a generated key pair. It is only used with `--network mycelium`, or if the config makes it the default.
 
 > **Note:** With the default public peers, every service that listens on the VM's mycelium address can be reached by anyone on that network. chvm does not filter it.
 
@@ -715,6 +734,112 @@ MYC2_IP=$(chvm inspect myc2 --check-mycelium-health | jq -r '.network_state.myce
 chvm exec myc1 ping -6 -c 4 "$MYC2_IP"
 ```
 
+### LAN Networking
+
+With `--network lan` a VM is a machine of its own on a network of your host: it gets an address there, and every machine on that network reaches all its ports. Nothing is translated or forwarded.
+
+```bash
+chvm run -d --name web --network lan --bridge br0 alpine:latest sleep 3600
+chvm list                      # PORTS shows the address of the VM
+chvm run -d --name db --network lan --bridge br0 \
+  --ip 192.168.1.50/24 --gateway 192.168.1.1 alpine:latest sleep 3600
+```
+
+`lan_bridge` in [config.json](#configjson) saves the `--bridge`; with `default_network_mode` set to `lan` as well, plain `chvm run` puts VMs on the LAN. These settings are fixed when the VM is created.
+
+#### The bridge is yours
+
+chvm needs a Linux bridge that already exists and is up. It never creates, configures or deletes it, its addresses or routes; it only adds and removes its own TAP device. `chvm0`, the bridge of TAP mode, is refused.
+
+To put VMs on your wired network, the Ethernet interface has to be a port of the bridge, and the host's address has to move to the bridge. Set this up with the tool that manages your network, and keep another way into a remote machine while you do. With netplan, for example:
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    eno1: {}
+  bridges:
+    br0:
+      interfaces: [eno1]
+      dhcp4: true
+      macaddress: "aa:bb:cc:dd:ee:ff"   # that of eno1, to keep the host's address
+      parameters:
+        stp: false
+```
+
+- A Wi-Fi interface cannot be bridged like this: an access point only accepts frames from the MAC address that signed on.
+- Many hosting providers and hypervisors drop frames with MAC addresses they do not know. There a VM gets no answer unless they are allowed.
+- With spanning tree on, a new port passes nothing for a while (30 seconds by default), and the VM gets its address only after that.
+
+#### Addresses
+
+- **DHCP** (default): chvm's guest init has a DHCP client of its own, so the image needs none. It renews the lease as long as the VM runs, sends the VM's name as host name, and uses the DNS servers and search domain of the lease (those of the host if it has none). Booting waits up to 10 seconds for a lease before the command starts; the client keeps trying after that. The client asks the server to answer by broadcast, and a server that ignores this is not heard.
+- **Static**: `--ip 192.168.1.50/24`, with `--gateway` for a default route. DNS servers are those of the host, as in TAP mode. Nothing checks that the address is free.
+
+`chvm inspect` and `chvm list` ask a running DHCP VM for its address over vsock and record it in `network_state.ip_address`; the `chvm` group sees the last one recorded.
+
+The MAC address is random, locally administered (`02:...`), and stays with the VM, so a DHCP server gives it the same address again. See `network_state.mac_address` to make a reservation for it.
+
+IPv6 is left to the network: the guest configures itself from router advertisements of your routers, as any Linux machine does.
+
+#### Docker and other firewalls
+
+With `net.bridge.bridge-nf-call-iptables=1`, which Docker sets, frames that a bridge forwards pass the host's `FORWARD` chain, and Docker's policy there drops them. chvm then adds rules that accept the frames of the VM's own TAP device, and removes them with the VM. They come first, so rules of yours in `FORWARD` do not filter this VM's traffic. If you start Docker, or reload a firewall, while a LAN VM runs and it loses its network, stop and start the VM.
+
+#### What differs from TAP mode
+
+- `-p` is refused: every port of the VM is reachable at its address.
+- VMs on the bridge reach each other directly.
+- `exec`, `attach` and `logs` work as always: they use vsock, not the network.
+
+See [Security](security.md#lan-mode) for what this opens.
+
+### Mycelium Through the Host
+
+If the host already runs a mycelium node, a VM can use it instead of running its own: `--network mycelium-host`. The VM gets the usual network (`eth0`, NAT, `-p`) and a second NIC, `eth1`, with one address out of the /64 that the host's node owns. The guest needs no mycelium binary, no key and no peers.
+
+```bash
+sudo chvm run -d --name web --network mycelium-host --mycelium-expose 80 nginx:alpine
+sudo chvm inspect web | jq -r .network_state.mycelium_ip
+```
+
+#### What the host needs
+
+- A running mycelium node with a TUN device (not `--no-tun`). chvm finds it by the address the TUN holds, a /7 in `400::/7`. With several such nodes, name the one to use in `config.json`: `"mycelium_interface": "mycelium"`.
+- `ip6tables`. Without it, VMs of this mode do not start.
+- IPv6 forwarding, `net.ipv6.conf.all.forwarding=1`. **chvm does not switch it on.** It changes the whole host: the host stops accepting router advertisements, and so can lose its IPv6 address and default route, unless `accept_ra` is 2 on the uplink; and it routes between all its interfaces unless a firewall says otherwise. To switch it on (replace `eth0` with the interface of your IPv6 default route, `ip -6 route show default`):
+
+  ```bash
+  sudo sysctl -w net.ipv6.conf.eth0.accept_ra=2
+  sudo sysctl -w net.ipv6.conf.all.forwarding=1
+  ```
+
+  Put both into a file in `/etc/sysctl.d/` to keep them after a reboot.
+
+`chvm doctor` says whether the mode is usable, and why not.
+
+#### Who can reach whom
+
+From the VM, everything in `400::/7` except the host itself can be reached through `eth1`. From the overlay, **nothing can reach the VM** unless you say so, apart from replies to connections it made:
+
+| Option | The overlay can connect to |
+| ------ | -------------------------- |
+| (none) | nothing, not even ping |
+| `--mycelium-expose 80 --mycelium-expose 53/udp` | TCP port 80 and UDP port 53 |
+| `--mycelium-expose all` | every port, and ping |
+
+`-p` stays IPv4 only. The host cannot connect to a VM's mycelium address, and VMs of one host cannot reach each other over mycelium, not even exposed ports.
+
+#### Address
+
+The address is derived from the VM's ID and the node's /64, so it stays the same over stop and start. If the host's node gets another key, its /64 changes: a running VM keeps the old address, which no longer works (`chvm inspect --check-mycelium-health` says `unhealthy`), and gets one in the new /64 when it is started again.
+
+The guest reaches `400::/7` only; this mode does not give it IPv6 access to anything else.
+
+#### Checksums
+
+`eth1` takes packets whose checksum is not finished, as virtio network devices usually can. It has to: mycelium (seen with 0.7.9) merges what it receives into large packets with a wrong partial checksum, which does no harm as long as nobody computes the rest. So a capture in the guest shows wrong checksums, and a guest that forwards what arrives on `eth1` on to another machine or network may pass on corrupt packets.
+
 ### No Networking
 
 ```bash
@@ -772,6 +897,29 @@ The host path must be an existing directory, and the guest path must be absolute
 
 `:ro` is enforced on the host, by virtiofsd's `--readonly` option. If the installed virtiofsd does not have it (1.10.0 does not), read-only volumes are refused. A volume that cannot be set up makes the start fail.
 
+### Data Disks
+
+A data disk is block storage that is not part of any VM and outlives all of them. Unlike a volume, it is a filesystem of the guest's own, which the host never mounts.
+
+```bash
+chvm disk create pgdata --size 10G
+chvm run -d --name db --disk pgdata:/var/lib/data alpine:latest sleep infinity
+chvm rm -f db
+chvm run --rm --disk pgdata:/mnt alpine:latest ls /mnt   # the data is still there
+```
+
+The disk is a sparse file, `/var/lib/chvm/disks/<name>.img`, with an ext4 filesystem: it takes up only what has been written. It works with both storage backends, and `--disk` can be repeated for up to 8 disks. Names are up to 20 letters, digits, `_`, `.` and `-`; the minimum size is 16M.
+
+- The disk must exist before a VM is created with it. The guest mounts it at the path before the command starts, creating the directory if needed. If it cannot be mounted, the VM ends with exit code 125 without running the command, and `chvm logs` or the output of `run` says why. As with volumes, `run -d` and `start` have already returned by then.
+- The path must be absolute, and not `/` or anything in `/proc`, `/sys` or `/dev`. Two disks, or a disk and a volume, cannot have the same path; one may be inside the other.
+- **A disk is used by one VM at a time.** Several stopped VMs may have it attached; starting one while another is running is refused.
+- A new disk belongs to root, as does its `lost+found` directory. For a command that runs as another user (`-u`, or the image's), run `chown` on the mount point once.
+- With `:ro` the hypervisor refuses writes, whatever the guest does.
+- `chvm stop`, and the end of the command, unmount the disk cleanly. If a VM is killed (`stop --time 0`, `rm -f`, a crash of the host), what had not been synced is lost, and ext4 replays its journal at the next mount. A `:ro` disk cannot be recovered that way: attach it once without `:ro`.
+- Removing a VM never deletes its disks, and neither do `prune` and `doctor --gc`. Only `chvm disk rm` does, and it refuses while any VM, running or not, has the disk attached.
+
+There is no resizing, no attaching to a running VM, and no sharing between running VMs. To get at the data from the host, mount the image (`mount -o loop`) while no VM uses it.
+
 ---
 
 ## Configuration
@@ -800,12 +948,14 @@ All fields are optional. Command-line options take precedence over them. A file 
 | ----- | ------- | ----------- |
 | `default_vcpu` | `1` | Number of vCPUs |
 | `default_memory_mb` | `512` | Memory in MB |
-| `default_network_mode` | `"tap"` | `tap`, `mycelium` or `none` |
+| `default_network_mode` | `"tap"` | `tap`, `mycelium`, `mycelium-host`, `lan` or `none` |
+| `lan_bridge` | none | Bridge of the host that VMs in [LAN mode](#lan-networking) join |
 | `default_storage_backend` | `"virtiofs"` | `virtiofs` or `block` |
 | `default_block_disk_size_mb` | `null` | Default for `--disk-size`, in MB |
 | `default_virtiofs_quota_mb` | `null` | Default for `--storage-quota`, in MB |
 | `default_bridge` | `"chvm0"` | Name of the bridge, up to 15 characters |
 | `default_mycelium_peers` | two public peers | Peers for `--network mycelium` without `--mycelium-peers` |
+| `mycelium_interface` | `null` | TUN device of the host's mycelium node, for `mycelium-host` on a host with several |
 | `kernel_path` | `null` | Kernel to boot instead of the default one |
 | `virtiofsd_bin` | `null` | virtiofsd to use instead of the one found |
 | `cloud_hypervisor_bin` | `null` | Cloud Hypervisor to use instead of the one found; `CHVM_CH_BIN` takes precedence |

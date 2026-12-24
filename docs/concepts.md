@@ -83,6 +83,8 @@ Kernel cmdline: root=/dev/vda rw
 
 **Volumes** (`-v`) are independent of the backend: a `virtiofsd` per volume serves the host directory itself, so guest writes end up on the host.
 
+**Data disks** (`--disk`) are independent of it too. Each is an ext4 image of its own in `disks/`, which outlives VMs, given to the guest as a virtio-blk device after the root disk. The device's serial number is the disk's name, and the guest finds it by that, not by the order of devices. One starting or running VM holds a disk at a time.
+
 ### Networking
 
 **TAP (default):** Each VM gets a TAP device attached to a Linux bridge (`chvm0`, subnet `192.168.200.0/24`). The host acts as the gateway at `192.168.200.1`. NAT masquerading provides internet access. DNS is taken from the host.
@@ -94,6 +96,14 @@ Internet <-- NAT --> chvm0 bridge (192.168.200.1) <-- TAP --> VM (192.168.200.x)
 A VM gets the first address that no other active VM has. VMs are isolated: they reach each other only through published ports, and other machines reach only published ports.
 
 **Mycelium (opt-in):** Extends TAP networking with a peer-to-peer IPv6 overlay. The `mycelium` binary is injected into the guest and started by chvm-init. Each VM gets a globally-unique IPv6 address.
+
+**LAN (opt-in):** The TAP device is a port of a bridge that the host already has, and the VM is a machine on that network: it gets its address from the DHCP server there (or `--ip`), and is reachable on all ports. chvm does not manage that bridge.
+
+```
+LAN <--> eth0 <-- br0 (yours) --> TAP --> VM (address from the LAN)
+```
+
+**Mycelium through the host (opt-in):** TAP networking plus a second, routed NIC with one address of the /64 that the host's mycelium node owns. The node delivers that /64 to the host, which routes single addresses of it to VMs and filters them. No mycelium in the guest.
 
 **None:** No network configuration. vsock (exec/attach) still works.
 
@@ -135,6 +145,7 @@ console=ttyS0 console=hvc0 root=/dev/vda rw init=/chvm-init panic=1
   chvm.dns=192.168.1.1
   chvm.mycelium_peer=tcp://188.40.132.242:9651,tcp://136.243.47.186:9651
   chvm.mounts_b64=<base64(mount0=/mnt/data)>
+  chvm.mounts_b64=<base64(disk:rw:pgdata=/var/lib/data)>
 ```
 
 This avoids needing a secondary config file or network-based configuration. The line is limited to 2047 bytes, and it is visible in the host's process list, including the values of environment variables.
@@ -378,6 +389,7 @@ All VM state is on disk as JSON + files:
       layer-0-<hash>.tar.gz     # Raw downloaded layers
       layer-1-<hash>.tar.gz
   base-images/                   # ext4 bases of --rootfs directories
+  disks/                         # Data disks: <name>.img
   bin/                           # Optional: chvm-init, mycelium, busybox
   public/                        # Copies for the chvm group, see security.md
   vms/

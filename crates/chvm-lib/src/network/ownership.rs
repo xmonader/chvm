@@ -7,6 +7,7 @@
 //! is reassigned to other VMs.
 
 use super::exec::{self, Removal};
+use super::mycelium_host;
 use super::rules::{tap_device_name, Program, RuleCommand};
 pub use crate::vm::state::NetworkOwnership;
 
@@ -62,7 +63,13 @@ pub fn teardown_owned(vm_id: &str, ownership: &NetworkOwnership) -> TeardownOutc
     teardown_with(
         vm_id,
         ownership,
-        &mut exec::remove_device,
+        &mut |device| {
+            if device.starts_with(mycelium_host::TAP_PREFIX) {
+                mycelium_host::remove_link(device)
+            } else {
+                exec::remove_device(device)
+            }
+        },
         &mut exec::remove_rule,
     )
 }
@@ -76,6 +83,7 @@ fn teardown_with(
     let mut outcome = TeardownOutcome::default();
     let mut left = NetworkOwnership {
         tap_device: None,
+        mycelium_tap: None,
         iptables_rules: Vec::new(),
         ..ownership.clone()
     };
@@ -92,10 +100,29 @@ fn teardown_with(
         }
     }
 
+    if let Some(tap) = &ownership.mycelium_tap {
+        let result = if *tap == mycelium_host::tap_name(vm_id) {
+            remove_device(tap)
+        } else {
+            Err("refused: not this VM's TAP device".into())
+        };
+        if !outcome.note(format!("TAP device {tap}"), result) {
+            left.mycelium_tap = Some(tap.clone());
+        }
+    }
+
     for record in &ownership.iptables_rules {
         let result = match RuleCommand::parse_owned_delete(record, vm_id) {
             None => Err("refused: not a delete of a rule owned by this VM".into()),
             Some(c) if c.program == Program::Ebtables && left.tap_device.is_some() => {
+                Err("kept: its TAP device still exists".into())
+            }
+            Some(command)
+                if left
+                    .mycelium_tap
+                    .as_deref()
+                    .is_some_and(|tap| command.args.iter().any(|arg| arg == tap)) =>
+            {
                 Err("kept: its TAP device still exists".into())
             }
             Some(command) => remove_rule(&command),
@@ -105,7 +132,7 @@ fn teardown_with(
         }
     }
 
-    if left.tap_device.is_some() || !left.iptables_rules.is_empty() {
+    if left.tap_device.is_some() || left.mycelium_tap.is_some() || !left.iptables_rules.is_empty() {
         outcome.remaining = Some(left);
     }
     outcome
@@ -143,6 +170,7 @@ mod tests {
         }];
         NetworkOwnership {
             tap_device: Some("tap-01234567".into()),
+            mycelium_tap: None,
             bridge: Some("chvm0".into()),
             ip_address: Some("192.168.200.2/24".into()),
             iptables_rules: port_forward_rules(VM, "chvm0", "192.168.200.2/24", &forwards)

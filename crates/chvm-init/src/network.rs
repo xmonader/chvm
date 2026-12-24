@@ -17,6 +17,8 @@ pub fn setup_network() -> Result<(), Box<dyn std::error::Error>> {
     let mut ip_addr = None;
     let mut gateway = None;
     let mut dns_servers = Vec::new();
+    // In LAN mode without a static address: the name to ask for a lease with.
+    let mut dhcp_name = None;
 
     for part in cmdline.split_whitespace() {
         if let Some(val) = part.strip_prefix("chvm.ip=") {
@@ -33,6 +35,10 @@ pub fn setup_network() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(val) = part.strip_prefix("gw=") {
                 gateway = Some(val.to_string());
             }
+        }
+
+        if let Some(val) = part.strip_prefix("chvm.dhcp=") {
+            dhcp_name = Some(val.to_string());
         }
 
         if let Some(val) = part.strip_prefix("chvm.dns=") {
@@ -74,7 +80,12 @@ pub fn setup_network() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        setup_dns(&dns_servers);
+        setup_dns(&dns_servers, None);
+    } else if let Some(name) = dhcp_name {
+        println!("[init] Asking for an address with DHCP...");
+        crate::dhcp::start(name, dns_servers);
+        // The lease says which DNS servers to use; there may be none yet.
+        return Ok(());
     } else {
         println!("[init] No static IP configured, trying DHCP...");
         let dhcp_clients = [
@@ -105,13 +116,13 @@ pub fn setup_network() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if !found {
-            setup_dns(&dns_servers);
+            setup_dns(&dns_servers, None);
         }
     }
 
     // Always ensure DNS
     if !Path::new("/etc/resolv.conf").exists() {
-        setup_dns(&dns_servers);
+        setup_dns(&dns_servers, None);
     }
 
     Ok(())
@@ -276,14 +287,42 @@ unsafe fn add_default_route(
     ifname: &str,
     gateway: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let gateway: Ipv4Addr = gateway.parse()?;
-    let ifname = CString::new(ifname)?;
+    add_route(sock, ifname, Some(gateway.parse()?))
+}
 
+/// The default route through `gateway`.
+unsafe fn add_route(
+    sock: libc::c_int,
+    ifname: &str,
+    gateway: Option<Ipv4Addr>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut route: libc::rtentry = std::mem::zeroed();
     route.rt_dst = sockaddr_from_ipv4(Ipv4Addr::UNSPECIFIED);
-    route.rt_gateway = sockaddr_from_ipv4(gateway);
+    route.rt_gateway = sockaddr_from_ipv4(gateway.unwrap_or(Ipv4Addr::UNSPECIFIED));
     route.rt_genmask = sockaddr_from_ipv4(Ipv4Addr::UNSPECIFIED);
     route.rt_flags = libc::RTF_UP | libc::RTF_GATEWAY;
+    add_rtentry(sock, ifname, route)
+}
+
+/// A route to one host on the link of `ifname`.
+unsafe fn add_route_to(
+    sock: libc::c_int,
+    ifname: &str,
+    host: Ipv4Addr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut route: libc::rtentry = std::mem::zeroed();
+    route.rt_dst = sockaddr_from_ipv4(host);
+    route.rt_genmask = sockaddr_from_ipv4(Ipv4Addr::BROADCAST);
+    route.rt_flags = libc::RTF_UP | libc::RTF_HOST;
+    add_rtentry(sock, ifname, route)
+}
+
+unsafe fn add_rtentry(
+    sock: libc::c_int,
+    ifname: &str,
+    mut route: libc::rtentry,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ifname = CString::new(ifname)?;
     route.rt_dev = ifname.as_ptr() as *mut libc::c_char;
 
     if libc::ioctl(sock, libc::SIOCADDRT as _, &route) != 0 {
@@ -324,6 +363,62 @@ fn sockaddr_to_ipv4(sa: libc::sockaddr) -> Result<Ipv4Addr, Box<dyn std::error::
     Ok(Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes()))
 }
 
+/// Give `ifname` a leased address. Unlike a static one, its router may be
+/// outside the subnet, as some providers have it.
+pub fn configure_leased(
+    ifname: &str,
+    cidr: &str,
+    router: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    configure_static_ipv4(ifname, cidr, None)?;
+    let Some(router) = router else {
+        return Ok(());
+    };
+    let router: Ipv4Addr = router.parse()?;
+    with_socket(|sock| {
+        if unsafe { add_route(sock, ifname, Some(router)) }.is_ok() {
+            return Ok(());
+        }
+        // Say that the router is on this link, then try again.
+        unsafe {
+            add_route_to(sock, ifname, router)?;
+            add_route(sock, ifname, Some(router))
+        }
+    })
+}
+
+/// Take the IPv4 address of `ifname`, and with it its routes.
+pub fn remove_ipv4(ifname: &str) -> Result<(), Box<dyn std::error::Error>> {
+    with_socket(|sock| unsafe {
+        set_ifreq_sockaddr(sock, ifname, libc::SIOCSIFADDR as _, Ipv4Addr::UNSPECIFIED)
+    })
+}
+
+/// The IPv4 address of `ifname` with its prefix length, if it has one.
+pub fn ipv4_of(ifname: &str) -> Option<String> {
+    let mut found = None;
+    with_socket(|sock| unsafe {
+        let address = get_ifreq_sockaddr(sock, ifname, libc::SIOCGIFADDR as _)?;
+        let mask = get_ifreq_sockaddr(sock, ifname, libc::SIOCGIFNETMASK as _)?;
+        found = Some(format!("{address}/{}", u32::from(mask).leading_ones()));
+        Ok(())
+    })
+    .ok()?;
+    found
+}
+
+fn with_socket(
+    work: impl FnOnce(libc::c_int) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if sock < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let result = work(sock);
+    unsafe { libc::close(sock) };
+    result
+}
+
 /// Write a file. A symlink that leads nowhere is replaced: images often link
 /// resolv.conf to a file that a service such as systemd-resolved would create.
 fn write_through_dangling_link(path: &Path, content: &str) -> std::io::Result<()> {
@@ -349,9 +444,10 @@ fn ensure_hosts(path: &Path) {
     }
 }
 
-fn setup_dns(servers: &[String]) {
+pub fn setup_dns(servers: &[String], search: Option<&str>) {
     let config = format!(
-        "# Generated by CHVM init\n{}",
+        "# Generated by CHVM init\n{}{}",
+        search.map_or(String::new(), |domain| format!("search {domain}\n")),
         servers
             .iter()
             .map(|s| format!("nameserver {s}\n"))

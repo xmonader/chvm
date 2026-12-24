@@ -36,6 +36,15 @@ pub struct ShutdownRequest {
     pub grace_ms: u64,
 }
 
+/// Asks which IPv4 address the guest has on its network interface, sent like a
+/// [`ShutdownRequest`]. The guest answers with it, or with nothing, as the
+/// output of a command.
+/// NOTE: Keep in sync with Request in chvm-init/src/exec_handler.rs
+#[derive(Debug, Serialize)]
+pub struct AddressRequest {
+    pub address: bool,
+}
+
 /// Framing of everything that follows the request, in both directions:
 /// `[1 byte type][4 bytes big-endian u32 length][payload]`. Data is relayed
 /// verbatim.

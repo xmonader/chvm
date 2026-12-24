@@ -90,12 +90,31 @@ pub fn vm_config(config: &VmConfig, vm_dir: &Path) -> Value {
         }
     }
 
+    attach_data_disks(&mut vm, config);
+
     if let Some(ref tap) = config.network.tap_device {
         let mut net = json!({ "tap": tap });
         if let Some(ref mac) = config.network.mac_address {
             net["mac"] = json!(mac);
         }
         vm["net"] = json!([net]);
+        // The second NIC of `mycelium-host`, which only ever comes with the
+        // first one. With offloads, which the API leaves off: mycelium writes
+        // merged packets to its TUN whose partial checksum is wrong. Neither
+        // the host nor a guest that takes them as partial ever looks at it,
+        // but a host that has to finish the checksum for the guest sends
+        // nothing but corrupt segments.
+        if let (Some(link), Some(nets)) =
+            (&config.network.mycelium_host.link, vm["net"].as_array_mut())
+        {
+            nets.push(json!({
+                "tap": link.tap_device,
+                "mac": link.mac_address,
+                "mtu": link.mtu,
+                "offload_csum": true,
+                "offload_tso": true,
+            }));
+        }
     }
 
     for mount in &config.mounts {
@@ -117,6 +136,26 @@ pub fn vm_config(config: &VmConfig, vm_dir: &Path) -> Value {
     }
 
     vm
+}
+
+/// Add the data disks after the root disk, if there is one. The guest tells
+/// them apart by their serial numbers, not by their order.
+fn attach_data_disks(vm: &mut Value, config: &VmConfig) {
+    let disks = config.disks.iter().filter_map(|disk| {
+        Some(json!({
+            "path": disk.path.as_ref()?,
+            "image_type": "Raw",
+            "backing_files": false,
+            "serial": disk.name,
+            "readonly": disk.read_only,
+        }))
+    });
+    for disk in disks {
+        match vm.get_mut("disks").and_then(Value::as_array_mut) {
+            Some(all) => all.push(disk),
+            None => vm["disks"] = json!([disk]),
+        }
+    }
 }
 
 /// Directory with files the VMM may open only while it starts.
@@ -393,6 +432,8 @@ mod tests {
                 port_forwards: vec![],
                 mycelium_peers: vec![],
                 mycelium_key: None,
+                lan: None,
+                mycelium_host: Default::default(),
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".into()],
@@ -402,6 +443,7 @@ mod tests {
                 stdio: StdioOptions::default(),
             },
             mounts,
+            disks: vec![],
             log_path: None,
             vsock_cid: 3,
             state_dir: Some("/vm".into()),
@@ -600,5 +642,47 @@ mod tests {
         }
         assert_eq!(resolve_ch_binary(Some("/bin/sh")).unwrap(), "/bin/sh");
         assert!(resolve_ch_binary(Some("/nonexistent/ch")).is_err());
+    }
+
+    #[test]
+    fn data_disks_follow_the_root_disk_with_their_serial_numbers() {
+        let disk = |name: &str, read_only| crate::disk::DiskConfig {
+            name: name.into(),
+            target: format!("/{name}"),
+            read_only,
+            path: Some(format!("/disks/{name}.img")),
+        };
+        let data = |name: &str, read_only: bool| {
+            json!({
+                "path": format!("/disks/{name}.img"),
+                "image_type": "Raw",
+                "backing_files": false,
+                "serial": name,
+                "readonly": read_only,
+            })
+        };
+        for rootfs_type in [RootfsType::VirtioBlock, RootfsType::VirtioFs] {
+            let mut config = sample_vm_config(rootfs_type, vec![]);
+            let without = vm_config(&config, Path::new("/vm"));
+            config.disks = vec![disk("a", false), disk("b", true)];
+            let mut with = vm_config(&config, Path::new("/vm"));
+
+            let mut disks = match without.get("disks") {
+                Some(root) => root.as_array().unwrap().clone(),
+                None => Vec::new(),
+            };
+            assert_eq!(
+                disks.len(),
+                usize::from(rootfs_type == RootfsType::VirtioBlock)
+            );
+            disks.extend([data("a", false), data("b", true)]);
+            assert_eq!(with["disks"], Value::Array(disks));
+            // Nothing else is different.
+            match without.get("disks") {
+                Some(root) => with["disks"] = root.clone(),
+                None => drop(with.as_object_mut().unwrap().remove("disks")),
+            }
+            assert_eq!(with, without);
+        }
     }
 }

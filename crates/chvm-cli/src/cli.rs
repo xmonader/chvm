@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 
+use chvm_lib::disk::Disks;
+use chvm_lib::network::mycelium_host::Expose;
 use chvm_lib::paths::Paths;
 use chvm_lib::public::Published;
 use chvm_lib::vm::manager::DEFAULT_STOP_TIMEOUT;
@@ -83,6 +85,30 @@ fn complete_vm(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     candidates
 }
 
+/// Disk names, for whoever may read the data directory: the directory of the
+/// disks is closed to everyone but root.
+fn disk_names(current: &str) -> Vec<String> {
+    let disks = Disks::new(Paths::resolve().disks)
+        .list()
+        .unwrap_or_default();
+    (disks.into_iter().map(|disk| disk.name))
+        .filter(|name| name.starts_with(current))
+        .collect()
+}
+
+fn complete_disk(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
+    let names = current.to_str().map(disk_names).unwrap_or_default();
+    names.into_iter().map(CompletionCandidate::new).collect()
+}
+
+/// The name of `--disk`, up to where the guest path starts.
+fn complete_disk_spec(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
+    let names = current.to_str().map(disk_names).unwrap_or_default();
+    (names.into_iter())
+        .map(|name| CompletionCandidate::new(format!("{name}:/")))
+        .collect()
+}
+
 #[derive(Parser)]
 #[command(
     name = "chvm",
@@ -158,6 +184,9 @@ pub enum Commands {
     /// Setup system dependencies
     Setup(SetupArgs),
 
+    /// Manage data disks
+    Disk(DiskArgs),
+
     /// Manage kernels
     Kernel(KernelArgs),
 
@@ -228,9 +257,21 @@ pub struct VmArgs {
     #[arg(long, value_parser = parse_size_bytes)]
     pub storage_quota: Option<u64>,
 
-    /// Network mode: tap, mycelium or none [default: default_network_mode of the config, or tap]
+    /// Network mode: tap, mycelium, mycelium-host, lan or none [default: default_network_mode of the config, or tap]
     #[arg(long, value_parser = parse_network_mode)]
     pub network: Option<NetworkMode>,
+
+    /// Bridge of the host to join with --network lan [default: lan_bridge of the config]
+    #[arg(long, value_name = "NAME")]
+    pub bridge: Option<String>,
+
+    /// Static address with --network lan, such as 10.0.0.5/24 [default: from DHCP]
+    #[arg(long, value_name = "ADDRESS/PREFIX")]
+    pub ip: Option<String>,
+
+    /// Default gateway of the static address
+    #[arg(long, value_name = "ADDRESS")]
+    pub gateway: Option<String>,
 
     /// Publish ports (HOST:GUEST)
     #[arg(short, long)]
@@ -264,6 +305,10 @@ pub struct VmArgs {
     #[arg(short = 'v', long)]
     pub volume: Vec<String>,
 
+    /// Attach a data disk (NAME:GUEST[:ro]), see `chvm disk`
+    #[arg(long, value_name = "NAME:PATH[:ro]", add = ArgValueCompleter::new(complete_disk_spec))]
+    pub disk: Vec<String>,
+
     /// Kernel path [default: kernel_path of the config, or the installed kernel]
     #[arg(long)]
     pub kernel: Option<String>,
@@ -275,6 +320,11 @@ pub struct VmArgs {
     /// Mycelium peer addresses, with --network mycelium
     #[arg(long)]
     pub mycelium_peers: Vec<String>,
+
+    /// Let the mycelium network connect to this port of the VM, with --network
+    /// mycelium-host: PORT, PORT/udp or all
+    #[arg(long, value_name = "PORT")]
+    pub mycelium_expose: Vec<Expose>,
 
     /// Image reference, and the command to run with its arguments. Options of
     /// chvm go before the image
@@ -489,6 +539,41 @@ pub struct SetupArgs {
     /// What to setup (all, kernel, network)
     #[arg(default_value = "all")]
     pub component: String,
+}
+
+#[derive(clap::Args)]
+pub struct DiskArgs {
+    #[command(subcommand)]
+    pub command: DiskCommands,
+}
+
+#[derive(Subcommand)]
+pub enum DiskCommands {
+    /// Create an empty data disk
+    Create(DiskCreateArgs),
+    /// List data disks and the containers that have them
+    #[command(alias = "ls")]
+    List,
+    /// Delete data disks, with all that is on them
+    #[command(alias = "remove")]
+    Rm(DiskRmArgs),
+}
+
+#[derive(clap::Args)]
+pub struct DiskCreateArgs {
+    /// Disk name
+    pub name: String,
+
+    /// Capacity (for example: 10G); only what is written takes up space
+    #[arg(long, value_parser = parse_size_bytes)]
+    pub size: u64,
+}
+
+#[derive(clap::Args)]
+pub struct DiskRmArgs {
+    /// Disk names
+    #[arg(required = true, value_name = "NAME", add = ArgValueCompleter::new(complete_disk))]
+    pub names: Vec<String>,
 }
 
 #[derive(clap::Args)]

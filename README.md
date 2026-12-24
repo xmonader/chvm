@@ -11,8 +11,11 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 - **Registry authentication** -- `chvm login`/`chvm logout` with credentials stored in `~/.docker/config.json`
 - **Copy-on-write disks** -- Per-VM qcow2 overlays over an immutable per-image base: instant disk creation, grow-only resize
 - **TAP networking** -- Bridge-based networking with NAT, port forwarding, and DNS
+- **LAN networking** -- Opt-in: a VM on an existing bridge of the host, with its own address from DHCP or `--ip`
 - **Mycelium networking** -- Opt-in peer-to-peer IPv6 overlay network with automatic binary injection
+- **Mycelium through the host** -- `--network mycelium-host` gives a VM one address of the host's mycelium node, closed to the overlay until a port is exposed
 - **Volume mounts** -- Share host directories with VMs via virtiofs, read-write or read-only
+- **Data disks** -- Named ext4 disks that outlive their VMs: `chvm disk create`, then `--disk NAME:/path`
 - **Exec & attach** -- Execute commands or get an interactive shell via vsock
 - **Serial rescue console** -- `chvm console` opens an interactive shell on the VM's serial port even if networking or vsock is broken
 - **Faithful exit codes** -- `chvm run` exits with the workload's exit code, and `chvm stop` lets the workload shut down first
@@ -257,6 +260,9 @@ sudo chvm run -d --name myc1 --network mycelium \
 sudo chvm inspect myc1 --check-mycelium-health \
   | jq '.network_state | {mycelium_ip, mycelium_health}'
 
+# On your own network, through a bridge of the host that you set up
+sudo chvm run -d --name lan1 --network lan --bridge br0 alpine:latest sleep 3600
+
 # No networking
 sudo chvm run -d --network none alpine:latest sleep 3600
 ```
@@ -295,6 +301,13 @@ sudo chvm run --rm -v /path/on/host:/mnt/data:ro alpine:latest cat /mnt/data/fil
 # Choose the storage backend, and limit or size what the guest can write
 sudo chvm run --rm --storage virtiofs --storage-quota 4G alpine:latest df -h /
 sudo chvm run --rm --storage block --disk-size 4G alpine:latest df -h /
+
+# A disk that outlives the VM; one running VM at a time can have it
+sudo chvm disk create pgdata --size 10G
+sudo chvm run -d --name db --disk pgdata:/var/lib/data alpine:latest sleep infinity
+sudo chvm disk list
+sudo chvm rm -f db          # the disk and its data stay
+sudo chvm disk rm pgdata    # deletes them
 
 # Use a local rootfs directory instead of an OCI image (an image name is still required, but ignored)
 sudo chvm run --rm --rootfs /path/to/rootfs alpine:latest /bin/sh -c "echo custom rootfs"

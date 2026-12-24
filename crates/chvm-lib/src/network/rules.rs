@@ -36,6 +36,7 @@ pub fn bare_ip(ip: &str) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Program {
     Iptables,
+    Ip6tables,
     Ebtables,
 }
 
@@ -43,6 +44,7 @@ impl Program {
     pub fn name(self) -> &'static str {
         match self {
             Program::Iptables => "iptables",
+            Program::Ip6tables => "ip6tables",
             Program::Ebtables => "ebtables",
         }
     }
@@ -50,6 +52,7 @@ impl Program {
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "iptables" => Some(Program::Iptables),
+            "ip6tables" => Some(Program::Ip6tables),
             "ebtables" => Some(Program::Ebtables),
             _ => None,
         }
@@ -58,7 +61,7 @@ impl Program {
     /// Leading arguments that make concurrent invocations wait for each other.
     pub fn lock_args(self) -> &'static [&'static str] {
         match self {
-            Program::Iptables => &["-w", XTABLES_WAIT_SECS],
+            Program::Iptables | Program::Ip6tables => &["-w", XTABLES_WAIT_SECS],
             Program::Ebtables => &["--concurrent"],
         }
     }
@@ -106,13 +109,13 @@ impl RuleCommand {
         let [t, table, op, chain, spec @ ..] = rest else {
             return None;
         };
-        let known_table = matches!(table.as_str(), "nat" | "filter");
+        let known_table = matches!(table.as_str(), "nat" | "filter" | "raw");
         if t != "-t" || !known_table || op != "-D" || chain.starts_with('-') || !is_rule_spec(spec)
         {
             return None;
         }
         let owned = match program {
-            Program::Iptables => has_pair(spec, "--comment", &vm_tag(vm_id)),
+            Program::Iptables | Program::Ip6tables => has_pair(spec, "--comment", &vm_tag(vm_id)),
             Program::Ebtables => has_pair(spec, "-i", &tap_device_name(vm_id)),
         };
         owned.then_some(Self { program, args })
@@ -138,22 +141,29 @@ fn is_rule_spec(mut spec: &[String]) -> bool {
             return false;
         };
         spec = rest;
+        if flag == "--physdev-is-bridged" {
+            continue;
+        }
         skip_negation(&mut spec);
         let Some((value, rest)) = spec.split_first() else {
             return false;
         };
         spec = rest;
         let known = match flag.as_str() {
-            "-m" => matches!(value.as_str(), "comment" | "addrtype" | "conntrack"),
+            "-m" => matches!(
+                value.as_str(),
+                "comment" | "addrtype" | "conntrack" | "physdev" | "mac" | "icmp6"
+            ),
             "-j" => matches!(value.as_str(), "ACCEPT" | "DROP" | "DNAT" | "MASQUERADE"),
             "-p" => matches!(
                 value.as_str(),
-                "tcp" | "udp" | "ARP" | "IPv4" | "IPv6" | "802_1Q" | "0x88a8"
+                "tcp" | "udp" | "ipv6-icmp" | "ARP" | "IPv4" | "IPv6" | "802_1Q" | "0x88a8"
             ),
             "-s" | "-d" | "-i" | "-o" | "--dport" | "--dst-type" | "--ctstate" | "--comment"
-            | "--to-destination" | "--ip-src" | "--ip-proto" | "--ip-dport" | "--arp-ip-src" => {
-                !value.starts_with(['-', '!'])
-            }
+            | "--to-destination" | "--ip-src" | "--ip-proto" | "--ip-dport" | "--ip-sport"
+            | "--arp-ip-src" | "--arp-mac-src" | "--ip6-proto" | "--ip6-icmp-type"
+            | "--ip6-sport" | "--physdev-in" | "--physdev-out" | "--mac-source"
+            | "--icmpv6-type" => !value.starts_with(['-', '!']),
             _ => false,
         };
         if !known {
@@ -520,12 +530,21 @@ pub struct ListedRule {
 impl ListedRule {
     /// Parse the output of `iptables -t <table> -S`.
     pub fn parse_iptables(table: &str, listing: &str) -> Vec<Self> {
+        Self::parse_listing(Program::Iptables, table, listing)
+    }
+
+    /// Parse the output of `ip6tables -t <table> -S`.
+    pub fn parse_ip6tables(table: &str, listing: &str) -> Vec<Self> {
+        Self::parse_listing(Program::Ip6tables, table, listing)
+    }
+
+    fn parse_listing(program: Program, table: &str, listing: &str) -> Vec<Self> {
         listing
             .lines()
             .map(tokenize)
             .filter(|t| t.len() > 2 && t[0] == "-A")
             .map(|t| Self {
-                program: Program::Iptables,
+                program,
                 table: table.to_string(),
                 chain: t[1].clone(),
                 spec: t[2..].to_vec(),
@@ -559,7 +578,7 @@ impl ListedRule {
 
     pub fn belongs_to(&self, vm_id: &str) -> bool {
         match self.program {
-            Program::Iptables => self.tagged_vm_id() == Some(vm_id),
+            Program::Iptables | Program::Ip6tables => self.tagged_vm_id() == Some(vm_id),
             Program::Ebtables => has_pair(&self.spec, "-i", &tap_device_name(vm_id)),
         }
     }
@@ -661,7 +680,7 @@ mod tests {
             // iptables would delete rule 1, whatever that is.
             "iptables -w 30 -t nat -D PREROUTING 1 -m comment --comment chvm:0123456789ab",
             "iptables -w 30 -t nat -D PREROUTING -m comment --comment chvm:0123456789ab 1",
-            "iptables -w 30 -t raw -D PREROUTING -m comment --comment chvm:0123456789ab -j DROP",
+            "iptables -w 30 -t mangle -D PREROUTING -m comment --comment chvm:0123456789ab -j DROP",
             "iptables -w 30 -t nat -D PREROUTING -m ../x -m comment --comment chvm:0123456789ab",
             "iptables -t nat -D PREROUTING -m comment --comment chvm:0123456789ab -j DROP",
             "ebtables --concurrent -t nat -D PREROUTING 1:9 -i tap-01234567",
@@ -676,7 +695,7 @@ mod tests {
     fn every_iptables_command_waits_for_the_lock() {
         for rule in all_vm_rules() {
             let expected: &[&str] = match rule.program {
-                Program::Iptables => &["-w", "30"],
+                Program::Iptables | Program::Ip6tables => &["-w", "30"],
                 Program::Ebtables => &["--concurrent"],
             };
             assert_eq!(rule.add_command().args[..expected.len()], *expected);

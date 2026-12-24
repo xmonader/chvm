@@ -2,6 +2,7 @@ pub mod attach;
 pub mod console;
 pub mod console_log;
 pub mod create;
+pub mod disk;
 pub mod doctor;
 pub mod events;
 pub mod exec;
@@ -31,6 +32,7 @@ use anyhow::Context;
 use crate::cli::VmArgs;
 use chvm_lib::error::ChvmError;
 use chvm_lib::oci::{registry_from_image_ref, resolve_credentials};
+use chvm_lib::vm::lan::LanOptions;
 use chvm_lib::vm::manager::CreateOptions;
 use chvm_lib::vm::state::{MountConfig, PortForward, StdioOptions};
 use chvm_lib::vm::VmManager;
@@ -187,6 +189,13 @@ pub fn build_create_options(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e: String| anyhow::anyhow!(e))?;
 
+    let disks = args
+        .disk
+        .iter()
+        .map(|d| d.parse())
+        .collect::<std::result::Result<Vec<_>, String>>()
+        .map_err(ChvmError::Usage)?;
+
     let registry = registry_from_image_ref(args.image());
     let credentials = resolve_credentials(&registry);
 
@@ -214,10 +223,17 @@ pub fn build_create_options(
             tty: args.tty,
         },
         mounts,
+        disks,
         kernel_path: args.kernel.clone(),
         detach,
         remove_after,
         mycelium_peers: args.mycelium_peers.clone(),
+        lan: LanOptions {
+            bridge: args.bridge.clone(),
+            address: args.ip.clone(),
+            gateway: args.gateway.clone(),
+        },
+        mycelium_expose: args.mycelium_expose.clone(),
         credentials: Some(credentials),
     })
 }

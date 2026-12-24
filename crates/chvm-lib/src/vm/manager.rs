@@ -6,6 +6,7 @@ use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
+use crate::disk::{check_attachments, DiskConfig};
 use crate::kernel::KernelManager;
 
 use crate::console::exit_code;
@@ -14,6 +15,7 @@ use crate::hypervisor;
 use crate::hypervisor::process::{find_vmms, is_vmm};
 use crate::hypervisor::usage::Usage;
 use crate::network::mycelium::resolve_default_peers;
+use crate::network::mycelium_host::{self, Expose, MyceliumHostNetwork};
 use crate::network::{self, NetworkBackend, SetupConfig, SetupOptions};
 use crate::oci;
 use crate::paths::Paths;
@@ -22,7 +24,10 @@ use crate::vm::builder::{generate_vsock_cid, VmBuilder};
 use crate::vm::cleanup::{self, WritableLayer};
 use crate::vm::command;
 use crate::vm::fsm;
+use crate::vm::lan::{dhcp_param, LanOptions};
 use crate::vm::state::*;
+mod disks;
+
 pub use crate::vm::store::StateStore;
 
 /// How long the hypervisor may take to have the VM running.
@@ -69,7 +74,12 @@ pub struct CreateOptions {
     pub detach: bool,
     pub remove_after: bool,
     pub mycelium_peers: Vec<String>,
+    pub lan: LanOptions,
+    /// What of a `mycelium-host` VM the overlay may connect to.
+    pub mycelium_expose: Vec<Expose>,
     pub credentials: Option<oci::RegistryCredentials>,
+    /// Data disks, which must exist.
+    pub disks: Vec<DiskConfig>,
 }
 
 pub struct ExecOptions {
@@ -310,6 +320,7 @@ impl VmManager {
 
         network::validate_port_forwards(&opts.port_forwards)?;
         self.check_publish(&opts)?;
+        self.check_disks_exist(&opts.disks)?;
 
         let mut vm_id = self.unused_vm_id();
         let mut name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
@@ -341,6 +352,8 @@ impl VmManager {
             vm_config = build_config(self, &vm_id, &name)?;
         }
         self.state_store.ensure_distinct(&vm_id, &name)?;
+        // One may have been removed meanwhile.
+        self.check_disks_exist(&opts.disks)?;
 
         if let Some(digest) = &image_digest {
             self.image_cache = oci::ImageCache::open(&self.paths)?;
@@ -379,10 +392,22 @@ impl VmManager {
     }
 
     /// Refuse published ports for a VM without a network, where they would do
-    /// nothing. `create` does this too; calling it first spares a message about
-    /// pulling the image.
+    /// nothing, and network options that do not fit. `create` does this too;
+    /// calling it first spares a message about pulling the image.
     pub fn check_publish(&self, opts: &CreateOptions) -> Result<()> {
-        if opts.port_forwards.is_empty() || self.network_mode(opts) != NetworkMode::None {
+        let mode = self.network_mode(opts);
+        if let Some(lan) = opts.lan.resolve(mode, &self.config)? {
+            if !opts.port_forwards.is_empty() {
+                return Err(ChvmError::Usage(
+                    "-p/--publish cannot be used with --network lan: the VM has an address \
+                     of its own, where all its ports are reachable"
+                        .into(),
+                ));
+            }
+            network::lan::check_bridge(&lan.bridge, &self.config.default_bridge)
+                .map_err(|e| ChvmError::NetworkError(format!("{e:#}")))?;
+        }
+        if opts.port_forwards.is_empty() || mode != NetworkMode::None {
             return Ok(());
         }
         Err(ChvmError::Usage(match opts.network_mode {
@@ -474,8 +499,7 @@ impl VmManager {
 
         // From here on resources exist that only this process knows of. If it
         // dies, the marker tells the next one to look for them.
-        state.start_in_progress = true;
-        self.state_store.save(state)?;
+        self.mark_starting(state)?;
 
         // Rebuild the runtime kernel cmdline from the pristine base so repeated
         // start/stop cycles don't accumulate stale/duplicate chvm.* parameters.
@@ -507,6 +531,7 @@ impl VmManager {
         self.setup_network(state, vm_dir).await?;
 
         self.prepare_volumes(state, vm_dir).await?;
+        self.attach_disks(state)?;
         hypervisor::cmdline::check_length(&state.vm_config.kernel.cmdline)?;
 
         self.boot(state, vm_dir, &ch_bin).await
@@ -816,6 +841,17 @@ impl VmManager {
         // Single-attempt probe with timeout
         let health_timeout = Duration::from_secs(5);
 
+        if let Some(link) = &state.vm_config.network.mycelium_host.link {
+            let health =
+                tokio::time::timeout(health_timeout, self.check_mycelium_link(&vsock_path, link))
+                    .await
+                    .unwrap_or(MyceliumHealth::Unknown);
+            if let Err(e) = self.record_mycelium_health(&state, None, health) {
+                warn!(vm_id = %state.id, error = %e, "Failed to persist mycelium health update");
+            }
+            return Ok(health);
+        }
+
         let probed_ip = self
             .probe_mycelium_ip_with_timeout(&vsock_path, health_timeout)
             .await;
@@ -836,6 +872,44 @@ impl VmManager {
         }
 
         Ok(health)
+    }
+
+    /// Health of a `mycelium-host` VM: the host's node still owns the VM's
+    /// address, and the guest has it.
+    async fn check_mycelium_link(
+        &self,
+        vsock_path: &str,
+        link: &mycelium_host::Link,
+    ) -> MyceliumHealth {
+        match mycelium_host::check_host(self.config.mycelium_interface.as_deref()) {
+            Ok(node) if node.owns(link.address) => {}
+            Ok(node) => {
+                warn!(
+                    address = %link.address,
+                    prefix = %node.prefix(),
+                    "The host's mycelium node has another prefix now; restart the VM"
+                );
+                return MyceliumHealth::Unhealthy;
+            }
+            Err(e) => {
+                warn!("{e}");
+                return MyceliumHealth::Unhealthy;
+            }
+        }
+        let opts = ExecOptions {
+            cmd: vec!["cat".into(), "/proc/net/if_inet6".into()],
+            env: vec![],
+            working_dir: None,
+            stdio: StdioOptions::default(),
+        };
+        match crate::vsock::proxy::exec_capture(vsock_path, &opts).await {
+            Ok((0, output)) if mycelium_host::has_address(&output, link.address) => {
+                MyceliumHealth::Healthy
+            }
+            Ok((0, _)) => MyceliumHealth::Unhealthy,
+            // The image may have no `cat`.
+            _ => MyceliumHealth::Unknown,
+        }
     }
 
     /// Persist a probe result. The probe took seconds, in which the VM may have
@@ -971,6 +1045,11 @@ impl VmManager {
                 "--mycelium-peers needs --network mycelium, but the network mode is {net_mode}"
             )));
         }
+        if net_mode != NetworkMode::MyceliumHost && !opts.mycelium_expose.is_empty() {
+            return Err(ChvmError::ConfigError(format!(
+                "--mycelium-expose needs --network mycelium-host, but the network mode is {net_mode}"
+            )));
+        }
         if opts.vcpu == Some(0) || opts.memory_mb == Some(0) {
             return Err(ChvmError::ConfigError(
                 "a VM needs at least one vCPU and 1 MB of memory".into(),
@@ -1005,7 +1084,9 @@ impl VmManager {
             .env(opts.env.clone())
             .stdio(opts.stdio)
             .port_forwards(opts.port_forwards.clone())
+            .lan(opts.lan.resolve(net_mode, &self.config)?)
             .mounts(resolve_volumes(&opts.mounts)?)
+            .mycelium_expose(opts.mycelium_expose.clone())
             .mycelium_peers({
                 if net_mode == NetworkMode::Mycelium && opts.mycelium_peers.is_empty() {
                     resolve_default_peers(&self.config.default_mycelium_peers)
@@ -1013,6 +1094,9 @@ impl VmManager {
                     opts.mycelium_peers.clone()
                 }
             });
+
+        check_attachments(&opts.disks, &opts.mounts)?;
+        builder = builder.disks(opts.disks.clone());
 
         if let Some(ic) = image_config {
             builder = builder.image_config(ic);
@@ -1167,12 +1251,20 @@ impl VmManager {
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
             NetworkMode::Mycelium => Box::new(network::mycelium::MyceliumNetwork),
+            NetworkMode::Lan => Box::new(self.lan_network(state)?),
+            NetworkMode::MyceliumHost => Box::new(MyceliumHostNetwork {
+                interface: self.config.mycelium_interface.clone(),
+                expose: state.vm_config.network.mycelium_host.expose.clone(),
+            }),
             NetworkMode::None => return Ok(()),
         };
 
         let allocated_ip = match state.vm_config.network.mode {
-            NetworkMode::Tap | NetworkMode::Mycelium => Some(self.allocate_bridge_ip(state)?),
-            NetworkMode::None => None,
+            NetworkMode::Tap | NetworkMode::Mycelium | NetworkMode::MyceliumHost => {
+                Some(self.allocate_bridge_ip(state)?)
+            }
+            // The LAN assigns it.
+            NetworkMode::Lan | NetworkMode::None => None,
         };
         let allocated_gateway = allocated_ip
             .as_ref()
@@ -1204,7 +1296,8 @@ impl VmManager {
             gateway: result.gateway.clone(),
             mycelium_enabled: result.mycelium_enabled,
             mycelium_peers: result.mycelium_peers.clone(),
-            mycelium_ip: None,
+            // Known at once for `mycelium-host`, asked of the guest otherwise.
+            mycelium_ip: (result.mycelium_link.as_ref()).map(|link| link.address.to_string()),
             mycelium_health: None,
         });
 
@@ -1213,12 +1306,21 @@ impl VmManager {
         state.vm_config.network.gateway = result.gateway.clone();
 
         let peers = Some(result.mycelium_peers.as_slice()).filter(|_| result.mycelium_enabled);
-        let params = network_params(
+        let mut params = network_params(
             result.ip_address.as_deref(),
             result.gateway.as_deref(),
             peers.unwrap_or_default(),
         );
+        params += &dhcp_param(state.vm_config.network.lan.as_ref(), &state.name);
         state.vm_config.kernel.cmdline.push_str(&params);
+        if let Some(link) = &result.mycelium_link {
+            state
+                .vm_config
+                .kernel
+                .cmdline
+                .push_str(&link.cmdline_param());
+        }
+        state.vm_config.network.mycelium_host.link = result.mycelium_link;
 
         // Persist the ownership record and the reserved IP before releasing the allocation lock so concurrent
         // starts cannot pick the same address.
@@ -1330,6 +1432,8 @@ impl VmManager {
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
             NetworkMode::Mycelium => Box::new(network::mycelium::MyceliumNetwork),
+            NetworkMode::Lan => Box::new(self.lan_network(state)?),
+            NetworkMode::MyceliumHost => Box::<MyceliumHostNetwork>::default(),
             NetworkMode::None => return Ok(()),
         };
         backend
@@ -1338,6 +1442,16 @@ impl VmManager {
             .map_err(|e| ChvmError::NetworkError(format!("{e:#}")))?;
         forget_address(state);
         Ok(())
+    }
+
+    fn lan_network(&self, state: &RuntimeState) -> Result<network::lan::LanNetwork> {
+        let lan = state.vm_config.network.lan.clone().ok_or_else(|| {
+            ChvmError::NetworkError("the VM has no bridge on record: create it anew".into())
+        })?;
+        Ok(network::lan::LanNetwork {
+            lan,
+            chvm_bridge: self.config.default_bridge.clone(),
+        })
     }
 
     /// Share the VM's volumes with it, each through a virtiofsd of its own.
@@ -1370,6 +1484,9 @@ impl VmManager {
         state.storage_state = None;
         for mount in &mut state.vm_config.mounts {
             mount.socket = None;
+        }
+        for disk in &mut state.vm_config.disks {
+            disk.path = None;
         }
     }
 
@@ -1507,11 +1624,16 @@ fn forget_address(state: &mut RuntimeState) {
     state.vm_config.network.tap_device = None;
     state.vm_config.network.ip_address = None;
     state.vm_config.network.gateway = None;
+    state.vm_config.network.mycelium_host.link = None;
 }
 
 /// The address a VM holds, whatever its status: a stopped VM that is just being
 /// started has one, and so has one whose rules could not be removed.
 fn reserved_octet(state: &RuntimeState) -> Option<u16> {
+    // An address on another network takes none of the bridge's.
+    if state.vm_config.network.mode == NetworkMode::Lan {
+        return None;
+    }
     state
         .network_ownership
         .as_ref()
@@ -1872,7 +1994,14 @@ fn expected_cmdline(config: &VmConfig) -> String {
     let size = Some((u16::MAX, u16::MAX));
     cmdline.push_str(&stdio_param(config.init.stdio, Some(Client { size })));
     let mode = config.network.mode;
-    if mode != NetworkMode::None {
+    if let Some(lan) = &config.network.lan {
+        cmdline.push_str(&network_params(
+            lan.address.as_deref(),
+            lan.gateway.as_deref(),
+            &[],
+        ));
+        cmdline.push_str(&dhcp_param(Some(lan), &config.name));
+    } else if mode != NetworkMode::None {
         let peers = Some(config.network.mycelium_peers.as_slice())
             .filter(|_| mode == NetworkMode::Mycelium);
         cmdline.push_str(&network_params(
@@ -1880,6 +2009,9 @@ fn expected_cmdline(config: &VmConfig) -> String {
             Some(network::bridge::GATEWAY),
             peers.unwrap_or_default(),
         ));
+        if mode == NetworkMode::MyceliumHost {
+            cmdline.push_str(&mycelium_host::Link::longest_cmdline_param());
+        }
     }
     let mounts: Vec<_> = (config.mounts.iter().enumerate())
         .map(|(i, mount)| (volume_tag(i), mount.target.clone()))
@@ -1888,6 +2020,7 @@ fn expected_cmdline(config: &VmConfig) -> String {
         cmdline.push(' ');
         cmdline.push_str(&param);
     }
+    cmdline.push_str(&disks::cmdline_param(&config.disks));
     cmdline
 }
 
@@ -1927,13 +2060,15 @@ fn validate_user(user: &str) -> Result<()> {
 /// repeated start/stop cycles rebuild them fresh instead of accumulating stale,
 /// duplicated entries (e.g. an old `chvm.ip=` that now belongs to another VM).
 fn strip_runtime_cmdline_params(cmdline: &mut String) {
-    const RUNTIME_PREFIXES: [&str; 6] = [
+    const RUNTIME_PREFIXES: [&str; 8] = [
         "chvm.io=",
         "chvm.ip=",
+        "chvm.dhcp=",
         "chvm.gw=",
         "chvm.dns=",
         "chvm.mycelium_peer=",
         "chvm.mounts_b64=",
+        mycelium_host::CMDLINE_PARAM,
     ];
     let kept: Vec<&str> = cmdline
         .split_whitespace()
@@ -2024,7 +2159,7 @@ mod tests {
     fn strip_runtime_cmdline_params_removes_injected_and_is_idempotent() {
         let base = "console=ttyS0 root=/dev/vda rw chvm.cmd=abc";
         let mut cmdline = format!(
-            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts_b64=bW91bnQwPS9kYXRh chvm.mycelium_peer=tcp://x chvm.io=tty"
+            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts_b64=bW91bnQwPS9kYXRh chvm.mycelium_peer=tcp://x chvm.io=tty chvm.dhcp=web"
         );
         strip_runtime_cmdline_params(&mut cmdline);
         assert_eq!(cmdline, base);
@@ -2067,6 +2202,8 @@ mod tests {
                     port_forwards: vec![],
                     mycelium_peers: vec![],
                     mycelium_key: None,
+                    lan: None,
+                    mycelium_host: Default::default(),
                 },
                 init: InitConfig {
                     cmd: vec!["/bin/sh".to_string()],
@@ -2076,6 +2213,7 @@ mod tests {
                     stdio: StdioOptions::default(),
                 },
                 mounts: vec![],
+                disks: vec![],
                 log_path: None,
                 vsock_cid: 3,
                 state_dir: None,
@@ -2268,10 +2406,13 @@ mod tests {
             working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
+            disks: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
             remove_after: false,
             mycelium_peers: vec![],
+            lan: Default::default(),
+            mycelium_expose: vec![],
             credentials: None,
         };
 
@@ -2334,10 +2475,13 @@ mod tests {
             working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
+            disks: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
             remove_after: false,
             mycelium_peers: vec![],
+            lan: Default::default(),
+            mycelium_expose: vec![],
             credentials: None,
         };
 
@@ -2384,10 +2528,13 @@ mod tests {
             working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
+            disks: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
             remove_after: false,
             mycelium_peers: vec![],
+            lan: Default::default(),
+            mycelium_expose: vec![],
             credentials: None,
         };
 
@@ -2732,7 +2879,7 @@ mod tests {
     }
 
     /// Looks like the VMM of the VM in `vm_dir`.
-    fn sleeping_vmm(vm_dir: &Path) -> std::process::Child {
+    pub(super) fn sleeping_vmm(vm_dir: &Path) -> std::process::Child {
         let socket = vm_dir.join("api.sock");
         // The arguments after `-c` are $0 and up, so sh ignores them.
         let child = std::process::Command::new("sh")
@@ -2925,16 +3072,19 @@ mod tests {
             working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
+            disks: vec![],
             kernel_path: Some(kernel.to_string_lossy().into()),
             detach: false,
             remove_after: false,
             mycelium_peers: vec![],
+            lan: Default::default(),
+            mycelium_expose: vec![],
             credentials: None,
         }
     }
 
     /// A manager with the options for a VM that can be created in it.
-    fn creatable() -> (tempfile::TempDir, VmManager, CreateOptions) {
+    pub(super) fn creatable() -> (tempfile::TempDir, VmManager, CreateOptions) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
         paths.ensure_dirs().unwrap();
@@ -3068,6 +3218,35 @@ mod tests {
         manager.check_port_conflicts(&web).unwrap();
     }
 
+    #[test]
+    fn lan_vms_are_told_how_to_get_their_address() {
+        let config = |address: Option<&str>| {
+            let mut state = make_state("0123456789ab", "web");
+            state.vm_config.network.mode = NetworkMode::Lan;
+            state.vm_config.network.lan = Some(LanConfig {
+                bridge: "br0".into(),
+                address: address.map(Into::into),
+                gateway: None,
+            });
+            expected_cmdline(&state.vm_config)
+        };
+        let dhcp = config(None);
+        assert!(dhcp.contains(" chvm.dhcp=web"), "{dhcp}");
+        assert!(
+            !dhcp.contains("chvm.ip=") && !dhcp.contains("chvm.gw="),
+            "{dhcp}"
+        );
+        let fixed = config(Some("10.0.0.5/24"));
+        assert!(fixed.contains(" chvm.ip=10.0.0.5/24"), "{fixed}");
+        assert!(!fixed.contains("chvm.dhcp="), "{fixed}");
+        assert!(!fixed.contains("chvm.gw="), "{fixed}");
+
+        // Other modes are told nothing new.
+        let mut tap = make_state("0123456789ab", "web");
+        tap.vm_config.network.mode = NetworkMode::Tap;
+        assert!(!expected_cmdline(&tap.vm_config).contains("chvm.dhcp="));
+    }
+
     #[tokio::test]
     async fn create_rejects_invalid_port_forwards() {
         let (_tmp, mut manager, mut opts) = creatable();
@@ -3097,6 +3276,22 @@ mod tests {
         let err = err.to_string();
         assert!(err.contains("default_network_mode"), "{err}");
         assert!(err.contains("config.json"), "{err}");
+        assert_eq!(vm_dirs(&manager), 0);
+    }
+
+    #[tokio::test]
+    async fn create_refuses_lan_options_that_do_not_fit() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.lan.bridge = Some("br0".into());
+        opts.network_mode = Some(NetworkMode::Tap);
+        let err = manager.check_publish(&opts).unwrap_err().to_string();
+        assert!(err.contains("--bridge needs --network lan"), "{err}");
+
+        opts.network_mode = Some(NetworkMode::Lan);
+        opts.port_forwards = vec!["8080:80".parse().unwrap()];
+        let err = manager.create(opts).await.unwrap_err();
+        assert!(matches!(err, ChvmError::Usage(_)), "{err}");
+        assert!(err.to_string().contains("--network lan"), "{err}");
         assert_eq!(vm_dirs(&manager), 0);
     }
 

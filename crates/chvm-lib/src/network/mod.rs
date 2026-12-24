@@ -69,14 +69,24 @@
 //! * Unpublished port from outside the bridge: F4. From another guest: stopped
 //!   by port isolation if sent directly, by F4 if routed through `G`.
 //!
+//! VMs in LAN mode are on a bridge of the host instead, see [`lan`].
+//!
 //! A program of the host that listens on `H` would never see a connection, so
 //! [`host_ports`] refuses such ports, and has the VM's hypervisor hold them.
+//!
+//! `--network mycelium-host` adds a second, routed TAP; see [`mycelium_host`].
 
 pub mod bridge;
 pub mod exec;
 pub mod gc;
 pub mod host_ports;
+pub mod lan;
+#[cfg(test)]
+mod lan_netns_tests;
 pub mod mycelium;
+pub mod mycelium_host;
+#[cfg(test)]
+mod mycelium_host_netns_tests;
 #[cfg(test)]
 mod netns_tests;
 pub mod ownership;

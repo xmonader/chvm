@@ -1,9 +1,12 @@
 mod cmdline_parser;
 mod devices;
+mod dhcp;
+mod disks;
 mod exec_handler;
 pub(crate) mod helpers;
 mod mounts;
 mod mycelium;
+mod mycelium_link;
 mod network;
 mod process;
 mod pty;
@@ -75,11 +78,11 @@ fn main() {
         init_failed("cannot start the reaper thread");
     }
 
-    // Mount additional volumes (needs virtiofs module loaded). Without one of
+    // Mount volumes (needs virtiofs module loaded) and data disks. Without one of
     // them, the workload's data would silently go to the rootfs instead. For
     // the same reason this comes before the exec server: the host takes a VM
     // for started as soon as that answers.
-    if let Err(e) = mounts::mount_volumes(&config.mounts) {
+    if let Err(e) = disks::mount_all(&config.mounts, &config.disks) {
         init_failed(&e);
     }
 
@@ -102,6 +105,11 @@ fn main() {
     // Setup network (best-effort; a leaseless bridge degrades to a no-IP warning)
     if let Err(e) = network::setup_network() {
         eprintln!("[init] Warning: Failed to setup network: {e}");
+    }
+
+    // The second NIC of --network mycelium-host
+    if let Err(e) = mycelium_link::setup() {
+        eprintln!("[init] Warning: Failed to set up the mycelium address: {e}");
     }
 
     // Setup and spawn mycelium if configured
