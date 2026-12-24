@@ -98,7 +98,7 @@ impl ImageCache {
 
         if let Some(existing) = self.index.images.get_mut(&digest) {
             existing.last_used_at = Utc::now();
-            // The new pull was verified; the recorded one may predate that.
+            // The new pull was just verified.
             existing.layer_paths = result.layer_paths.clone();
             if let Some(config) = &result.config {
                 existing.labels = config.labels.clone();
@@ -423,7 +423,7 @@ fn existing_dir(path: Option<&String>) -> Option<String> {
 /// flushed to disk and renamed. On failure nothing is left behind.
 ///
 /// The caller holds the lock for `dest`, so leftovers belong to processes that
-/// died, and an existing `dest` is a partial one from before builds were atomic.
+/// died, one of them perhaps before it could record `dest`, which is replaced.
 fn build_dir(dest: &Path, build: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
     let parent = dest.parent().context("destination has no parent")?;
     let name = dest.file_name().context("destination has no name")?;

@@ -77,7 +77,7 @@ impl StateStore {
                 Ok(state) => {
                     self.states.insert(vm_id, state);
                 }
-                // Removed just now, or left empty by an older chvm.
+                // Removed just now.
                 Err(ChvmError::VmNotFound(_)) => debug!(vm_id = %vm_id, "No state in VM directory"),
                 Err(e) => {
                     warn!(vm_id = %vm_id, error = %e, "Cannot read VM state");
@@ -164,11 +164,7 @@ impl StateStore {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut state: RuntimeState = serde_json::from_slice(&data)?;
-        // A pre-v2 file loads with schema_version 1; upgrade in memory here
-        // and let the next save persist the new version.
-        state.backfill_schema_version();
-        Ok(state)
+        Ok(serde_json::from_slice(&data)?)
     }
 
     /// Store a new VM. Fails if its directory exists.
@@ -357,9 +353,7 @@ impl StateStore {
     /// Whether an ID is in use or would be selected by the name of a VM.
     pub fn is_id_taken(&self, vm_id: &str) -> bool {
         self.states.contains_key(vm_id)
-            || (self.states.values())
-                // Older versions accepted an empty name.
-                .any(|s| !s.name.is_empty() && vm_id.starts_with(&s.name))
+            || (self.states.values()).any(|s| vm_id.starts_with(&s.name))
     }
 
     pub fn exists_by_name(&self, name: &str) -> bool {

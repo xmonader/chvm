@@ -690,41 +690,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn legacy_state_file_deserializes_with_defaults() {
-        // A v1 state.json carries none of the FSM/crash-semantics fields.
-        let mut value = serde_json::to_value(sample_runtime_state()).unwrap();
-        for key in [
-            "schema_version",
-            "stop_requested",
-            "status_since",
-            "transitions",
-        ] {
-            value.as_object_mut().unwrap().remove(key);
-        }
-        let legacy_json = serde_json::to_string(&value).unwrap();
-
-        let state: RuntimeState = serde_json::from_str(&legacy_json).unwrap();
-        assert_eq!(state.status, VmState::Running);
-        assert_eq!(state.schema_version, 1, "absent field means legacy v1");
-        assert!(!state.stop_requested);
-        assert!(state.status_since.is_none());
-        assert!(state.transitions.is_empty());
-    }
-
-    #[test]
-    fn backfill_schema_version_upgrades_legacy_state() {
-        let mut state = sample_runtime_state();
-        state.schema_version = 1;
-        state.backfill_schema_version();
-        assert_eq!(state.schema_version, CURRENT_SCHEMA_VERSION);
-
-        // Already-current state is left alone.
-        let mut current = sample_runtime_state();
-        current.backfill_schema_version();
-        assert_eq!(current.schema_version, CURRENT_SCHEMA_VERSION);
-    }
-
-    #[test]
     fn new_state_files_carry_current_schema_version() {
         let state = sample_runtime_state();
         let value = serde_json::to_value(&state).unwrap();
@@ -832,12 +797,7 @@ pub struct NetworkOwnership {
     pub iptables_rules: Vec<String>,
 }
 
-/// Current on-disk schema version for `RuntimeState` (`state.json`).
-///
-/// Version 1 is everything written before the FSM/crash-semantics work: no
-/// `schema_version`, `stop_requested`, `status_since`, or `transitions`
-/// fields. Such files load via `#[serde(default)]` into schema_version 1 and
-/// are backfilled to `CURRENT_SCHEMA_VERSION` on the next save.
+/// On-disk schema version of `RuntimeState` (`state.json`).
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Bounded ring-buffer capacity for `RuntimeState::transitions`.
@@ -853,11 +813,6 @@ pub struct TransitionRecord {
     pub reason: String,
 }
 
-/// `schema_version` value a pre-v2 state file deserializes to (field absent).
-fn default_legacy_schema_version() -> u32 {
-    1
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeState {
     pub id: String,
@@ -867,7 +822,6 @@ pub struct RuntimeState {
     pub image_digest: Option<String>,
     pub vm_config: VmConfig,
     pub status: VmState,
-    #[serde(default = "default_legacy_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub stop_requested: bool,
@@ -916,13 +870,5 @@ impl RuntimeState {
         }
         self.status = to;
         self.status_since = Some(at);
-    }
-
-    /// Upgrade a state file written by an older chvm in memory; the normal
-    /// save path persists the new `schema_version`.
-    pub fn backfill_schema_version(&mut self) {
-        if self.schema_version < CURRENT_SCHEMA_VERSION {
-            self.schema_version = CURRENT_SCHEMA_VERSION;
-        }
     }
 }

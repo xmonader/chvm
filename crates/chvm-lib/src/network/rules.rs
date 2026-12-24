@@ -3,8 +3,6 @@
 //! Nothing in this file touches the host: it only produces and interprets
 //! argument vectors, so add/check/delete symmetry is unit-testable.
 
-use std::collections::BTreeSet;
-
 use crate::vm::state::PortForward;
 
 /// Seconds an `iptables` call waits for the xtables lock, so that concurrent
@@ -93,12 +91,12 @@ impl RuleCommand {
     /// Parse a persisted delete command, accepting only what chvm could have
     /// recorded for `vm_id`.
     ///
-    /// State files are handed back to the invoking (non-root) user, while
-    /// teardown runs as root. A record is therefore untrusted: it must delete
-    /// from a table chvm uses, carry this VM's tag (or TAP), and otherwise
-    /// consist only of known flags with one value each. That keeps out
-    /// `--modprobe=<program>`, which iptables executes, and rule numbers,
-    /// which would delete another rule whatever tag the record carries.
+    /// Only root can write state files, but a damaged or edited one should not
+    /// break the firewall: a record must delete from a table chvm uses, carry
+    /// this VM's tag (or TAP), and otherwise consist only of known flags with
+    /// one value each. That keeps out `--modprobe=<program>`, which iptables
+    /// executes, and rule numbers, which would delete another rule whatever
+    /// tag the record carries.
     pub fn parse_owned_delete(record: &str, vm_id: &str) -> Option<Self> {
         let mut tokens = record.split_whitespace().map(String::from);
         let program = Program::from_name(&tokens.next()?)?;
@@ -465,35 +463,6 @@ pub fn port_forward_rules(
     rules
 }
 
-/// The untagged rules chvm installed before ownership tracking existed. Only
-/// ever deleted, never added.
-pub fn legacy_port_forward_rules(vm_ip: &str, forwards: &[PortForward]) -> Vec<Rule> {
-    let ip = bare_ip(vm_ip);
-    forwards
-        .iter()
-        .flat_map(|pf| {
-            let (proto, host, guest) = (protocol_of(pf), pf.host_port, pf.guest_port);
-            [
-                (
-                    "PREROUTING",
-                    format!("-p {proto} --dport {host} -j DNAT --to-destination {ip}:{guest}"),
-                ),
-                (
-                    "OUTPUT",
-                    format!(
-                        "-p {proto} -d 127.0.0.1 --dport {host} -j DNAT --to-destination {ip}:{guest}"
-                    ),
-                ),
-                (
-                    "POSTROUTING",
-                    format!("-p {proto} -d {ip} --dport {guest} -j MASQUERADE"),
-                ),
-            ]
-        })
-        .map(|(chain, spec)| Rule::iptables("nat", chain, Placement::Append, &spec))
-        .collect()
-}
-
 /// Split one `iptables -S` line into tokens, honouring its double quotes
 /// (comments are printed as `"chvm:<id>"`).
 pub fn tokenize(line: &str) -> Vec<String> {
@@ -581,54 +550,12 @@ impl ListedRule {
             Program::Ebtables => has_pair(&self.spec, "-i", &tap_device_name(vm_id)),
         }
     }
-
-    /// Guest address if this rule is exactly like an untagged one from a chvm
-    /// that predates ownership tracking. Any further condition means that
-    /// somebody else wrote it, for example to publish a VM's port themselves.
-    pub fn legacy_guest_ip(&self) -> Option<&str> {
-        if self.program != Program::Iptables || self.table != "nat" {
-            return None;
-        }
-        let mut flags: Vec<&str> = self
-            .spec
-            .iter()
-            .map(String::as_str)
-            .filter(|t| t.starts_with(['-', '!']))
-            .collect();
-        flags.sort_unstable();
-        // `iptables -S` prints host addresses with an explicit /32.
-        let dest = value_of(&self.spec, "-d").map(|d| d.strip_suffix("/32").unwrap_or(d));
-        let target = value_of(&self.spec, "-j")?;
-        match (self.chain.as_str(), target, flags.as_slice()) {
-            ("PREROUTING", "DNAT", ["--dport", "--to-destination", "-j", "-m", "-p"]) => {}
-            ("OUTPUT", "DNAT", ["--dport", "--to-destination", "-d", "-j", "-m", "-p"])
-                if dest == Some("127.0.0.1") => {}
-            ("POSTROUTING", "MASQUERADE", ["--dport", "-d", "-j", "-m", "-p"]) => {
-                return dest.filter(|ip| !ip.contains('/'));
-            }
-            _ => return None,
-        }
-        value_of(&self.spec, "--to-destination").and_then(|d| d.split(':').next())
-    }
-}
-
-/// IPs whose legacy rules may be collected: those of idle VMs, minus every
-/// address in use by a live VM (a stopped VM's address gets reassigned).
-pub fn stale_ips<'a>(
-    idle: impl IntoIterator<Item = &'a str>,
-    live: impl IntoIterator<Item = &'a str>,
-) -> BTreeSet<String> {
-    let live: BTreeSet<&str> = live.into_iter().map(bare_ip).collect();
-    idle.into_iter()
-        .map(bare_ip)
-        .filter(|ip| !live.contains(ip))
-        .map(String::from)
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     const VM: &str = "0123456789ab";
 
@@ -806,54 +733,6 @@ mod tests {
             mine[0].delete_command().to_string(),
             "iptables -w 30 -t nat -D PREROUTING -p tcp -m tcp --dport 80 -m comment --comment chvm:0123456789ab -j DNAT --to-destination 192.168.200.2:80"
         );
-        assert_eq!(mine[0].legacy_guest_ip(), None, "tagged is never legacy");
-    }
-
-    #[test]
-    fn legacy_ips_are_extracted_including_slash_32() {
-        let ip_of = |line: &str| {
-            ListedRule::parse_iptables("nat", line)
-                .first()
-                .and_then(|r| r.legacy_guest_ip().map(String::from))
-        };
-        let expected = Some("192.168.200.3".to_string());
-        assert_eq!(ip_of("-A PREROUTING -p tcp -m tcp --dport 8080 -j DNAT --to-destination 192.168.200.3:80"), expected);
-        assert_eq!(ip_of("-A OUTPUT -d 127.0.0.1/32 -p tcp -m tcp --dport 8080 -j DNAT --to-destination 192.168.200.3:80"), expected);
-        assert_eq!(
-            ip_of("-A POSTROUTING -d 192.168.200.3/32 -p tcp -m tcp --dport 80 -j MASQUERADE"),
-            expected
-        );
-        // Somebody's own forwards to a VM, more specific than chvm's were.
-        for foreign in [
-            "-A PREROUTING -i eth0 -p tcp -m tcp --dport 80 -j DNAT --to-destination 192.168.200.3:80",
-            "-A PREROUTING -d 10.0.0.1/32 -p tcp -m tcp --dport 80 -j DNAT --to-destination 192.168.200.3:80",
-            "-A PREROUTING -p tcp -m tcp ! --dport 80 -j DNAT --to-destination 192.168.200.3:80",
-            "-A OUTPUT -d 10.0.0.1/32 -p tcp -m tcp --dport 80 -j DNAT --to-destination 192.168.200.3:80",
-            "-A POSTROUTING -s 10.0.0.0/8 -d 192.168.200.3/32 -p tcp -m tcp --dport 80 -j MASQUERADE",
-            "-A POSTROUTING -d 192.168.200.3/32 -j MASQUERADE",
-        ] {
-            assert_eq!(ip_of(foreign), None, "{foreign}");
-        }
-        // The subnet-wide rule and foreign rules are not per-VM rules.
-        assert_eq!(
-            ip_of("-A POSTROUTING -s 192.168.200.0/24 ! -o chvm0 -j MASQUERADE"),
-            None
-        );
-        assert_eq!(
-            ip_of("-A POSTROUTING -d 192.168.200.0/24 -j MASQUERADE"),
-            None
-        );
-        assert_eq!(ip_of("-A PREROUTING -d 192.168.200.3/32 -j ACCEPT"), None);
-        assert_eq!(ip_of(""), None);
-    }
-
-    #[test]
-    fn stale_ips_never_contain_a_live_vms_address() {
-        let stale = stale_ips(
-            ["192.168.200.2/24", "192.168.200.3"],
-            ["192.168.200.2", "192.168.200.9/24"],
-        );
-        assert_eq!(stale.into_iter().collect::<Vec<_>>(), ["192.168.200.3"]);
     }
 
     #[test]

@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::paths::Paths;
 use crate::vm::state::NetworkMode;
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
@@ -9,9 +8,6 @@ const BYTES_PER_MB: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default = "default_base_dir")]
-    pub base_dir: PathBuf,
-
     #[serde(default = "default_vcpu")]
     pub default_vcpu: u32,
 
@@ -46,9 +42,6 @@ pub struct Config {
     pub default_mycelium_peers: Vec<String>,
 }
 
-fn default_base_dir() -> PathBuf {
-    Paths::resolve().base
-}
 fn default_vcpu() -> u32 {
     1
 }
@@ -74,7 +67,6 @@ fn default_mycelium_peers() -> Vec<String> {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            base_dir: default_base_dir(),
             default_vcpu: default_vcpu(),
             default_memory_mb: default_memory_mb(),
             kernel_path: None,
@@ -159,10 +151,6 @@ impl Config {
         crate::paths::chown_to_invoker(path);
         Ok(())
     }
-
-    pub fn paths(&self) -> Paths {
-        Paths::new(self.base_dir.clone())
-    }
 }
 
 #[cfg(test)]
@@ -222,7 +210,6 @@ mod tests {
     #[test]
     fn test_config_serialization() {
         let config = Config {
-            base_dir: PathBuf::from("/test/base"),
             default_vcpu: 2,
             default_memory_mb: 1024,
             kernel_path: Some("/test/kernel".to_string()),
@@ -264,19 +251,5 @@ mod tests {
         }
         let config = load(r#"{"default_virtiofs_quota_mb": 2}"#).unwrap();
         assert_eq!(config.default_virtiofs_quota(), Some(2 * 1024 * 1024));
-    }
-
-    #[test]
-    fn test_paths_from_config() {
-        let config = Config {
-            base_dir: PathBuf::from("/custom/chvm"),
-            ..Config::default()
-        };
-
-        let paths = config.paths();
-        assert_eq!(paths.base, PathBuf::from("/custom/chvm"));
-        assert_eq!(paths.images, PathBuf::from("/custom/chvm/images"));
-        assert_eq!(paths.vms, PathBuf::from("/custom/chvm/vms"));
-        assert_eq!(paths.kernels, PathBuf::from("/custom/chvm/kernels"));
     }
 }

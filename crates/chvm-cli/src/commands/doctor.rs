@@ -12,7 +12,7 @@ use chvm_lib::hypervisor::process::{is_vmm, resolve_ch_binary};
 use chvm_lib::kernel::{validate_bootable_kernel, KernelManager};
 use chvm_lib::network::exec::{device_exists, list_rules, remove_device, remove_rule, Removal};
 use chvm_lib::network::gc::{try_vm_op_lock, VmOpLock};
-use chvm_lib::network::rules::{stale_ips, tap_device_name};
+use chvm_lib::network::rules::tap_device_name;
 use chvm_lib::network::{teardown_owned, TeardownOutcome};
 use chvm_lib::paths::Paths;
 use chvm_lib::permissions::is_root;
@@ -20,7 +20,7 @@ use chvm_lib::storage::block::{remove_unreferenced_base_image, unreferenced_base
 use chvm_lib::storage::image::find_chvm_init;
 use chvm_lib::storage::overlay::qemu_img;
 use chvm_lib::storage::virtiofs::find_virtiofsd_path;
-use chvm_lib::utils::{find_command, FileLock};
+use chvm_lib::utils::find_command;
 use chvm_lib::vm::manager::StateStore;
 use chvm_lib::vm::state::{RuntimeState, VmState};
 use chvm_lib::vm::VmManager;
@@ -343,14 +343,6 @@ fn vmm_alive(state: &RuntimeState) -> bool {
     (state.vm_config.api_socket_path()).is_some_and(|socket| is_vmm(state.vmm_pid, &socket))
 }
 
-fn vm_ip(state: &RuntimeState) -> Option<&str> {
-    state
-        .network_state
-        .as_ref()
-        .and_then(|ns| ns.ip_address.as_deref())
-        .or(state.vm_config.network.ip_address.as_deref())
-}
-
 async fn gc_cleanup(dry_run: bool) -> anyhow::Result<()> {
     let paths = Paths::resolve();
     if !dry_run {
@@ -385,7 +377,7 @@ async fn gc_cleanup(dry_run: bool) -> anyhow::Result<()> {
 
     // Level 2: Only remove resources we can tie to CHVM state on disk.
     let scope = GcScope::build(&mut store, &vms_dir, dry_run)?;
-    if let Err(e) = gc_network(&mut store, &scope, &vms_dir, dry_run) {
+    if let Err(e) = gc_network(&mut store, &scope, dry_run) {
         eprintln!("Warning: Network cleanup incomplete: {e}");
     }
     gc_orphaned_virtiofsd(&mut store, &scope, &vms_dir, dry_run);
@@ -405,12 +397,7 @@ async fn gc_cleanup(dry_run: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn gc_network(
-    store: &mut StateStore,
-    scope: &GcScope,
-    vms_dir: &Path,
-    dry_run: bool,
-) -> anyhow::Result<()> {
+fn gc_network(store: &mut StateStore, scope: &GcScope, dry_run: bool) -> anyhow::Result<()> {
     let mut report = GcReport {
         dry_run,
         resources: 0,
@@ -456,28 +443,9 @@ fn gc_network(
         }
     }
 
-    // Heuristic: untagged rules of VMs started by a chvm that predates tagging
-    // can only be matched by address. No address may be handed out meanwhile.
-    let _allocation = FileLock::exclusive(&vms_dir.join(".network-allocation"))?;
+    // A VM may have been created since.
     store.reload()?;
-    let idle: HashSet<&str> = scope.idle.iter().map(|s| s.id.as_str()).collect();
     let states = store.list();
-    let stale = stale_ips(
-        scope.idle.iter().filter_map(vm_ip),
-        states
-            .iter()
-            .filter(|s| !idle.contains(s.id.as_str()))
-            .filter_map(|s| vm_ip(s)),
-    );
-    for rule in &listed {
-        if rule.legacy_guest_ip().is_some_and(|ip| stale.contains(ip)) {
-            let command = rule.delete_command();
-            report.remove(&command.to_string(), "untagged, by address", || {
-                remove_rule(&command)
-            });
-        }
-    }
-
     // Tagged for a VM we have no state of: possibly another CHVM_HOME's.
     let unknown: BTreeSet<&str> = listed
         .iter()

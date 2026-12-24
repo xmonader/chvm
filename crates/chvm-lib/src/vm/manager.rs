@@ -222,7 +222,7 @@ impl VmManager {
     /// Clean up after a VM whose VMM is gone and persist how it ended. The
     /// caller holds the op lock and has just loaded `state`.
     async fn record_exit(&mut self, state: &mut RuntimeState) -> Result<()> {
-        if let Err(e) = self.teardown_network(state, true).await {
+        if let Err(e) = self.teardown_network(state).await {
             warn!(vm_id = %state.id, error = %e, "Failed to teardown network for dead VM");
         }
         self.cleanup_storage(state);
@@ -412,7 +412,6 @@ impl VmManager {
         // Rebuild the runtime kernel cmdline from the pristine base so repeated
         // start/stop cycles don't accumulate stale/duplicate chvm.* parameters.
         strip_runtime_cmdline_params(&mut state.vm_config.kernel.cmdline);
-        end_on_panic(&mut state.vm_config.kernel.cmdline);
 
         // Prepare storage
         let storage_result = self.prepare_storage(state, vm_dir).await?;
@@ -471,7 +470,7 @@ impl VmManager {
         self.kill_stray_vmm(state).await?;
         self.cleanup_storage(state);
         self.cleanup_runtime_artifacts(&self.paths.vm_dir(&state.id));
-        self.teardown_network(state, false).await?;
+        self.teardown_network(state).await?;
         state.start_in_progress = false;
         state.vmm_pid = 0;
         Ok(())
@@ -521,7 +520,7 @@ impl VmManager {
     async fn release_failed_start(&mut self, state: &mut RuntimeState, vm_dir: &Path) {
         // Network setup rolls back what it has not recorded.
         state.start_in_progress = false;
-        if let Err(e) = self.teardown_network(state, false).await {
+        if let Err(e) = self.teardown_network(state).await {
             warn!(vm_id = %state.id, error = %e, "Failed to teardown network after start failure");
         }
         self.cleanup_storage(state);
@@ -1204,10 +1203,7 @@ impl VmManager {
     /// Remove the VM's host network resources and the address from its state.
     /// The caller persists `state`, which afterwards describes exactly what
     /// could not be removed.
-    ///
-    /// `was_running`: the VM ran until now, so the address in its state is
-    /// certainly still its own. Otherwise another VM may have it by now.
-    async fn teardown_network(&self, state: &mut RuntimeState, was_running: bool) -> Result<()> {
+    async fn teardown_network(&self, state: &mut RuntimeState) -> Result<()> {
         if let Some(ownership) = &state.network_ownership {
             let outcome = network::teardown_owned(&state.id, ownership);
             state.network_ownership = outcome.remaining.clone();
@@ -1217,8 +1213,9 @@ impl VmManager {
                 .map_err(|e| ChvmError::NetworkError(format!("{e:#}")));
         }
 
-        // Started by a chvm that kept no record, or killed before it had one.
-        if !was_running && state.network_state.is_none() && !state.start_in_progress {
+        // Without a record there is something to remove only if chvm was killed
+        // before it could write one.
+        if !state.start_in_progress {
             return Ok(());
         }
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
@@ -1226,17 +1223,8 @@ impl VmManager {
             NetworkMode::Mycelium => Box::new(network::mycelium::MyceliumNetwork),
             NetworkMode::None => return Ok(()),
         };
-        let teardown_config = network::TeardownConfig {
-            vm_id: state.id.clone(),
-            ip_address: state
-                .network_state
-                .as_ref()
-                .filter(|_| was_running)
-                .and_then(|ns| ns.ip_address.clone()),
-            port_forwards: state.vm_config.network.port_forwards.clone(),
-        };
         backend
-            .teardown(&teardown_config)
+            .teardown(&state.id)
             .await
             .map_err(|e| ChvmError::NetworkError(format!("{e:#}")))?;
         forget_address(state);
@@ -1479,16 +1467,9 @@ fn validate_storage_options(storage_backend: &str, opts: &CreateOptions) -> Resu
     }
 }
 
-/// Check the volumes of a stored VM before starting it.
+/// The state file may have been edited since the VM was created.
 fn check_volumes(mounts: &[MountConfig]) -> Result<()> {
     for mount in mounts {
-        if Path::new(&mount.source).file_name() == Some("virtiofsd.sock".as_ref()) {
-            return Err(ChvmError::ConfigError(format!(
-                "the VM was last started by an older chvm, which lost the host path of its \
-                 volume {}; recreate this VM",
-                mount.target
-            )));
-        }
         mount.validate_target().map_err(ChvmError::ConfigError)?;
     }
     Ok(())
@@ -1761,25 +1742,15 @@ fn validate_user(user: &str) -> Result<()> {
     )))
 }
 
-/// Make a guest kernel panic end the VM. By default the kernel would hang, and
-/// the VM look as if it were running. See also `hypervisor::process::BOOT_DIR`.
-/// VMs created by an older chvm lack the parameter.
-fn end_on_panic(cmdline: &mut String) {
-    if !cmdline.split_whitespace().any(|p| p.starts_with("panic=")) {
-        cmdline.push_str(" panic=1");
-    }
-}
-
 /// Remove runtime-injected `chvm.*` kernel parameters from a cmdline so that
 /// repeated start/stop cycles rebuild them fresh instead of accumulating stale,
 /// duplicated entries (e.g. an old `chvm.ip=` that now belongs to another VM).
 fn strip_runtime_cmdline_params(cmdline: &mut String) {
-    const RUNTIME_PREFIXES: [&str; 6] = [
+    const RUNTIME_PREFIXES: [&str; 5] = [
         "chvm.ip=",
         "chvm.gw=",
         "chvm.dns=",
         "chvm.mycelium_peer=",
-        "chvm.mounts=",
         "chvm.mounts_b64=",
     ];
     let kept: Vec<&str> = cmdline
@@ -1861,7 +1832,7 @@ mod tests {
     fn strip_runtime_cmdline_params_removes_injected_and_is_idempotent() {
         let base = "console=ttyS0 root=/dev/vda rw chvm.cmd=abc";
         let mut cmdline = format!(
-            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts=mount0=/data chvm.mounts_b64=bW91bnQwPS9kYXRh chvm.mycelium_peer=tcp://x"
+            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts_b64=bW91bnQwPS9kYXRh chvm.mycelium_peer=tcp://x"
         );
         strip_runtime_cmdline_params(&mut cmdline);
         assert_eq!(cmdline, base);
@@ -2435,34 +2406,6 @@ mod tests {
         assert_eq!(store.get("a1b2c3d4e5f6").unwrap().status, VmState::Created);
     }
 
-    #[test]
-    fn state_store_backfills_schema_version_on_load() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut store = StateStore::new(tmp.path()).unwrap();
-        let state = make_state("vm1", "vm1");
-        store.create(&state).unwrap();
-
-        // Strip every v2 field to emulate a legacy v1 file on disk.
-        let path = tmp.path().join("vm1").join("state.json");
-        let mut value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        for key in [
-            "schema_version",
-            "stop_requested",
-            "status_since",
-            "transitions",
-        ] {
-            value.as_object_mut().unwrap().remove(key);
-        }
-        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
-
-        let store = StateStore::new(tmp.path()).unwrap();
-        assert_eq!(
-            store.get("vm1").unwrap().schema_version,
-            CURRENT_SCHEMA_VERSION
-        );
-    }
-
     #[tokio::test]
     async fn reconcile_marks_crashed_vm_failed_with_reason() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3010,18 +2953,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_vm_with_a_lost_volume_source_must_be_recreated() {
-        let (_tmp, mut manager, opts) = creatable();
-        let mut state = manager.create(opts).await.unwrap();
-        let mut mount: MountConfig = "/data:/data".parse().unwrap();
-        mount.source = "/vms/x/mount-0/storage/virtiofsd.sock".into();
-        state.vm_config.mounts = vec![mount];
-        manager.state_store.save(&state).unwrap();
-        let err = manager.start("vm").await.unwrap_err();
-        assert!(err.to_string().contains("recreate this VM"), "{err}");
-    }
-
-    #[tokio::test]
     async fn create_rejects_a_missing_volume_source() {
         let (_tmp, mut manager, mut opts) = creatable();
         opts.mounts = vec!["/nonexistent:/data".parse().unwrap()];
@@ -3105,14 +3036,6 @@ mod tests {
         manager.remove(&state.id, false).await.unwrap();
         reaper.join().unwrap().unwrap();
         assert!(!vm_dir.exists());
-    }
-
-    #[test]
-    fn a_kernel_panic_ends_the_vm() {
-        let mut cmdline = "console=hvc0".to_string();
-        end_on_panic(&mut cmdline);
-        end_on_panic(&mut cmdline);
-        assert_eq!(cmdline, "console=hvc0 panic=1");
     }
 
     /// A VM recorded as running, with `vmm` as its hypervisor.

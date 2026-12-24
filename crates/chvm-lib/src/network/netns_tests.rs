@@ -320,14 +320,7 @@ async fn scenario() {
     let owned_c = start(&C, &[(8080, 80)], true).await;
     serve("cccccccc", "0.0.0.0:80", "C");
     teardown_owned(A.id, &owned_a).into_result().unwrap();
-    TapNetwork
-        .teardown(&TeardownConfig {
-            vm_id: A.id.into(),
-            ip_address: Some(A.ip.into()),
-            port_forwards: config(&A, &[(8080, 80)]).port_forwards,
-        })
-        .await
-        .unwrap();
+    TapNetwork.teardown(A.id).await.unwrap();
     check_paths("C", false);
 
     check_guest_cannot_reach_host_loopback();
@@ -337,14 +330,7 @@ async fn scenario() {
 
     // Teardown without a record finds everything by tag.
     drop(owned_c);
-    TapNetwork
-        .teardown(&TeardownConfig {
-            vm_id: C.id.into(),
-            ip_address: None,
-            port_forwards: vec![],
-        })
-        .await
-        .unwrap();
+    TapNetwork.teardown(C.id).await.unwrap();
     assert!(!firewall().contains(C.id) && !firewall().contains("tap-cccccccc"));
     assert!(teardown_owned(B.id, &owned_b).remaining.is_none());
     assert!(!firewall().contains("tap-"));
