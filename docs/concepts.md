@@ -191,8 +191,8 @@ Here's every interaction when you run `chvm run -d --name myvm -e FOO=bar -p 808
    |
    |-- Launch Cloud Hypervisor
    |   |
-   |   | assemble CH args: --kernel, --disk/--fs, --net, --vsock, --cmdline
-   |   | spawn cloud-hypervisor process
+   |   | spawn cloud-hypervisor with its API socket and log file only
+   |   | send it the VM (kernel, cmdline, disks, ...) with vm.create, then vm.boot
    |   | save its PID, wait until it reports the VM as running (up to 30s)
    |   v
    |

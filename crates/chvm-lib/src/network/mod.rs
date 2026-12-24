@@ -10,12 +10,15 @@
 //!
 //! ```text
 //! bridge port T          isolated on (unless SetupOptions::isolated is false)
+//! net.ipv6.conf.B.disable_ipv6=1   no IPv6 between guests and the host
 //!
 //! ebtables nat PREROUTING, per VM
 //!  E1  from T, source MAC is not the VM's       DROP
-//!  E2  ARP  from T, sender is not IP            DROP
-//!  E3  IPv4 from T, 0.0.0.0 -> udp/67           ACCEPT   DHCP
-//!  E4  IPv4 from T, source is not IP            DROP
+//!  E2  VLAN-tagged from T (802.1Q, 802.1ad)     DROP
+//!  E3  IPv6 from T                              DROP
+//!  E4  ARP  from T, sender is not IP            DROP
+//!  E5  IPv4 from T, 0.0.0.0 -> udp/67           ACCEPT   DHCP
+//!  E6  IPv4 from T, source is not IP            DROP
 //!
 //! iptables raw PREROUTING, only once a port is published
 //!  R1  not from lo, destination 127/8           DROP

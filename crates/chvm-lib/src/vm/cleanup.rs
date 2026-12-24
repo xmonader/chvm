@@ -3,13 +3,15 @@
 //! recorded PID, which another process may have by now.
 
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use nix::errno::Errno;
 use nix::mount::{umount2, MntFlags};
 use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::getpgid;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::utils::processes_where;
 
@@ -18,10 +20,18 @@ pub(super) fn volume_socket(vm_dir: &Path, index: usize) -> PathBuf {
     vm_dir.join(format!("mount-{index}/storage/virtiofsd.sock"))
 }
 
+/// What becomes of the writable layer of a VM's root filesystem.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritableLayer {
+    Kept,
+    /// The VM is being removed.
+    Discarded,
+}
+
 /// Stop every virtiofsd of a VM and unmount its filesystems. Does nothing if
 /// there is nothing to release, so it is safe to call at any time, but only
 /// while the VMM is not running.
-pub(super) fn release_storage(vm_dir: &Path) {
+pub(super) fn release_storage(vm_dir: &Path, layer: WritableLayer) {
     let mut storage_dirs = vec![vm_dir.join("storage")];
     for entry in std::fs::read_dir(vm_dir).into_iter().flatten().flatten() {
         if entry.file_name().as_bytes().starts_with(b"mount-") {
@@ -31,7 +41,11 @@ pub(super) fn release_storage(vm_dir: &Path) {
     for dir in storage_dirs {
         stop_virtiofsd(&dir.join("virtiofsd.sock"));
         // The overlay may have its upper layer on the quota filesystem.
-        unmount(&dir.join("overlay/merged"));
+        let merged = dir.join("overlay/merged");
+        match layer {
+            WritableLayer::Kept => unmount(&merged),
+            WritableLayer::Discarded => unmount_without_flushing(&merged),
+        }
         unmount(&dir.join("overlay/quota-backing"));
     }
 }
@@ -41,6 +55,32 @@ fn unmount(path: &Path) {
         // Not a mount point, or not there at all
         Ok(()) | Err(Errno::EINVAL | Errno::ENOENT) => {}
         Err(e) => warn!(path = %path.display(), error = %e, "Failed to unmount"),
+    }
+}
+
+/// Unmount an overlayfs without waiting for its flush. Whoever drops the last
+/// reference to one writes back the whole filesystem that holds its upper layer,
+/// which takes as long as everything the host has not written yet: many seconds
+/// on a busy one. So a process that nobody waits for is made to do that.
+fn unmount_without_flushing(path: &Path) {
+    let holder = std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_PATH)
+        .open(path);
+    // Keeps the filesystem referenced until its standard input is closed.
+    let cat = holder.and_then(|holder| {
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(holder)
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    // The temporary `Command` is gone, and with it our own reference.
+    unmount(path);
+    match cat {
+        Ok(mut cat) => drop(cat.stdin.take()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => debug!(error = %e, "Cannot unmount in the background"),
     }
 }
 
@@ -105,7 +145,7 @@ mod tests {
             }
         }
 
-        release_storage(&vm_dir);
+        release_storage(&vm_dir, WritableLayer::Kept);
 
         for child in &mut own {
             child.wait().unwrap();

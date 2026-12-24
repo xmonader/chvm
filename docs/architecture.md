@@ -388,7 +388,7 @@ Without root, `list`, `inspect`, `logs`, `events` and `images` use only these fi
 
 ### Kernel cmdline as config transport
 
-Guest configuration (command, environment, working directory, network config, mount info) is encoded in the kernel command line, as base64 where it is free text. This avoids needing a secondary config channel -- the guest init reads `/proc/cmdline` immediately on boot. The price is a limit of 2047 bytes, and that the values are visible in the host's process list.
+Guest configuration (command, environment, working directory, network config, mount info) is encoded in the kernel command line, as base64 where it is free text. This avoids needing a secondary config channel -- the guest init reads `/proc/cmdline` immediately on boot. The price is a limit of 2047 bytes, and that every process in the guest can read the values. They are not visible on the host: cloud-hypervisor gets its configuration, the kernel command line included, over its API socket, which only root can use.
 
 ### vsock for host-guest communication
 

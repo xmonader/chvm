@@ -39,12 +39,10 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
         run_cmd("ip", &["addr", "add", DEFAULT_BRIDGE_IP, "dev", name])?;
     }
 
-    // Before the link comes up: a guest must not be able to become the host's
-    // IPv6 router. The key is missing if IPv6 is disabled.
-    let accept_ra = format!("net/ipv6/conf/{name}/accept_ra");
-    if Path::new("/proc/sys").join(&accept_ra).exists() {
-        exec::write_sysctl(&accept_ra, "0")?;
-    }
+    // Before the link comes up: the host must not speak IPv6 to guests. This
+    // drops whatever they send to the host or through it, to any of its
+    // addresses, and needs no firewall tool.
+    disable_ipv6(name)?;
     run_cmd("ip", &["link", "set", name, "up"])?;
 
     exec::write_sysctl("net/ipv4/ip_forward", "1")?;
@@ -65,6 +63,19 @@ pub fn ensure_bridge(name: &str) -> anyhow::Result<()> {
                 rule = %command,
                 "Replaced a rule of an older chvm; restart VMs it started to restore their published ports"
             );
+        }
+    }
+    Ok(())
+}
+
+/// Turn IPv6 off on the bridge: chvm uses none, and guests could otherwise
+/// reach services of the host that listen on `[::]` through link-local
+/// addresses. The keys are missing if the kernel runs without IPv6.
+fn disable_ipv6(name: &str) -> anyhow::Result<()> {
+    for (key, value) in [("accept_ra", "0"), ("disable_ipv6", "1")] {
+        let key = format!("net/ipv6/conf/{name}/{key}");
+        if Path::new("/proc/sys").join(&key).exists() {
+            exec::write_sysctl(&key, value)?;
         }
     }
     Ok(())

@@ -89,7 +89,17 @@ async fn api_request(
     path: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    tokio::time::timeout(timeout, exchange(socket_path, method, path))
+    send(socket_path, method, path, Vec::new(), timeout).await
+}
+
+async fn send(
+    socket_path: &str,
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(timeout, exchange(socket_path, method, path, body))
         .await
         .map_err(|_| {
             ChvmError::ApiError(format!(
@@ -98,7 +108,7 @@ async fn api_request(
         })?
 }
 
-async fn exchange(socket_path: &str, method: &str, path: &str) -> Result<Vec<u8>> {
+async fn exchange(socket_path: &str, method: &str, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
     let stream = UnixStream::connect(socket_path)
         .await
         .map_err(|e| ChvmError::ApiError(format!("failed to connect to API socket: {e}")))?;
@@ -118,7 +128,7 @@ async fn exchange(socket_path: &str, method: &str, path: &str) -> Result<Vec<u8>
         .method(method)
         .uri(format!("http://localhost{path}"))
         .header("Content-Type", "application/json")
-        .body(Full::new(Bytes::new()))
+        .body(Full::new(Bytes::from(body)))
         .map_err(|e| ChvmError::ApiError(format!("failed to build request: {e}")))?;
 
     let resp = sender
@@ -136,16 +146,37 @@ async fn exchange(socket_path: &str, method: &str, path: &str) -> Result<Vec<u8>
         .to_vec();
 
     if status.as_u16() >= 400 {
-        let msg = String::from_utf8_lossy(&body);
-        return Err(ChvmError::ApiError(format!("API error {}: {msg}", status)));
+        let msg = error_message(&body);
+        return Err(ChvmError::ApiError(format!("{status}: {msg}")));
     }
 
     Ok(body)
 }
 
+/// cloud-hypervisor answers with its chain of errors as a JSON array.
+fn error_message(body: &[u8]) -> String {
+    match serde_json::from_slice::<Vec<String>>(body) {
+        Ok(chain) => chain.join(": "),
+        Err(_) => String::from_utf8_lossy(body).into_owned(),
+    }
+}
+
 /// Ping the VMM to check it's alive.
 pub async fn ping(socket_path: &str) -> Result<()> {
     api_request(socket_path, "GET", "/api/v1/vmm.ping", QUERY_TIMEOUT).await?;
+    Ok(())
+}
+
+/// Create the VM that `config`, a `VmConfig` of cloud-hypervisor, describes,
+/// and boot it.
+pub async fn create_and_boot(
+    socket_path: &str,
+    config: &serde_json::Value,
+    timeout: Duration,
+) -> Result<()> {
+    let body = serde_json::to_vec(config)?;
+    send(socket_path, "PUT", "/api/v1/vm.create", body, timeout).await?;
+    send(socket_path, "PUT", "/api/v1/vm.boot", Vec::new(), timeout).await?;
     Ok(())
 }
 
@@ -253,6 +284,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("did not answer /x"), "{err}");
+    }
+
+    #[test]
+    fn a_chain_of_errors_reads_as_one_line() {
+        let body = br#"["The VM could not boot","Invalid \"bzImage\""]"#;
+        assert_eq!(
+            error_message(body),
+            "The VM could not boot: Invalid \"bzImage\""
+        );
+        assert_eq!(error_message(b"no JSON"), "no JSON");
     }
 
     #[test]
