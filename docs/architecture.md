@@ -215,7 +215,7 @@ chvm run -d --name myvm -e FOO=bar -p 8080:80 alpine:latest sleep 3600
 
 3. **Volume preparation**: For each `-v` mount, launch a separate `virtiofsd` instance with a unique tag on the host directory. A volume that fails makes the start fail.
 
-4. **Cloud Hypervisor launch**: Assemble CH arguments and spawn the process in its own session. Its PID is saved at once, so that an interrupted start can be cleaned up. The start succeeds when `vm.info` reports the VM as running; if the process exits or 30 seconds pass, it is killed, everything is released, and the VM is `Failed`.
+4. **Cloud Hypervisor launch**: Spawn the process in its own session, with only its API socket and log file as arguments, and describe the VM over that socket (`vm.create`, `vm.boot`). Its PID is saved at once, so that an interrupted start can be cleaned up. The start succeeds when `vm.info` reports the VM as running; if the process exits or 30 seconds pass, it is killed, everything is released, and the VM is `Failed`.
 
 5. **State update**: Update status to `Running`.
 
@@ -289,7 +289,7 @@ command <--pipe or PTY--- chvm-init <--vsock port 1024--- chvm run -i
 
 The vsock paths above depend on guest init having booted far enough to accept vsock connections. For the case where it hasn't, every VM also gets a serial rescue console:
 
-1. chvm launches cloud-hypervisor with `--serial pty`. CH allocates a PTY and reports the slave path through its API socket (`vm.info` → `config.serial.file`).
+1. chvm configures the serial port of every VM as a PTY. CH allocates a PTY and reports the slave path through its API socket (`vm.info` → `config.serial.file`).
 2. The kernel cmdline carries `console=ttyS0 console=hvc0`: kernel messages and panics go to both consoles, while `/dev/console` (output of guest init and the command, and therefore `chvm logs`) stays on the virtio console (hvc0), because the kernel opens the *last* `console=` parameter as `/dev/console`.
 3. chvm-init spawns a `/bin/sh` session leader with its stdio on `/dev/ttyS0`, right after the vsock server and before networking. It is pure best-effort: if `/dev/ttyS0` is missing or the spawn fails, boot continues with a warning.
 4. `chvm console <vm>` resolves the VM's `api.sock`, asks the VMM for the PTY path, puts the local terminal in raw mode, and splices stdin ↔ PTY. A lock on the PTY allows one client per VM. `Ctrl+Q` detaches; a PTY read returning EIO (VM shut down) exits cleanly and restores the terminal.
