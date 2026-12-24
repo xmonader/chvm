@@ -15,12 +15,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tracing::{debug, warn};
 
 use crate::error::{ChvmError, Result};
+use crate::paths::Paths;
+use crate::public::Publisher;
 use crate::utils::{atomic_write, FileLock};
 use crate::vm::fsm;
 use crate::vm::state::{RuntimeState, VmState};
@@ -36,6 +39,8 @@ pub struct StateStore {
     state_dir: PathBuf,
     states: HashMap<String, RuntimeState>,
     unreadable: BTreeMap<String, String>,
+    /// Gets a copy for the `chvm` group of whatever is written.
+    publisher: Option<Publisher>,
 }
 
 impl StateStore {
@@ -45,9 +50,39 @@ impl StateStore {
             state_dir: state_dir.to_path_buf(),
             states: HashMap::new(),
             unreadable: BTreeMap::new(),
+            publisher: None,
         };
         store.load_all()?;
         Ok(store)
+    }
+
+    /// The VMs of a data directory, which the `chvm` group can see.
+    pub fn open(paths: &Paths) -> Result<Self> {
+        let mut store = Self::new(&paths.vms)?;
+        store.publisher = Some(Publisher::new(paths));
+        Ok(store)
+    }
+
+    /// Publish what an interrupted chvm did not, or everything with `force`.
+    pub(crate) fn publish_missed(&self, force: bool) -> Result<()> {
+        let Some(publisher) = &self.publisher else {
+            return Ok(());
+        };
+        let outdated = (self.states.values())
+            .filter(|state| force || !publisher.has_vm(state))
+            .map(|state| state.id.clone());
+        let removed = (publisher.vm_ids().into_iter())
+            .filter(|id| !self.states.contains_key(id) && !self.unreadable.contains_key(id));
+        for vm_id in outdated.chain(removed) {
+            let _lock = self.state_lock(&vm_id)?;
+            // What was loaded may itself be outdated.
+            match self.load_state(&vm_id) {
+                Ok(state) => publisher.publish_vm(&state, &self.vm_dir(&vm_id)),
+                Err(ChvmError::VmNotFound(_)) => publisher.forget_vm(&vm_id),
+                Err(e) => debug!(vm_id = %vm_id, error = %e, "Not publishing an unreadable state"),
+            }
+        }
+        Ok(())
     }
 
     fn state_path(&self, vm_id: &str) -> PathBuf {
@@ -79,7 +114,7 @@ impl StateStore {
                 Ok(state) => {
                     self.states.insert(vm_id, state);
                 }
-                // Removed just now, or left empty by an older chvm.
+                // Removed just now.
                 Err(ChvmError::VmNotFound(_)) => debug!(vm_id = %vm_id, "No state in VM directory"),
                 Err(e) => {
                     warn!(vm_id = %vm_id, error = %e, "Cannot read VM state");
@@ -166,7 +201,7 @@ impl StateStore {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut state: RuntimeState = serde_json::from_slice(&data)?;
+        let state: RuntimeState = serde_json::from_slice(&data)?;
         // Paths are built from the ID, some of which get deleted.
         ensure_valid_id(vm_id)?;
         if state.id != vm_id {
@@ -175,9 +210,6 @@ impl StateStore {
                 state.id
             )));
         }
-        // A pre-v2 file loads with schema_version 1; upgrade in memory here
-        // and let the next save persist the new version.
-        state.backfill_schema_version();
         Ok(state)
     }
 
@@ -193,15 +225,22 @@ impl StateStore {
             return Err(ChvmError::VmAlreadyExists(state.id.clone()));
         }
         let new_dir = self.state_dir.join(format!("{NEW_PREFIX}{}", state.id));
-        std::fs::create_dir(&new_dir)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&new_dir)?;
         let result = write_state(&new_dir, state)
             .and_then(|()| std::fs::rename(&new_dir, &vm_dir).map_err(Into::into));
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&new_dir);
             return result;
         }
+        self.publish(state);
         self.states.insert(state.id.clone(), state.clone());
         Ok(())
+    }
+
+    fn publish(&self, state: &RuntimeState) {
+        if let Some(publisher) = &self.publisher {
+            publisher.publish_vm(state, &self.vm_dir(&state.id));
+        }
     }
 
     /// Update an existing VM. Fails with `VmNotFound` if it has been removed.
@@ -216,6 +255,7 @@ impl StateStore {
 
     fn write(&mut self, state: &RuntimeState) -> Result<()> {
         write_state(&self.vm_dir(&state.id), state)?;
+        self.publish(state);
         self.states.insert(state.id.clone(), state.clone());
         Ok(())
     }
@@ -245,11 +285,6 @@ impl StateStore {
         self.states
             .get(vm_id)
             .ok_or_else(|| ChvmError::VmNotFound(vm_id.to_string()))
-    }
-
-    /// For showing something other than what is on disk.
-    pub(super) fn get_mut(&mut self, vm_id: &str) -> Option<&mut RuntimeState> {
-        self.states.get_mut(vm_id)
     }
 
     pub fn get_by_name(&self, name: &str) -> Result<&RuntimeState> {
@@ -326,6 +361,9 @@ impl StateStore {
             _ => {}
         }
         self.states.remove(vm_id);
+        if let Some(publisher) = &self.publisher {
+            publisher.forget_vm(vm_id);
+        }
         // Including what earlier, interrupted deletions left.
         self.remove_dirs(TRASH_PREFIX);
         Ok(())
@@ -369,9 +407,7 @@ impl StateStore {
     /// Whether an ID is in use or would be selected by the name of a VM.
     pub fn is_id_taken(&self, vm_id: &str) -> bool {
         self.states.contains_key(vm_id)
-            || (self.states.values())
-                // Older versions accepted an empty name.
-                .any(|s| !s.name.is_empty() && vm_id.starts_with(&s.name))
+            || (self.states.values()).any(|s| vm_id.starts_with(&s.name))
     }
 
     pub fn exists_by_name(&self, name: &str) -> bool {
@@ -410,9 +446,6 @@ fn ensure_valid_id(vm_id: &str) -> Result<()> {
 fn write_state(vm_dir: &Path, state: &RuntimeState) -> Result<()> {
     let data = serde_json::to_string_pretty(state)?;
     atomic_write(&vm_dir.join("state.json"), data.as_bytes())?;
-    // Keep the VM dir owned by the invoking user (under sudo/doas) so
-    // non-root inspection commands aren't locked out.
-    crate::paths::chown_tree_to_invoker(vm_dir);
     Ok(())
 }
 

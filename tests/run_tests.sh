@@ -8,7 +8,7 @@
 # root there is nothing to elevate.
 #
 # The suites run in a CHVM_HOME of their own, which is deleted at the end; the
-# VMs, images and kernels in your ~/.chvm are never touched. The network is
+# VMs, images and kernels in /var/lib/chvm are never touched. The network is
 # shared, though, so the runner refuses to start while other VMs are running.
 #
 # Environment:
@@ -154,13 +154,12 @@ trap 'exit 143' TERM
 
 # Copy a kernel in, so that nothing here can modify the original.
 provide_kernel() {
-    local kernels="$CHVM_HOME/kernels" source="${CHVM_TEST_KERNEL:-}" home name
+    local kernels="$CHVM_HOME/kernels" source="${CHVM_TEST_KERNEL:-}" name
     mkdir -p "$kernels"
     if [ -z "$source" ]; then
-        home=$(getent passwd "${SUDO_USER:-${DOAS_USER:-root}}" | cut -d: -f6)
-        source="$home/.chvm/kernels/vmlinux"
+        source=/var/lib/chvm/kernels/vmlinux
         if [ ! -e "$source" ]; then
-            echo "No default kernel in $home/.chvm, extracting the host's"
+            echo "No default kernel in /var/lib/chvm, extracting the host's"
             "$CHVM" kernel extract-host
             return
         fi

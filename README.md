@@ -55,10 +55,9 @@ With `rustup`, the pinned toolchain and its musl target are installed on the fir
 | Target | Installs to |
 | ------ | ----------- |
 | `make install` | `$(PREFIX)/bin` and `$(PREFIX)/share/bash-completion`, with `PREFIX=/usr/local` by default; `DESTDIR` stages the same layout elsewhere |
-| `make install-user` | `~/.cargo/bin/chvm`, `~/.chvm/bin/chvm-init`, `~/.local/share/bash-completion`. `sudo` does not search `~/.cargo/bin`: run `sudo "$(command -v chvm)"` |
 | `make install-doas-completion` | Completions for `doas chvm ...` |
 
-`make uninstall` and `make uninstall-user` undo them. Coming from an older version? Read [docs/upgrading.md](docs/upgrading.md) first.
+`make uninstall` removes what `make install` put there. If you have run a chvm that kept its data in `~/.chvm`, read [docs/upgrading.md](docs/upgrading.md).
 
 ### System Setup
 
@@ -107,7 +106,7 @@ Options of chvm go **before** the image name. Everything after it is the guest's
 sudo chvm run --rm -e FOO=bar alpine:latest ls -la /
 ```
 
-`version`, `login`, `logout` and `doctor` (without `--gc`) run as any user. All other commands need root; members of the `chvm` group may also run the read-only ones, with [limitations](docs/security.md#known-limitations).
+`version`, `login`, `logout` and `doctor` (without `--gc`) run as any user. All other commands need root; members of the `chvm` group may also run `list`, `inspect`, `logs`, `events` and `images`, see [The chvm group](docs/security.md#the-chvm-group).
 
 ### Images
 
@@ -288,15 +287,16 @@ sudo chvm kernel check
 
 ## Configuration
 
-chvm stores its data in `~/.chvm/` (of the user who called `sudo`/`doas`; configurable via `CHVM_HOME`):
+chvm stores its data in `/var/lib/chvm`, which belongs to root and is the same for every user. `CHVM_HOME` selects another directory:
 
 ```
-~/.chvm/
+/var/lib/chvm/
   config.json       # Global configuration
   bin/              # Optional helper binaries (chvm-init, mycelium, busybox)
   kernels/          # Kernel binaries
   images/           # OCI image cache
   vms/              # Per-VM state and data
+  public/           # What the chvm group can read
 ```
 
 ### config.json
@@ -387,7 +387,7 @@ See [docs/architecture.md](docs/architecture.md) for detailed design documentati
 - [User Guide](docs/user-guide.md) -- Complete CLI reference and configuration
 - [Tutorial](docs/tutorial.md) -- Step-by-step getting started guide
 - [Security](docs/security.md) -- Privilege model, isolation boundaries and known limits
-- [Upgrading](docs/upgrading.md) -- What to do when coming from an older version
+- [Upgrading](docs/upgrading.md) -- Checking the host after using an early version
 - [Testing](docs/testing.md) -- Test suite structure and how to run tests
 
 ## License

@@ -45,16 +45,6 @@ pub struct NetworkResult {
     pub ownership: NetworkOwnership,
 }
 
-/// Configuration for tearing down networking without an ownership record.
-pub struct TeardownConfig {
-    pub vm_id: String,
-    /// Address whose *untagged* rules (installed by a chvm that predates
-    /// ownership tracking) should go too. Pass it only for a VM that was
-    /// running until now; an idle VM's address may belong to another VM.
-    pub ip_address: Option<String>,
-    pub port_forwards: Vec<PortForward>,
-}
-
 /// Network backend trait.
 // async_trait stamps `#[must_use]` on methods that already return a must-use
 // boxed future; newer clippy's double_must_use flags the expansion.
@@ -74,5 +64,5 @@ pub trait NetworkBackend: Send + Sync {
     ) -> anyhow::Result<NetworkResult>;
     /// Fallback for VMs that have no ownership record; prefer
     /// [`crate::network::teardown_owned`].
-    async fn teardown(&self, config: &TeardownConfig) -> anyhow::Result<()>;
+    async fn teardown(&self, vm_id: &str) -> anyhow::Result<()>;
 }

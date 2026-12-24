@@ -11,7 +11,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::oci::root_dir::RootDir;
 use crate::paths::Paths;
-use crate::utils::{find_command, invoking_user_home};
+use crate::permissions::{invoker_uid, is_root};
+use crate::utils::find_command;
 
 /// Overhead multiplier for ext4 image (filesystem metadata + free space).
 const IMAGE_SIZE_OVERHEAD: f64 = 1.5;
@@ -332,20 +333,18 @@ fn bootstrap_key_of(
 
 /// Inject one helper binary into a rootfs tree at `dest_rel`.
 ///
-/// `search_paths` and `home_suffix` (relative to the invoking user's home) add
-/// locations after the standard ones. Relative search paths are ignored: they
-/// would let the current directory choose what runs in the guest.
+/// `search_paths` are locations to try after the standard ones. Relative ones
+/// are ignored: they would let the current directory choose what runs in the
+/// guest.
 pub(crate) fn try_inject_binary(
     mount_point: &Path,
     dest_rel: &str,
     name: &str,
     search_paths: &[&str],
-    home_suffix: Option<&str>,
 ) -> anyhow::Result<()> {
     let extra: Vec<PathBuf> = search_paths
         .iter()
         .map(PathBuf::from)
-        .chain(home_suffix.and_then(|suffix| invoking_user_home().map(|h| h.join(suffix))))
         .filter(|path| path.is_absolute())
         .collect();
     let spec = [CHVM_INIT, MYCELIUM, BUSYBOX]
@@ -366,8 +365,13 @@ pub(crate) fn try_inject_binary(
 /// The chvm-init that guests would get now, for checking the installation. A
 /// normal user learns what root would accept when they run chvm with sudo.
 pub fn find_chvm_init() -> anyhow::Result<PathBuf> {
-    let uids = helper_owners().unwrap_or_else(|| vec![0, nix::unistd::getuid().as_raw()]);
-    Ok(find_helper_owned_by(&CHVM_INIT, &[], Some(&uids))?.path)
+    let trust = match is_root() {
+        true => Trust::of_this_process(),
+        false => Trust::Root {
+            invoker: Some(nix::unistd::getuid().as_raw()),
+        },
+    };
+    Ok(find_helper_trusting(&CHVM_INIT, &[], trust)?.path)
 }
 
 /// A host binary that gets copied into guests.
@@ -412,32 +416,33 @@ fn open_rootfs(rootfs_path: &Path) -> anyhow::Result<RootDir> {
 }
 
 fn find_helper(spec: &HelperSpec, extra: &[PathBuf]) -> anyhow::Result<Helper> {
-    find_helper_owned_by(spec, extra, helper_owners().as_deref())
+    find_helper_trusting(spec, extra, Trust::of_this_process())
 }
 
-fn find_helper_owned_by(
+fn find_helper_trusting(
     spec: &HelperSpec,
     extra: &[PathBuf],
-    trusted_uids: Option<&[u32]>,
+    trust: Trust,
 ) -> anyhow::Result<Helper> {
     if let Some((var, path)) = spec
         .env
         .and_then(|var| std::env::var_os(var).map(|path| (var, PathBuf::from(path))))
     {
         anyhow::ensure!(path.is_absolute(), "{var} must be an absolute path");
-        return open_helper(&path, trusted_uids)
+        return open_helper(&path, trust.owners(true).as_deref())
             .with_context(|| format!("cannot use {} from {var}", spec.name));
     }
 
     let exe = std::env::current_exe().ok();
     let mut candidates = helper_candidates(spec, exe.as_deref(), &Paths::resolve().base);
-    candidates.extend_from_slice(extra);
-    find_helper_in(spec.name, &candidates, trusted_uids)
+    candidates.extend(extra.iter().cloned().map(Candidate::system));
+    find_helper_in(spec.name, &candidates, trust)
 }
 
 /// Fixed locations of a helper, most specific first. Never the current
 /// directory: chvm runs as root from wherever the user happens to be.
-fn helper_candidates(spec: &HelperSpec, exe: Option<&Path>, data_dir: &Path) -> Vec<PathBuf> {
+fn helper_candidates(spec: &HelperSpec, exe: Option<&Path>, data_dir: &Path) -> Vec<Candidate> {
+    let mut own_builds: Vec<PathBuf> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(exe_dir) = exe.and_then(Path::parent) {
         // Running from a cargo target dir: <target>/[<triple>/]<profile>/chvm.
@@ -445,33 +450,35 @@ fn helper_candidates(spec: &HelperSpec, exe: Option<&Path>, data_dir: &Path) -> 
         if exe_dir.ends_with("release") || exe_dir.ends_with("debug") {
             for target in exe_dir.ancestors().skip(1).take(2) {
                 for profile in ["release", "debug"] {
-                    dirs.push(target.join(GUEST_TARGET).join(profile));
+                    own_builds.push(target.join(GUEST_TARGET).join(profile));
                 }
             }
+            own_builds.push(exe_dir.to_path_buf());
+        } else {
+            dirs.push(exe_dir.to_path_buf());
         }
-        dirs.push(exe_dir.to_path_buf());
     }
     dirs.push(data_dir.join("bin"));
-    if let Some(home) = invoking_user_home() {
-        dirs.push(home.join(".chvm/bin"));
-    }
     dirs.extend(
         HELPER_DIRS
             .iter()
             .chain(spec.system_dirs)
             .map(PathBuf::from),
     );
-    dirs.into_iter().map(|dir| dir.join(spec.name)).collect()
+    let in_dir = |dir: PathBuf| dir.join(spec.name);
+    let own_builds = own_builds.into_iter().map(|dir| Candidate {
+        path: in_dir(dir),
+        own_build: true,
+    });
+    own_builds
+        .chain(dirs.into_iter().map(in_dir).map(Candidate::system))
+        .collect()
 }
 
-fn find_helper_in(
-    name: &str,
-    candidates: &[PathBuf],
-    trusted_uids: Option<&[u32]>,
-) -> anyhow::Result<Helper> {
+fn find_helper_in(name: &str, candidates: &[Candidate], trust: Trust) -> anyhow::Result<Helper> {
     let mut refused = Vec::new();
-    for path in candidates {
-        match open_helper(path, trusted_uids) {
+    for Candidate { path, own_build } in candidates {
+        match open_helper(path, trust.owners(*own_build).as_deref()) {
             Ok(helper) => return Ok(helper),
             Err(e) if is_not_found(&e) => {}
             Err(e) => {
@@ -482,7 +489,10 @@ fn find_helper_in(
         }
     }
     if refused.is_empty() {
-        let searched: Vec<_> = candidates.iter().map(|p| p.display().to_string()).collect();
+        let searched: Vec<_> = candidates
+            .iter()
+            .map(|c| c.path.display().to_string())
+            .collect();
         anyhow::bail!("{name} binary not found (searched {})", searched.join(", "));
     }
     anyhow::bail!("no usable {name} binary: {}", refused.join("; "))
@@ -497,14 +507,54 @@ fn is_not_found(e: &anyhow::Error) -> bool {
     })
 }
 
-/// Users whose files root may run in a guest; `None` when not root, where
-/// chvm has no more rights than whoever wrote the file.
-fn helper_owners() -> Option<Vec<u32>> {
-    crate::permissions::is_root().then(|| {
-        let mut uids = vec![0];
-        uids.extend(crate::paths::invoker_ids().map(|(uid, _)| uid));
-        uids
-    })
+/// A place to look for a helper.
+#[derive(Debug, PartialEq)]
+struct Candidate {
+    path: PathBuf,
+    /// In the cargo target directory that the running chvm is in as well, so
+    /// whoever could write the helper could also write chvm.
+    own_build: bool,
+}
+
+impl Candidate {
+    fn system(path: PathBuf) -> Self {
+        Self {
+            path,
+            own_build: false,
+        }
+    }
+}
+
+/// Whose files may run in a guest.
+#[derive(Debug, Clone, Copy)]
+enum Trust {
+    /// Without root, chvm has no more rights than whoever wrote the file.
+    Anyone,
+    /// Root's, and those of the user who called sudo or doas where that user
+    /// chose the file: a cargo build, or a path given explicitly.
+    Root { invoker: Option<u32> },
+}
+
+impl Trust {
+    fn of_this_process() -> Self {
+        match is_root() {
+            true => Self::Root {
+                invoker: invoker_uid(),
+            },
+            false => Self::Anyone,
+        }
+    }
+
+    /// The accepted owners; `None` for any.
+    fn owners(self, chosen_by_invoker: bool) -> Option<Vec<u32>> {
+        match self {
+            Self::Anyone => None,
+            Self::Root { invoker } => {
+                let invoker = invoker.filter(|_| chosen_by_invoker);
+                Some(std::iter::once(0).chain(invoker).collect())
+            }
+        }
+    }
 }
 
 fn open_helper(path: &Path, trusted_uids: Option<&[u32]>) -> anyhow::Result<Helper> {
@@ -519,9 +569,14 @@ fn open_helper(path: &Path, trusted_uids: Option<&[u32]>) -> anyhow::Result<Help
     if let Some(uids) = trusted_uids {
         anyhow::ensure!(
             uids.contains(&meta.uid()),
-            "{} is owned by uid {}, not by root or the invoking user",
+            "{} is owned by uid {}, not by {}",
             path.display(),
-            meta.uid()
+            meta.uid(),
+            if uids.len() > 1 {
+                "root or the invoking user"
+            } else {
+                "root"
+            }
         );
         anyhow::ensure!(
             meta.mode() & 0o022 == 0,
@@ -827,7 +882,8 @@ mod tests {
     #[test]
     fn a_missing_helper_is_an_error() {
         let f = fixture();
-        let err = find_helper_in("chvm-init", &[f.helpers.join("chvm-init")], None)
+        let candidate = Candidate::system(f.helpers.join("chvm-init"));
+        let err = find_helper_in("chvm-init", &[candidate], Trust::Anyone)
             .err()
             .unwrap();
         assert!(err.to_string().contains("chvm-init binary not found"));
@@ -842,7 +898,7 @@ mod tests {
                 Some("/usr/bin/chvm"),
             ] {
                 let found = helper_candidates(&spec, exe.map(Path::new), Path::new("/data"));
-                assert!(found.iter().all(|p| p.is_absolute()), "{found:?}");
+                assert!(found.iter().all(|c| c.path.is_absolute()), "{found:?}");
             }
         }
     }
@@ -854,10 +910,40 @@ mod tests {
             "/src/target/x86_64-unknown-linux-musl/release/chvm",
         ] {
             let found = helper_candidates(&CHVM_INIT, Some(Path::new(exe)), Path::new("/data"));
-            assert!(found.contains(&PathBuf::from(
-                "/src/target/x86_64-unknown-linux-musl/release/chvm-init"
+            let own = |path: PathBuf| Candidate {
+                path,
+                own_build: true,
+            };
+            assert!(found.contains(&own(
+                "/src/target/x86_64-unknown-linux-musl/release/chvm-init".into()
             )));
-            assert!(found.contains(&Path::new(exe).with_file_name("chvm-init")));
+            assert!(found.contains(&own(Path::new(exe).with_file_name("chvm-init"))));
+            assert!(found.contains(&Candidate::system("/data/bin/chvm-init".into())));
+        }
+        let installed = helper_candidates(
+            &CHVM_INIT,
+            Some(Path::new("/home/u/.cargo/bin/chvm")),
+            Path::new("/data"),
+        );
+        assert!(installed.iter().all(|c| !c.own_build));
+        assert_eq!(installed[0].path, Path::new("/home/u/.cargo/bin/chvm-init"));
+    }
+
+    #[test]
+    fn root_takes_files_of_the_invoking_user_only_where_they_chose_them() {
+        let f = fixture();
+        let me = nix::unistd::getuid().as_raw();
+        let path = f.helpers.join("chvm-init");
+        write_mode(&path, b"x", 0o755);
+        let find = |own_build, invoker| {
+            let path = path.clone();
+            let candidate = Candidate { path, own_build };
+            find_helper_in("chvm-init", &[candidate], Trust::Root { invoker })
+        };
+        assert!(find(true, Some(me)).is_ok());
+        if me != 0 {
+            assert!(find(false, Some(me)).is_err());
+            assert!(find(true, None).is_err());
         }
     }
 
@@ -885,9 +971,15 @@ mod tests {
         let (bad, good) = (f.helpers.join("bad"), f.helpers.join("good"));
         write_mode(&bad, b"bad", 0o777);
         write_mode(&good, b"good", 0o755);
-        let found = find_helper_in("x", &[bad.clone(), good.clone()], Some(&[me])).unwrap();
-        assert_eq!(found.path, good);
-        assert!(find_helper_in("x", &[bad], Some(&[me])).is_err());
+        let trust = Trust::Root { invoker: Some(me) };
+        let [bad, good] = [bad, good].map(|path| Candidate {
+            path,
+            own_build: true,
+        });
+        let candidates = [bad, good];
+        let found = find_helper_in("x", &candidates, trust).unwrap();
+        assert_eq!(found.path, candidates[1].path);
+        assert!(find_helper_in("x", &candidates[..1], trust).is_err());
     }
 
     #[test]

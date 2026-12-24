@@ -6,31 +6,53 @@ This document describes chvm's privilege model, sandboxing posture, and the boun
 
 chvm is invoked per-command (there is no long-running chvm daemon):
 
-- **Mutating operations** — `run`, `create`, `start`, `stop`, `rm`, `pull`, `exec`, `attach`, `console`, `images rm`/`rmi`, `setup`, `kernel`, `prune`, `doctor --gc` — require **root** (euid 0). They manage `/dev/kvm`, TAP devices, the `chvm0` bridge, and firewall rules.
-- **Read-only operations** — `list`/`ps`/`ls`, `inspect`, `logs`, `stats`, `events`, `images` — are additionally allowed for members of the **`chvm` group**, which `chvm setup` creates. This does not work reliably yet, see [Known limitations](#known-limitations).
+- **Everything that changes or controls a VM** — `run`, `create`, `start`, `stop`, `rm`, `pull`, `exec`, `attach`, `console`, `stats`, `images rm`/`rmi`, `setup`, `kernel`, `prune`, `doctor --gc` — require **root** (euid 0). They manage `/dev/kvm`, TAP devices, the `chvm0` bridge, and firewall rules.
+- **Read-only operations** — `list`/`ps`/`ls`, `inspect`, `logs`, `events`, `images` — are additionally open to members of the **`chvm` group**, see [below](#the-chvm-group).
 - `version`, `login`, `logout` and `doctor` without `--gc` work for every user.
-
-Both gates fail closed with a message explaining how to gain access. They are checks in the chvm command, not a protection of the files in the data directory.
 
 ### Data directory
 
-Under `sudo` or `doas`, chvm works with the data directory of the calling user, `~/.chvm`, and gives the files it creates there back to that user. It does so without following symlinks, and does not enter the root filesystems of images and guests.
+All data is in `/var/lib/chvm`, whoever calls chvm. It belongs to root, and nothing in it is ever given to another user.
 
-**Root trusts what is in this directory**: which binaries to run (`config.json`), what to put into guests, which host paths to share. Whoever controls the account of a user who may run `sudo chvm` is therefore effectively root on the host. Treat the right to run chvm like membership in the `docker` group.
+| Path | Access |
+| ---- | ------ |
+| `/var/lib/chvm` | `root:chvm` 0750; 0700 if there is no `chvm` group |
+| `images/`, `base-images/`, `vms/`, `kernels/` | root only (0700) |
+| `vms/<id>/state.json`, API, vsock and console sockets | root only |
+| `public/` | `root:chvm` 0750, files 0640 |
+
+chvm sets these permissions again whenever it runs as root.
+
+**Root trusts what is in this directory**: which binaries to run (`config.json`), what to put into guests, which host paths to share. If you set `CHVM_HOME`, chvm therefore refuses a directory that someone other than root or the user calling `sudo`/`doas` owns or can write to, or where that is true of a directory above it. The mode of a `CHVM_HOME` that existed before is left as it is, until `chvm setup` opens it to the group.
+
+The right to run chvm as root is the right to do anything on the host, for example with `-v /:/host`. Treat it like membership in the `docker` group.
+
+### The chvm group
+
+`sudo chvm setup` creates the group. Add users with `sudo usermod -aG chvm <user>`; they have to log in again.
+
+Members can read `public/`, where root keeps a copy of what they may know. They cannot read the state itself, change anything, or connect to a VM. A copy is updated with every change and removed with the VM. It contains
+
+- of each VM: name, image, status and history, size, network, addresses and ports, volume paths, kernel and user
+- the **names** of environment variables, without values, and the **program** that runs, without its arguments, since both often contain passwords
+- the list of cached images
+- **the complete output of each VM's last run.** If a workload prints secrets, members can read them
+
+`stats` needs the socket that controls the hypervisor, so it is only for root. If a VM ends by itself, members see it at once; it is recorded in the history by the next command that root runs.
 
 ## Process sandboxing
 
 - **cloud-hypervisor** runs with its seccomp filter enabled (its default; chvm does not turn it off). The VMM's syscall surface is restricted to what it needs; violations kill the offending thread.
 - **virtiofsd** runs as root with its own default sandbox and seccomp filter; chvm passes no options that weaken them. Each instance shares one directory: the VM's root filesystem or one volume.
 - **Guest init** (`chvm-init`) is a statically linked musl binary running as PID 1 inside the guest; it holds no host privileges (the hypervisor grants it only the devices the VM was configured with). Its exec and shell servers give root in the guest, and accept connections only from the host (vsock CID 2), not from processes in the guest. The command of the VM runs as the user of the image or `--user`, `chvm exec` and `chvm attach` run as root.
-- **Helper binaries** that are put into guests are never taken from the current directory. As root, chvm refuses files that belong to someone other than root or the calling user, or that others can write to.
+- **Helper binaries** that are put into guests are never taken from the current directory. As root, chvm refuses files that others can write to, or that do not belong to root. Only next to a chvm that runs from a cargo target directory, or where a `CHVM_*_BIN` variable names one, may a file belong to the user calling `sudo`/`doas`.
 
 ## Guest isolation boundaries
 
 Each VM is a hardware-isolated microVM: dedicated kernel, dedicated memory, virtio devices only. From a VM:
 
 - The host is reachable only through virtio devices and the network interface chvm configured. Services on the host that listen on all addresses are reachable for guests, at `192.168.200.1` or any other address of the host.
-- With the block backend, the host filesystem is visible only via explicitly requested mounts (`-v`). The default virtiofs backend additionally shares the VM's own root filesystem, an overlay below `~/.chvm/vms/`.
+- With the block backend, the host filesystem is visible only via explicitly requested mounts (`-v`). The default virtiofs backend additionally shares the VM's own root filesystem, an overlay below `/var/lib/chvm/vms/`.
 - A guest writes to a volume **as root on the host**, and can create setuid files there. Share only directories made for it, and use `:ro` where the guest need not write. `:ro` is enforced by virtiofsd on the host, so not even a compromised guest kernel gets around it.
 - TAP networking places the VM on a private bridge with NAT; `-p` port forwards and the mycelium overlay are the only inbound paths from other machines, both created explicitly per VM.
 
@@ -67,14 +89,13 @@ What chvm does **not** provide (and you should not expect):
 
 ## Known limitations
 
-- **The calling user is trusted.** See [Data directory](#data-directory).
-- **The `chvm` group is not reliable.** The data directory belongs to one user. `chvm setup` gives the group access to it, but later calls through `sudo`/`doas` give the directory back to that user, and state files are readable only by their owner. Group members also look in their own `~/.chvm` unless `CHVM_HOME` is set. Do not depend on the group, neither to grant nor to restrict access.
-- **Images are unpacked with their owners and setuid bits.** A setuid-root program of an image is also one on the host, for every user who can reach it. Keep others out of the data directory: `chmod 700 ~/.chvm`.
+- **Whoever may run chvm as root is trusted.** See [Data directory](#data-directory).
+- **Images are unpacked with their owners and setuid bits.** A setuid-root program of an image is also one on the host. Only the permissions of the data directory keep users from running it: do not open `images/` or `vms/`.
 - **Environment variables are not secret.** Values of `-e`, and the command, are on the guest's kernel command line. Every user of the host can see them in the process list, and every process in the guest in `/proc/cmdline`. Pass secrets in a file on a volume.
 - **IPv6 is not filtered.** chvm assigns no IPv6 addresses to the bridge or to guests, and its firewall rules cover only IPv4. Guests can use link-local IPv6 to reach the host, but not each other, because their bridge ports are isolated. The mycelium overlay is IPv6: whatever a VM serves on its mycelium address can be reached by everyone on that network.
 - **With `net.bridge.bridge-nf-call-iptables=1`**, which Docker usually sets, guests cannot reach each other's published ports. Isolation is not weakened.
 - **Without `ebtables`**, VMs start with a warning, and a guest can use the addresses of others. `chvm doctor` reports this and the previous point.
-- **Older versions changed the owner of host files.** See [Upgrading](upgrading.md#host-files-with-the-wrong-owner).
+- **Early versions changed the owner of host files.** If you have used a chvm that kept its data in `~/.chvm`, check the host: see [Upgrading](upgrading.md).
 
 ## Reporting
 

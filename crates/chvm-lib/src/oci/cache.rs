@@ -14,6 +14,8 @@ use crate::oci::image_config::ImageConfig;
 use crate::oci::layer;
 use crate::oci::pull::{verify_layer_blob, PullResult};
 use crate::oci::registry::sanitize_digest;
+use crate::paths::Paths;
+use crate::public::Publisher;
 use crate::storage::image::{guest_bootstrap_key, try_inject_guest_bootstrap};
 use crate::utils::{atomic_write, FileLock};
 
@@ -47,6 +49,8 @@ pub struct CachedImage {
 pub struct ImageCache {
     cache_dir: PathBuf,
     index: CacheIndex,
+    /// Gets a copy for the `chvm` group of whatever is written.
+    publisher: Option<Publisher>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +75,33 @@ impl ImageCache {
         Ok(Self {
             cache_dir: cache_dir.to_path_buf(),
             index,
+            publisher: None,
         })
+    }
+
+    /// The images of a data directory, whose list the `chvm` group can see.
+    pub fn open(paths: &Paths) -> Result<Self> {
+        let mut cache = Self::new(&paths.images)?;
+        cache.publisher = Some(Publisher::new(paths));
+        Ok(cache)
+    }
+
+    /// Publish the list if an interrupted chvm did not, or anyway with `force`.
+    pub(crate) fn publish_missed(&mut self, force: bool) -> Result<()> {
+        let is_current = |publisher: &Publisher| !force && publisher.has_images(&self.list());
+        if self.publisher.as_ref().is_none_or(is_current) {
+            return Ok(());
+        }
+        let _lock = FileLock::exclusive(&self.index_path())?;
+        self.reload_index()?;
+        self.publish();
+        Ok(())
+    }
+
+    fn publish(&self) {
+        if let Some(publisher) = &self.publisher {
+            publisher.publish_images(&self.list());
+        }
     }
 
     fn index_path(&self) -> PathBuf {
@@ -98,7 +128,7 @@ impl ImageCache {
 
         if let Some(existing) = self.index.images.get_mut(&digest) {
             existing.last_used_at = Utc::now();
-            // The new pull was verified; the recorded one may predate that.
+            // The new pull was just verified.
             existing.layer_paths = result.layer_paths.clone();
             if let Some(config) = &result.config {
                 existing.labels = config.labels.clone();
@@ -356,15 +386,13 @@ impl ImageCache {
         let path = self.index_path();
         let data = serde_json::to_string_pretty(&self.index)?;
         atomic_write(&path, data.as_bytes())?;
-        // Under sudo/doas keep the index readable by the invoking user so a
-        // non-root `chvm images/list` isn't locked out.
-        crate::paths::chown_to_invoker(&path);
+        self.publish();
         Ok(())
     }
 
-    /// Directory of the image stored under `digest_key`. The index belongs to
-    /// the invoking user, so a key may name anything, but only a directory of
-    /// this cache is ever written to or deleted as root.
+    /// Directory of the image stored under `digest_key`. Whatever a damaged or
+    /// edited index has for a key, only a directory of this cache is ever
+    /// written to or deleted.
     fn image_dir(&self, digest_key: &str) -> Result<PathBuf> {
         let mut components = Path::new(digest_key).components();
         match (components.next(), components.next()) {
@@ -423,7 +451,7 @@ fn existing_dir(path: Option<&String>) -> Option<String> {
 /// flushed to disk and renamed. On failure nothing is left behind.
 ///
 /// The caller holds the lock for `dest`, so leftovers belong to processes that
-/// died, and an existing `dest` is a partial one from before builds were atomic.
+/// died, one of them perhaps before it could record `dest`, which is replaced.
 fn build_dir(dest: &Path, build: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
     let parent = dest.parent().context("destination has no parent")?;
     let name = dest.file_name().context("destination has no name")?;

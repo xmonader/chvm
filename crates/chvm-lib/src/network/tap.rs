@@ -7,8 +7,7 @@ use crate::error::Result;
 use crate::network::ownership::{remove_tagged_rules, teardown_owned, NetworkOwnership};
 use crate::network::ports::validate_port_forwards;
 use crate::network::rules::{
-    anti_spoof_rules, bare_ip, legacy_port_forward_rules, peer_access_rules, port_forward_rules,
-    tap_device_name,
+    anti_spoof_rules, bare_ip, peer_access_rules, port_forward_rules, tap_device_name,
 };
 use crate::network::traits::*;
 use crate::network::{bridge, exec};
@@ -51,22 +50,14 @@ impl NetworkBackend for TapNetwork {
         }
     }
 
-    async fn teardown(&self, config: &TeardownConfig) -> anyhow::Result<()> {
+    async fn teardown(&self, vm_id: &str) -> anyhow::Result<()> {
         let device = NetworkOwnership {
-            tap_device: Some(tap_device_name(&config.vm_id)),
+            tap_device: Some(tap_device_name(vm_id)),
             ..Default::default()
         };
-        let device_result = teardown_owned(&config.vm_id, &device).into_result();
+        let device_result = teardown_owned(vm_id, &device).into_result();
 
-        if let Some(ref ip) = config.ip_address {
-            for rule in legacy_port_forward_rules(ip, &config.port_forwards) {
-                if let Err(e) = exec::remove_rule(&rule.delete_command()) {
-                    warn!(vm_id = %config.vm_id, error = %e, "Failed to remove legacy port forward rule");
-                }
-            }
-        }
-
-        remove_tagged_rules(&config.vm_id)?.into_result()?;
+        remove_tagged_rules(vm_id)?.into_result()?;
         device_result
     }
 }

@@ -123,9 +123,6 @@ pub fn check_length(cmdline: &str) -> Result<()> {
 
 /// Parameters telling guest init where to mount volumes, given as
 /// (tag, target) pairs.
-///
-/// An init that predates `chvm.mounts_b64` only knows `chvm.mounts`, which
-/// cannot express every path; it is added when it can.
 pub fn mount_params(mounts: &[(String, String)]) -> Vec<String> {
     if mounts.is_empty() {
         return Vec::new();
@@ -135,14 +132,7 @@ pub fn mount_params(mounts: &[(String, String)]) -> Vec<String> {
         .map(|(tag, target)| format!("{tag}={target}"))
         .collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(records.join("\0"));
-    let mut params = vec![format!("chvm.mounts_b64={encoded}")];
-    let is_plain = |(_, target): &(String, String)| {
-        !target.contains(|c: char| c.is_whitespace() || matches!(c, ',' | '"'))
-    };
-    if mounts.iter().all(is_plain) {
-        params.push(format!("chvm.mounts={}", records.join(",")));
-    }
-    params
+    vec![format!("chvm.mounts_b64={encoded}")]
 }
 
 impl Default for KernelCmdlineBuilder {
@@ -282,22 +272,14 @@ mod tests {
     }
 
     #[test]
-    fn mounts_are_encoded_and_also_plain_if_possible() {
+    fn mounts_are_encoded() {
         let mount = |tag: &str, target: &str| (tag.to_string(), target.to_string());
         assert!(mount_params(&[]).is_empty());
         assert_eq!(
             mount_params(&[mount("mount0", "/a"), mount("mount1", "/b")]),
-            [
-                // "mount0=/a\0mount1=/b"
-                "chvm.mounts_b64=bW91bnQwPS9hAG1vdW50MT0vYg==",
-                "chvm.mounts=mount0=/a,mount1=/b"
-            ]
+            // "mount0=/a\0mount1=/b"
+            ["chvm.mounts_b64=bW91bnQwPS9hAG1vdW50MT0vYg=="]
         );
-        for target in ["/my data", "/a,b", "/a\tb"] {
-            let params = mount_params(&[mount("mount0", "/a"), mount("mount1", target)]);
-            assert_eq!(params.len(), 1, "{target:?}");
-            assert!(!params[0].contains(char::is_whitespace));
-        }
     }
 
     #[test]

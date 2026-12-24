@@ -1,5 +1,6 @@
 use crate::cli::SetupArgs;
 use chvm_lib::paths::Paths;
+use chvm_lib::permissions::{self, ACCESS_GROUP};
 
 /// What scripts/build-kernel.sh builds by default.
 const BUILT_KERNEL_VERSION: &str = "6.12.123";
@@ -11,12 +12,24 @@ pub fn execute(args: &SetupArgs) -> anyhow::Result<()> {
         "all" => {
             println!("Setting up CHVM...\n");
 
-            // Create directories
+            // First, so that the directories are given to it.
+            let has_group = create_access_group();
             paths.ensure_dirs()?;
+            paths.share_with_group()?;
             println!("Created directories at {}", paths.base.display());
-
-            // Grant the chvm group read access to state (docs/security.md)
-            setup_access_group(&paths);
+            if let Err(e) = chvm_lib::public::publish_all(&paths) {
+                eprintln!("  Warning: could not update what the {ACCESS_GROUP} group sees: {e}");
+            }
+            if has_group {
+                println!("\nAccess group '{ACCESS_GROUP}' ready.");
+                println!("Grant read-only access (list/inspect/logs/events/images) with:");
+                println!("  sudo usermod -aG {ACCESS_GROUP} <user>");
+            } else {
+                eprintln!(
+                    "  Warning: there is no '{ACCESS_GROUP}' group, so only root can use chvm.\n  \
+                     Create it, then run this again."
+                );
+            }
 
             // Try to download/extract kernel
             println!("\nKernel setup:");
@@ -39,7 +52,7 @@ pub fn execute(args: &SetupArgs) -> anyhow::Result<()> {
                 }
             }
 
-            println!("\nSetup complete! Run 'chvm doctor' to verify.");
+            println!("\nSetup complete! Run 'sudo chvm doctor' to verify.");
             println!("\nFor best performance, build a custom kernel:");
             println!("  bash scripts/build-kernel.sh");
             println!("  chvm kernel set-default vmlinux-chvm-{BUILT_KERNEL_VERSION}");
@@ -63,44 +76,29 @@ pub fn execute(args: &SetupArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Create the `chvm` access group (if missing) and grant it read access to
-/// the state directory so read-only commands work without root. Best-effort:
-/// prints guidance instead of failing when groupadd/chown are unavailable.
-fn setup_access_group(paths: &Paths) {
-    let group = chvm_lib::permissions::ACCESS_GROUP;
-    let created = std::process::Command::new("groupadd")
-        .args(["-f", group])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    let base = paths.base.to_string_lossy().to_string();
-    let owner = format!("root:{group}");
-    let granted = created
-        && std::process::Command::new("chown")
-            .args([&owner, &base])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        && std::process::Command::new("chmod")
-            .args(["0750", &base])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-    if granted {
-        println!("\nAccess group '{group}' ready.");
-        println!("Grant read-only access (list/inspect/logs/stats/images/events) with:");
-        println!("  sudo usermod -aG {group} <user>");
-    } else {
-        eprintln!("  Warning: could not configure the '{group}' access group (needs root)");
+/// Create the group that may read what chvm publishes, unless it exists.
+fn create_access_group() -> bool {
+    // The second is that of busybox.
+    for (tool, args) in [("groupadd", ["--system"]), ("addgroup", ["-S"])] {
+        if permissions::access_group().is_some() {
+            break;
+        }
+        let result = std::process::Command::new(tool)
+            .args(args)
+            .arg(ACCESS_GROUP)
+            .output();
+        match result {
+            Ok(output) if !output.status.success() => eprintln!(
+                "  Warning: {tool} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("  Warning: cannot run {tool}: {e}");
+            }
+            _ => {}
+        }
     }
+    permissions::access_group().is_some()
 }
 
 #[cfg(test)]

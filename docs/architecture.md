@@ -83,6 +83,7 @@ chvm-cli/src/
     login.rs        # Registry login and logout
     inspect.rs      # Show VM state as JSON
     images.rs       # List and remove cached images
+    member.rs       # The commands of chvm group members, without root
     prune.rs        # Remove all stopped and failed VMs
     doctor.rs       # System requirements check, garbage collection
     setup.rs        # Setup data directory, group, kernel
@@ -97,10 +98,11 @@ The core library. All VM management logic, OCI operations, networking, storage, 
 ```
 chvm-lib/src/
   lib.rs            # Module declarations
-  config.rs         # Global Config (from ~/.chvm/config.json)
+  config.rs         # Global Config (from /var/lib/chvm/config.json)
   error.rs          # ChvmError enum with thiserror
-  paths.rs          # Directory layout (~/.chvm/*), ownership under sudo/doas
-  permissions.rs    # Root and `chvm` group checks
+  paths.rs          # Directory layout (/var/lib/chvm/*), its permissions and safety
+  permissions.rs    # Root and `chvm` group: checks, file access
+  public.rs         # Summaries of VMs and images for the `chvm` group
   utils.rs          # Shared utilities (user home, atomic writes, file locks, processes)
   vm/
     state.rs        # All state/config structs (VmConfig, RuntimeState, NetworkMode enum, etc.)
@@ -187,13 +189,13 @@ chvm run -d --name myvm -e FOO=bar -p 8080:80 alpine:latest sleep 3600
 
 1. **Image resolution**: Check `ImageCache` for "alpine:latest". If not cached, pull from Docker Hub -- normalize reference, resolve multi-arch manifest (linux/amd64), stream layers to disk (avoiding buffering entire layers in memory). Manifest, config and layers are verified against their digests.
 
-2. **Rootfs extraction**: Extract OCI layers in order to `~/.chvm/images/<digest>/rootfs/`, handling whiteout files for layer deletions. The directory is built under a temporary name and renamed when complete.
+2. **Rootfs extraction**: Extract OCI layers in order to `/var/lib/chvm/images/<digest>/rootfs/`, handling whiteout files for layer deletions. The directory is built under a temporary name and renamed when complete.
 
 3. **VM configuration**: `VmBuilder` merges CLI arguments with OCI image config (entrypoint, cmd, env, workdir, user) and global defaults. Generates a UUID-based VM ID, random MAC address, and vsock CID (FNV-1a hash of VM ID across the full 32-bit CID space).
 
 4. **Kernel cmdline**: Encode the command (`sleep 3600`), environment (`FOO=bar`), and working directory as base64 in the kernel command line parameters, readable by `chvm-init` inside the guest.
 
-5. **State persistence**: Write `RuntimeState` as JSON to `~/.chvm/vms/<id>/state.json` with status `Created`.
+5. **State persistence**: Write `RuntimeState` as JSON to `/var/lib/chvm/vms/<id>/state.json` with status `Created`.
 
 ### VM Start
 
@@ -323,7 +325,7 @@ There is no "Removed" state -- `chvm rm` deletes the VM's state directory from d
 Each VM's state is stored as a JSON file:
 
 ```
-~/.chvm/vms/<vm-id>/
+/var/lib/chvm/vms/<vm-id>/
   state.json          # RuntimeState (config, status, PIDs, timestamps, transitions)
   rootfs.qcow2        # Block backend: overlay on the image's base
                       #   (rootfs.img, a full copy, without qemu-img)
@@ -348,6 +350,19 @@ There is no daemon, so chvm processes coordinate through files:
 - `vms/.global.lock` is held while a VM is created or an image removed, `vms/.network-allocation.lock` while an address and host ports are handed out.
 
 Reading needs no lock: `state.json` is replaced atomically. The lock files stay in place.
+
+### Public Copies
+
+Members of the `chvm` group cannot read `vms/` and `images/`. Whenever root writes a state file or the image index, it also writes, under the same lock, what the group may know:
+
+```
+/var/lib/chvm/public/
+  vms/<id>.json       # VmSummary: RuntimeState without secrets
+  logs/<id>.log       # Hard link to vms/<id>/console.log
+  images.json         # The cached images
+```
+
+Without root, `list`, `inspect`, `logs`, `events` and `images` use only these files and never create a `VmManager`. Root never reads them to decide anything; it only compares them at startup, to write again what an interrupted command left outdated. A summary may say `running` after the hypervisor is gone, as only root can record that. Readers check the process and the end of the log, and show the actual status.
 
 ## Key Design Decisions
 
