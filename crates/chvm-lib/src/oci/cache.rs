@@ -184,7 +184,14 @@ impl ImageCache {
         Err(ChvmError::ImageNotFound(digest.to_string()))
     }
 
+    /// Remove a name of an image, and the image with its last one. A digest in
+    /// any form [`ImageCache::get`] accepts removes the image with all names.
     pub fn remove_reference(&mut self, reference: &str) -> Result<RemovedImage> {
+        match self.remove_digest(reference) {
+            Err(ChvmError::ImageNotFound(_)) => {}
+            result => return result,
+        }
+
         let _lock = FileLock::exclusive(&self.index_path())?;
         self.reload_index()?;
 
@@ -786,6 +793,26 @@ mod tests {
             cache.remove_digest(key).unwrap();
             assert!(victim.join("rootfs").exists(), "{key}");
             assert!(cache_dir.join("index.json").exists(), "{key}");
+        }
+    }
+
+    #[test]
+    fn images_can_be_removed_by_any_form_of_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cache = ImageCache::new(tmp.path()).unwrap();
+        for (digest, given) in [
+            ("sha256:abc123", "sha256:abc123"),
+            ("sha256:abc123", "abc123"),
+            ("sha512:def456", "sha512:def456"),
+        ] {
+            for tag in ["a", "b"] {
+                let reference = format!("docker.io/library/app:{tag}");
+                add_image(&mut cache, tmp.path(), &reference, digest);
+            }
+            let result = cache.remove_reference(given).unwrap();
+            assert_eq!(result.digest, digest);
+            assert_eq!(result.removed_refs.len(), 2);
+            assert!(cache.list().is_empty(), "{given}");
         }
     }
 }
