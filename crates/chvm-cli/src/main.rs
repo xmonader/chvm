@@ -21,10 +21,12 @@ async fn main() -> anyhow::Result<()> {
     let filter = if cli.verbose {
         "chvm=debug,chvm_lib=debug"
     } else {
-        "chvm=info,chvm_lib=info"
+        "chvm=warn,chvm_lib=warn"
     };
 
+    // stdout is for the output of commands, which scripts read.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter)),
         )

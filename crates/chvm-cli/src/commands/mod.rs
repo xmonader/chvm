@@ -26,6 +26,7 @@ use crate::cli::VmArgs;
 use chvm_lib::oci::{registry_from_image_ref, resolve_credentials};
 use chvm_lib::vm::manager::CreateOptions;
 use chvm_lib::vm::state::{MountConfig, PortForward};
+use chvm_lib::vm::VmManager;
 
 /// Truncate a string to max length, adding "..." if truncated.
 /// Uses char boundaries to avoid splitting multi-byte UTF-8 characters.
@@ -44,6 +45,13 @@ pub fn truncate(s: &str, max: usize) -> String {
         .map(|(i, _)| i)
         .unwrap_or(s.len());
     format!("{}...", &s[..end])
+}
+
+/// Announce a download before `run` or `create`, which else seem to hang.
+pub fn announce_pull(manager: &VmManager, args: &VmArgs) {
+    if args.rootfs.is_none() && manager.image_cache.get(&args.image).is_err() {
+        eprintln!("Image {} is not cached, pulling it", args.image);
+    }
 }
 
 /// Build CreateOptions from the arguments of `run` or `create`.

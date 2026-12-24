@@ -5,8 +5,8 @@ use std::time::Duration;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::cli::RunArgs;
-use crate::commands::build_create_options;
 use crate::commands::console_log::ConsoleLog;
+use crate::commands::{announce_pull, build_create_options};
 use chvm_lib::error::ChvmError;
 use chvm_lib::hypervisor::process::{log_tail, STDERR_LOG, VMM_LOG};
 use chvm_lib::vm::manager::DEFAULT_STOP_TIMEOUT;
@@ -24,6 +24,7 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
     let opts = build_create_options(&args.vm, args.detach, args.rm)?;
 
     // Create VM
+    announce_pull(manager, &args.vm);
     let state = manager.create(opts).await?;
     println!("{}", state.id);
 
