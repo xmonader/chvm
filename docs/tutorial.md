@@ -63,23 +63,30 @@ sudo install -D -m 0644 $V/completions/chvm.bash /usr/local/share/bash-completio
 Run the doctor command to verify everything is in place:
 
 ```bash
-chvm doctor
+sudo chvm doctor
 ```
 
-You should see output like:
+Once the next step is done, the output looks like this, here on a Docker host:
 
 ```
 CHVM Doctor - System Check
 
-Cloud Hypervisor: OK (cloud-hypervisor) - cloud-hypervisor v52.0.0
-virtiofsd: OK
+Configuration: OK (defaults)
+Cloud Hypervisor: OK (/usr/local/bin/cloud-hypervisor) - cloud-hypervisor v54.0
+chvm-init: OK (/usr/local/bin/chvm-init)
+virtiofsd: OK (/usr/local/bin/virtiofsd)
 Kernel: OK (/var/lib/chvm/kernels/vmlinux) - 63MB
+    It cannot boot from virtiofs, so VMs get block storage by default.
 mkfs.ext4: OK
+qemu-img: OK (/usr/bin/qemu-img)
+ip command: OK
 iptables: OK
 ebtables: OK
-ip command: OK
+/dev/net/tun: OK
 /dev/kvm: OK
 Data directory: OK (/var/lib/chvm)
+bridge-nf-call-iptables: NOTE - enabled (usually by Docker)
+  VMs cannot reach each other's published ports through the host.
 
 All checks passed! CHVM is ready to use.
 ```
