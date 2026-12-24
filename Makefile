@@ -28,9 +28,11 @@ SHELL_SCRIPTS = $(wildcard tests/*.sh scripts/*.sh scripts/*.bash dockers/*.sh d
 # Default target
 all: build
 
-# Build all binaries statically linked with musl
+# Build all binaries statically linked with musl. Run as root, chvm refuses a
+# chvm-init that others can write to, which is what cargo leaves with umask 002.
 build:
 	cargo build --workspace --release --target $(MUSL_TARGET)
+	chmod go-w $(BIN_DIR)/chvm $(BIN_DIR)/chvm-init
 
 # Build debug binaries (also statically linked)
 build-debug:
