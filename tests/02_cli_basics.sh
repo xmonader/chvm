@@ -14,7 +14,7 @@ assert_eq "--help lists all expected subcommands" "" "${missing[*]}"
 
 run_help=$("$CHVM" run --help 2>&1)
 missing=()
-for flag in --name --cpus --memory --detach --rm --publish --env --volume; do
+for flag in --name --cpus --memory --detach --rm --publish --env --volume --interactive --tty --show-boot; do
     grep -qF -- "$flag" <<< "$run_help" || missing+=("$flag")
 done
 assert_eq "run --help shows all expected flags" "" "${missing[*]}"
