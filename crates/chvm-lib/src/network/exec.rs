@@ -20,9 +20,15 @@ pub enum Removal {
 fn resolve(program: Program) -> Option<&'static str> {
     let candidates: &[&'static str] = match program {
         Program::Iptables => &["iptables"],
+        Program::Ip6tables => &["ip6tables"],
         Program::Ebtables => &["ebtables", "ebtables-nft"],
     };
     candidates.iter().copied().find(|c| which::which(c).is_ok())
+}
+
+/// Whether `program` is installed.
+pub(super) fn installed(program: &str) -> bool {
+    which::which(program).is_ok()
 }
 
 /// Whether an ebtables binary is installed (needed for anti-spoofing).
@@ -147,12 +153,24 @@ pub fn remove_device(name: &str) -> Result<Removal, String> {
 /// Read every table that can hold per-VM rules.
 pub fn list_rules() -> anyhow::Result<Vec<ListedRule>> {
     let mut rules = Vec::new();
-    for table in ["nat", "filter"] {
+    for table in ["nat", "filter", "raw"] {
         let mut args = Program::Iptables.lock_args().to_vec();
         args.extend(["-t", table, "-S"]);
         let listing = output("iptables", &args)
             .map_err(|e| anyhow::anyhow!("failed to list iptables {table} rules: {e}"))?;
         rules.extend(ListedRule::parse_iptables(table, &listing));
+    }
+    // Only `mycelium-host` VMs have IPv6 rules, so hosts that cannot even list
+    // them have none.
+    if let Some(ip6tables) = resolve(Program::Ip6tables) {
+        for table in ["raw", "filter"] {
+            let mut args = Program::Ip6tables.lock_args().to_vec();
+            args.extend(["-t", table, "-S"]);
+            match output(ip6tables, &args) {
+                Ok(listing) => rules.extend(ListedRule::parse_ip6tables(table, &listing)),
+                Err(e) => warn!(error = %e, "Failed to list ip6tables rules"),
+            }
+        }
     }
     if let Some(ebtables) = resolve(Program::Ebtables) {
         let mut args = Program::Ebtables.lock_args().to_vec();

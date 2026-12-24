@@ -218,6 +218,7 @@ pub fn build_create_options(
         detach,
         remove_after,
         mycelium_peers: args.mycelium_peers.clone(),
+        mycelium_expose: args.mycelium_expose.clone(),
         credentials: Some(credentials),
     })
 }

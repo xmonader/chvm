@@ -12,8 +12,9 @@ use chvm_lib::hypervisor::process::{is_vmm, resolve_ch_binary};
 use chvm_lib::kernel::{validate_bootable_kernel, KernelManager};
 use chvm_lib::network::exec::{device_exists, list_rules, remove_device, remove_rule, Removal};
 use chvm_lib::network::gc::{try_vm_op_lock, VmOpLock};
+use chvm_lib::network::mycelium_host;
 use chvm_lib::network::rules::tap_device_name;
-use chvm_lib::network::{teardown_owned, TeardownOutcome};
+use chvm_lib::network::{teardown_owned, NetworkOwnership, TeardownOutcome};
 use chvm_lib::paths::Paths;
 use chvm_lib::permissions::is_root;
 use chvm_lib::storage::block::{remove_unreferenced_base_image, unreferenced_base_images};
@@ -71,6 +72,7 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
             check_command("iptables", networking, "needed for TAP networking"),
         ),
         ("ebtables", check_ebtables()),
+        ("mycelium-host", check_mycelium_host(&config)),
         ("/dev/net/tun", check_tun(networking)),
         ("/dev/kvm", check_kvm()),
         ("Data directory", check_data_dir(&paths)),
@@ -259,6 +261,24 @@ fn check_ebtables() -> Check {
     }
 }
 
+/// Whether `--network mycelium-host` works here. Most hosts do not use it, so
+/// it only fails the check if it is the default.
+fn check_mycelium_host(config: &Config) -> Check {
+    match mycelium_host::check_host(config.mycelium_interface.as_deref()) {
+        Ok(node) => Good(format!(
+            "OK (node on {}, VM addresses in {}/64)",
+            node.interface,
+            node.prefix()
+        )),
+        Err(e) if config.default_network_mode == "mycelium-host" => {
+            Fail(format!("NOT USABLE: {e}"))
+        }
+        Err(e) => Warn(format!(
+            "NOT USABLE (only --network mycelium-host needs it): {e}"
+        )),
+    }
+}
+
 /// Opening a device tells more than its existence: the driver may be missing.
 fn open_device(path: &str) -> std::io::Result<()> {
     let options = &mut std::fs::File::options();
@@ -423,7 +443,8 @@ fn gc_network(store: &mut StateStore, scope: &GcScope, dry_run: bool) -> anyhow:
             continue;
         };
         if dry_run {
-            for tap in ownership.tap_device.iter().filter(|t| device_exists(t)) {
+            let taps = ownership.tap_device.iter().chain(&ownership.mycelium_tap);
+            for tap in taps.filter(|t| device_exists(t)) {
                 report.resource(&format!("TAP device {tap}"), &state.name);
             }
             for rule in &ownership.iptables_rules {
@@ -439,7 +460,9 @@ fn gc_network(store: &mut StateStore, scope: &GcScope, dry_run: bool) -> anyhow:
     }
 
     // Unrecorded: TAPs and tagged rules of an interrupted start.
-    let live_taps: HashSet<String> = scope.live.iter().map(|s| tap_device_name(&s.id)).collect();
+    let live_taps: HashSet<String> = (scope.live.iter())
+        .flat_map(|s| [tap_device_name(&s.id), mycelium_host::tap_name(&s.id)])
+        .collect();
     let listed = list_rules()?;
     for state in &scope.idle {
         if dry_run && state.network_ownership.is_some() {
@@ -450,6 +473,20 @@ fn gc_network(store: &mut StateStore, scope: &GcScope, dry_run: bool) -> anyhow:
             report.remove(&format!("TAP device {tap}"), &state.name, || {
                 remove_device(&tap)
             });
+        }
+        // With its policy route, so through the ownership teardown.
+        let myc = mycelium_host::tap_name(&state.id);
+        if device_exists(&myc) && !live_taps.contains(&myc) {
+            let resource = format!("TAP device {myc}");
+            if dry_run {
+                report.resource(&resource, &state.name);
+            } else {
+                let only = NetworkOwnership {
+                    mycelium_tap: Some(myc),
+                    ..Default::default()
+                };
+                report.outcome(&teardown_owned(&state.id, &only), &state.name);
+            }
         }
         for rule in listed.iter().filter(|r| r.belongs_to(&state.id)) {
             let command = rule.delete_command();

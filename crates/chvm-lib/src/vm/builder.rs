@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::network::mycelium_host::{Expose, MyceliumHostConfig};
 use crate::oci::ImageConfig;
 use crate::vm::state::*;
 
@@ -22,6 +23,7 @@ pub struct VmBuilder {
     port_forwards: Vec<PortForward>,
     mounts: Vec<MountConfig>,
     mycelium_peers: Vec<String>,
+    mycelium_expose: Vec<Expose>,
     rootfs_source: String,
     rootfs_type: RootfsType,
     vsock_cid: u32,
@@ -50,6 +52,7 @@ impl VmBuilder {
             port_forwards: Vec::new(),
             mounts: Vec::new(),
             mycelium_peers: Vec::new(),
+            mycelium_expose: Vec::new(),
             rootfs_source: String::new(),
             rootfs_type: RootfsType::VirtioBlock,
             vsock_cid: 0,
@@ -137,6 +140,11 @@ impl VmBuilder {
 
     pub fn mycelium_peers(mut self, peers: Vec<String>) -> Self {
         self.mycelium_peers = peers;
+        self
+    }
+
+    pub fn mycelium_expose(mut self, expose: Vec<Expose>) -> Self {
+        self.mycelium_expose = expose;
         self
     }
 
@@ -272,6 +280,10 @@ impl VmBuilder {
                 port_forwards: self.port_forwards,
                 mycelium_peers: self.mycelium_peers,
                 mycelium_key: None,
+                mycelium_host: MyceliumHostConfig {
+                    expose: self.mycelium_expose,
+                    link: None,
+                },
             },
             init: InitConfig {
                 cmd,

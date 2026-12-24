@@ -14,6 +14,7 @@ use crate::hypervisor;
 use crate::hypervisor::process::{find_vmms, is_vmm};
 use crate::hypervisor::usage::Usage;
 use crate::network::mycelium::resolve_default_peers;
+use crate::network::mycelium_host::{self, Expose, MyceliumHostNetwork};
 use crate::network::{self, NetworkBackend, SetupConfig, SetupOptions};
 use crate::oci;
 use crate::paths::Paths;
@@ -69,6 +70,8 @@ pub struct CreateOptions {
     pub detach: bool,
     pub remove_after: bool,
     pub mycelium_peers: Vec<String>,
+    /// What of a `mycelium-host` VM the overlay may connect to.
+    pub mycelium_expose: Vec<Expose>,
     pub credentials: Option<oci::RegistryCredentials>,
 }
 
@@ -816,6 +819,17 @@ impl VmManager {
         // Single-attempt probe with timeout
         let health_timeout = Duration::from_secs(5);
 
+        if let Some(link) = &state.vm_config.network.mycelium_host.link {
+            let health =
+                tokio::time::timeout(health_timeout, self.check_mycelium_link(&vsock_path, link))
+                    .await
+                    .unwrap_or(MyceliumHealth::Unknown);
+            if let Err(e) = self.record_mycelium_health(&state, None, health) {
+                warn!(vm_id = %state.id, error = %e, "Failed to persist mycelium health update");
+            }
+            return Ok(health);
+        }
+
         let probed_ip = self
             .probe_mycelium_ip_with_timeout(&vsock_path, health_timeout)
             .await;
@@ -836,6 +850,44 @@ impl VmManager {
         }
 
         Ok(health)
+    }
+
+    /// Health of a `mycelium-host` VM: the host's node still owns the VM's
+    /// address, and the guest has it.
+    async fn check_mycelium_link(
+        &self,
+        vsock_path: &str,
+        link: &mycelium_host::Link,
+    ) -> MyceliumHealth {
+        match mycelium_host::check_host(self.config.mycelium_interface.as_deref()) {
+            Ok(node) if node.owns(link.address) => {}
+            Ok(node) => {
+                warn!(
+                    address = %link.address,
+                    prefix = %node.prefix(),
+                    "The host's mycelium node has another prefix now; restart the VM"
+                );
+                return MyceliumHealth::Unhealthy;
+            }
+            Err(e) => {
+                warn!("{e}");
+                return MyceliumHealth::Unhealthy;
+            }
+        }
+        let opts = ExecOptions {
+            cmd: vec!["cat".into(), "/proc/net/if_inet6".into()],
+            env: vec![],
+            working_dir: None,
+            stdio: StdioOptions::default(),
+        };
+        match crate::vsock::proxy::exec_capture(vsock_path, &opts).await {
+            Ok((0, output)) if mycelium_host::has_address(&output, link.address) => {
+                MyceliumHealth::Healthy
+            }
+            Ok((0, _)) => MyceliumHealth::Unhealthy,
+            // The image may have no `cat`.
+            _ => MyceliumHealth::Unknown,
+        }
     }
 
     /// Persist a probe result. The probe took seconds, in which the VM may have
@@ -971,6 +1023,11 @@ impl VmManager {
                 "--mycelium-peers needs --network mycelium, but the network mode is {net_mode}"
             )));
         }
+        if net_mode != NetworkMode::MyceliumHost && !opts.mycelium_expose.is_empty() {
+            return Err(ChvmError::ConfigError(format!(
+                "--mycelium-expose needs --network mycelium-host, but the network mode is {net_mode}"
+            )));
+        }
         if opts.vcpu == Some(0) || opts.memory_mb == Some(0) {
             return Err(ChvmError::ConfigError(
                 "a VM needs at least one vCPU and 1 MB of memory".into(),
@@ -1006,6 +1063,7 @@ impl VmManager {
             .stdio(opts.stdio)
             .port_forwards(opts.port_forwards.clone())
             .mounts(resolve_volumes(&opts.mounts)?)
+            .mycelium_expose(opts.mycelium_expose.clone())
             .mycelium_peers({
                 if net_mode == NetworkMode::Mycelium && opts.mycelium_peers.is_empty() {
                     resolve_default_peers(&self.config.default_mycelium_peers)
@@ -1167,11 +1225,17 @@ impl VmManager {
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
             NetworkMode::Mycelium => Box::new(network::mycelium::MyceliumNetwork),
+            NetworkMode::MyceliumHost => Box::new(MyceliumHostNetwork {
+                interface: self.config.mycelium_interface.clone(),
+                expose: state.vm_config.network.mycelium_host.expose.clone(),
+            }),
             NetworkMode::None => return Ok(()),
         };
 
         let allocated_ip = match state.vm_config.network.mode {
-            NetworkMode::Tap | NetworkMode::Mycelium => Some(self.allocate_bridge_ip(state)?),
+            NetworkMode::Tap | NetworkMode::Mycelium | NetworkMode::MyceliumHost => {
+                Some(self.allocate_bridge_ip(state)?)
+            }
             NetworkMode::None => None,
         };
         let allocated_gateway = allocated_ip
@@ -1204,7 +1268,8 @@ impl VmManager {
             gateway: result.gateway.clone(),
             mycelium_enabled: result.mycelium_enabled,
             mycelium_peers: result.mycelium_peers.clone(),
-            mycelium_ip: None,
+            // Known at once for `mycelium-host`, asked of the guest otherwise.
+            mycelium_ip: (result.mycelium_link.as_ref()).map(|link| link.address.to_string()),
             mycelium_health: None,
         });
 
@@ -1219,6 +1284,14 @@ impl VmManager {
             peers.unwrap_or_default(),
         );
         state.vm_config.kernel.cmdline.push_str(&params);
+        if let Some(link) = &result.mycelium_link {
+            state
+                .vm_config
+                .kernel
+                .cmdline
+                .push_str(&link.cmdline_param());
+        }
+        state.vm_config.network.mycelium_host.link = result.mycelium_link;
 
         // Persist the ownership record and the reserved IP before releasing the allocation lock so concurrent
         // starts cannot pick the same address.
@@ -1330,6 +1403,7 @@ impl VmManager {
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
             NetworkMode::Mycelium => Box::new(network::mycelium::MyceliumNetwork),
+            NetworkMode::MyceliumHost => Box::<MyceliumHostNetwork>::default(),
             NetworkMode::None => return Ok(()),
         };
         backend
@@ -1507,6 +1581,7 @@ fn forget_address(state: &mut RuntimeState) {
     state.vm_config.network.tap_device = None;
     state.vm_config.network.ip_address = None;
     state.vm_config.network.gateway = None;
+    state.vm_config.network.mycelium_host.link = None;
 }
 
 /// The address a VM holds, whatever its status: a stopped VM that is just being
@@ -1880,6 +1955,9 @@ fn expected_cmdline(config: &VmConfig) -> String {
             Some(network::bridge::GATEWAY),
             peers.unwrap_or_default(),
         ));
+        if mode == NetworkMode::MyceliumHost {
+            cmdline.push_str(&mycelium_host::Link::longest_cmdline_param());
+        }
     }
     let mounts: Vec<_> = (config.mounts.iter().enumerate())
         .map(|(i, mount)| (volume_tag(i), mount.target.clone()))
@@ -1927,13 +2005,14 @@ fn validate_user(user: &str) -> Result<()> {
 /// repeated start/stop cycles rebuild them fresh instead of accumulating stale,
 /// duplicated entries (e.g. an old `chvm.ip=` that now belongs to another VM).
 fn strip_runtime_cmdline_params(cmdline: &mut String) {
-    const RUNTIME_PREFIXES: [&str; 6] = [
+    const RUNTIME_PREFIXES: [&str; 7] = [
         "chvm.io=",
         "chvm.ip=",
         "chvm.gw=",
         "chvm.dns=",
         "chvm.mycelium_peer=",
         "chvm.mounts_b64=",
+        mycelium_host::CMDLINE_PARAM,
     ];
     let kept: Vec<&str> = cmdline
         .split_whitespace()
@@ -2067,6 +2146,7 @@ mod tests {
                     port_forwards: vec![],
                     mycelium_peers: vec![],
                     mycelium_key: None,
+                    mycelium_host: Default::default(),
                 },
                 init: InitConfig {
                     cmd: vec!["/bin/sh".to_string()],
@@ -2272,6 +2352,7 @@ mod tests {
             detach: false,
             remove_after: false,
             mycelium_peers: vec![],
+            mycelium_expose: vec![],
             credentials: None,
         };
 
@@ -2338,6 +2419,7 @@ mod tests {
             detach: false,
             remove_after: false,
             mycelium_peers: vec![],
+            mycelium_expose: vec![],
             credentials: None,
         };
 
@@ -2388,6 +2470,7 @@ mod tests {
             detach: false,
             remove_after: false,
             mycelium_peers: vec![],
+            mycelium_expose: vec![],
             credentials: None,
         };
 
@@ -2929,6 +3012,7 @@ mod tests {
             detach: false,
             remove_after: false,
             mycelium_peers: vec![],
+            mycelium_expose: vec![],
             credentials: None,
         }
     }

@@ -71,12 +71,15 @@
 //!
 //! A program of the host that listens on `H` would never see a connection, so
 //! [`host_ports`] refuses such ports, and has the VM's hypervisor hold them.
+//!
+//! `--network mycelium-host` adds a second, routed TAP; see [`mycelium_host`].
 
 pub mod bridge;
 pub mod exec;
 pub mod gc;
 pub mod host_ports;
 pub mod mycelium;
+pub mod mycelium_host;
 #[cfg(test)]
 mod netns_tests;
 pub mod ownership;
