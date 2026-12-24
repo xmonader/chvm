@@ -12,6 +12,7 @@ use crate::console::exit_code;
 use crate::error::{ChvmError, Result};
 use crate::hypervisor;
 use crate::hypervisor::process::{find_vmms, is_vmm};
+use crate::hypervisor::usage::Usage;
 use crate::network::mycelium::resolve_default_peers;
 use crate::network::{self, NetworkBackend, SetupConfig, SetupOptions};
 use crate::oci;
@@ -663,8 +664,11 @@ impl VmManager {
         crate::vsock::proxy::interactive_session(&vsock_path).await
     }
 
-    /// Retrieve runtime counters (network, block, etc.) for a running VM.
-    pub async fn stats(&mut self, id_or_name: &str) -> Result<(RuntimeState, serde_json::Value)> {
+    /// What a running VM uses, and its runtime counters (network, block, etc.).
+    pub async fn stats(
+        &mut self,
+        id_or_name: &str,
+    ) -> Result<(RuntimeState, Usage, serde_json::Value)> {
         self.refresh_status().await?;
 
         let state = self.state_store.resolve_clone(id_or_name)?;
@@ -685,7 +689,14 @@ impl VmManager {
             }
             Err(err) => return Err(err),
         };
-        Ok((state.clone(), counters))
+        // The VM may end while it is measured.
+        let usage = hypervisor::usage::measure(state.vmm_pid)
+            .await
+            .map_err(|e| match is_vmm(state.vmm_pid, &socket_path) {
+                true => e,
+                false => ChvmError::VmNotRunning,
+            })?;
+        Ok((state, usage, counters))
     }
 
     /// Refresh VM statuses by checking process liveness.

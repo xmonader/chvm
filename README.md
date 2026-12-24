@@ -186,7 +186,7 @@ sudo chvm stats myvm
 sudo chvm stats myvm --json
 ```
 
-The `stats` command shows CPU allocation, memory, network info (mode, IP address, gateway, mycelium IP, RX/TX traffic), and block I/O counters for a running VM.
+The `stats` command shows the CPU and memory that the VM uses on the host, next to what it was given, network info (mode, IP address, gateway, mycelium IP, RX/TX traffic), and block I/O counters for a running VM.
 
 ### Executing Commands
 

@@ -18,7 +18,7 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 pub async fn execute(manager: &mut VmManager, args: &StatsArgs) -> anyhow::Result<()> {
-    let (state, counters) = manager.stats(&args.container).await?;
+    let (state, usage, counters) = manager.stats(&args.container).await?;
 
     let short_id = &state.vm_config.id[..12.min(state.vm_config.id.len())];
 
@@ -45,7 +45,10 @@ pub async fn execute(manager: &mut VmManager, args: &StatsArgs) -> anyhow::Resul
             "id": state.vm_config.id,
             "name": state.vm_config.name,
             "vcpu": state.vm_config.vcpu,
+            "cpu_percent": (usage.cpu_percent * 10.0).round() / 10.0,
+            "cpu_seconds": usage.cpu_time.as_secs_f64(),
             "memory_mb": state.vm_config.memory_mb,
+            "memory_used_bytes": usage.memory_bytes,
             "network": network,
             "counters": counters,
         });
@@ -60,11 +63,14 @@ pub async fn execute(manager: &mut VmManager, args: &StatsArgs) -> anyhow::Resul
 
     // CPU
     println!("CPU");
+    println!("  Usage: {:.1}% (100% is one CPU)", usage.cpu_percent);
+    println!("  Time since start: {:.1} s", usage.cpu_time.as_secs_f64());
     println!("  vCPUs: {}", state.vm_config.vcpu);
     println!();
 
     // Memory
     println!("MEMORY");
+    println!("  Used on the host: {}", format_bytes(usage.memory_bytes));
     println!("  Allocated: {} MB", state.vm_config.memory_mb);
     println!();
 

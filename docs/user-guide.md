@@ -388,6 +388,10 @@ Show resource usage of a running VM: CPU, memory, network and block I/O.
 chvm stats [--json] <CONTAINER>
 ```
 
+CPU and memory are those of the VM's hypervisor process, measured over half a second. 100% CPU is one CPU of the host, so a VM with 2 vCPUs can use 200%. The memory is what the VM really takes on the host, including the page cache of the guest, which rarely gives back what it has used once. For the view from inside, run `chvm exec <CONTAINER> free -m`. The `virtiofsd` processes of the VM are not included.
+
+`--json` prints the same as `cpu_percent`, `cpu_seconds`, `memory_used_bytes` and `counters`.
+
 Needs root, because it asks the hypervisor.
 
 ---
