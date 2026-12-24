@@ -59,6 +59,19 @@ The suites cannot be run directly, only through the runner.
 
 With the custom kernel, all storage tests can run. The host-extracted kernel usually cannot boot from virtiofs, so the tests that need that are skipped.
 
+## Soak Test
+
+`tests/soak.sh` looks for what only shows after many VMs have come and gone. The runner does not pick it up.
+
+```bash
+bash tests/soak.sh          # 10 minutes
+bash tests/soak.sh 3600     # seconds
+```
+
+Six workers each run, exec, stop, start and remove a VM of 256 MB at random, over plain, volume, published port, block and storage quota VMs. Afterwards every VM is removed, and it fails if an operation failed or if any of these are left compared with before: processes, TAP devices, `iptables` and `ebtables` rules of single VMs, mounts, loop devices, files in `CHVM_HOME` and sockets. It prints how long each operation took.
+
+It builds, elevates itself, uses a private `CHVM_HOME` and reads `CHVM`, `CHVM_TEST_KERNEL`, `CHVM_TEST_VIRTIOFSD` and `CHVM_TEST_TMPDIR` like the runner. No other chvm VMs may be running. It also needs `losetup` and `ss`.
+
 ## Test Structure
 
 ```

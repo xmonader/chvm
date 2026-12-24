@@ -78,7 +78,10 @@ impl StateStore {
             // What was loaded may itself be outdated.
             match self.load_state(&vm_id) {
                 Ok(state) => publisher.publish_vm(&state, &self.vm_dir(&vm_id)),
-                Err(ChvmError::VmNotFound(_)) => publisher.forget_vm(&vm_id),
+                Err(ChvmError::VmNotFound(_)) => {
+                    publisher.forget_vm(&vm_id);
+                    self.remove_lock_files(&vm_id);
+                }
                 Err(e) => debug!(vm_id = %vm_id, error = %e, "Not publishing an unreadable state"),
             }
         }
@@ -248,6 +251,8 @@ impl StateStore {
         let _lock = self.state_lock(&state.id)?;
         if !self.state_path(&state.id).try_exists()? {
             self.states.remove(&state.id);
+            // Taking the lock has made the file again.
+            self.remove_lock_files(&state.id);
             return Err(ChvmError::VmNotFound(state.id.clone()));
         }
         self.write(state)
@@ -366,7 +371,22 @@ impl StateStore {
         }
         // Including what earlier, interrupted deletions left.
         self.remove_dirs(TRASH_PREFIX);
+        self.remove_lock_files(vm_id);
         Ok(())
+    }
+
+    /// Delete the lock files of a VM that is gone. IDs are not used again, so
+    /// whoever still waits for one of these locks finds no VM afterwards.
+    pub(super) fn remove_lock_files(&self, vm_id: &str) {
+        for name in [vm_id.to_string(), format!("state-{vm_id}")] {
+            let path = self.state_dir.join(".locks").join(name + ".lock");
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    warn!(path = %path.display(), error = %e, "Failed to delete a lock file");
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Delete all directories whose name starts with `prefix`.
@@ -485,6 +505,20 @@ mod tests {
         assert!(other.reload_vm("vm1").unwrap().is_none());
         assert!(!dir.path().join("vm1").exists());
         assert!(!dir.path().join(".trash-vm1").exists());
+    }
+
+    #[test]
+    fn a_removed_vm_leaves_no_lock_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        store.create(&state("vm1")).unwrap();
+        let _op = store.op_lock("vm1").unwrap();
+        let mut other = StateStore::new(dir.path()).unwrap();
+        store.delete("vm1").unwrap();
+        assert!(other.save(&state("vm1")).is_err());
+
+        let locks = std::fs::read_dir(dir.path().join(".locks")).unwrap();
+        assert_eq!(locks.count(), 0);
     }
 
     #[test]

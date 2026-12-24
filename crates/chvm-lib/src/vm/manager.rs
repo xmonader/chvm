@@ -19,7 +19,7 @@ use crate::oci;
 use crate::paths::Paths;
 use crate::storage::{self, PrepareConfig, StorageBackend, StorageResult};
 use crate::vm::builder::{generate_vsock_cid, VmBuilder};
-use crate::vm::cleanup;
+use crate::vm::cleanup::{self, WritableLayer};
 use crate::vm::command;
 use crate::vm::fsm;
 use crate::vm::state::*;
@@ -210,6 +210,8 @@ impl VmManager {
             return Ok(false);
         };
         let Some(mut state) = self.state_store.reload_vm(vm_id)? else {
+            // Removed meanwhile, and locking it has made the file again.
+            self.state_store.remove_lock_files(vm_id);
             return Ok(false);
         };
         if state.start_in_progress {
@@ -225,17 +227,17 @@ impl VmManager {
         }
 
         info!(vm_id = %vm_id, "Detected dead VM process, cleaning up resources");
-        self.record_exit(&mut state).await?;
+        self.record_exit(&mut state, WritableLayer::Kept).await?;
         Ok(true)
     }
 
     /// Clean up after a VM whose VMM is gone and persist how it ended. The
     /// caller holds the op lock and has just loaded `state`.
-    async fn record_exit(&mut self, state: &mut RuntimeState) -> Result<()> {
+    async fn record_exit(&mut self, state: &mut RuntimeState, layer: WritableLayer) -> Result<()> {
         if let Err(e) = self.teardown_network(state).await {
             warn!(vm_id = %state.id, error = %e, "Failed to teardown network for dead VM");
         }
-        self.cleanup_storage(state);
+        self.cleanup_storage(state, layer);
         self.cleanup_runtime_artifacts(&self.paths.vm_dir(&state.id));
         apply_exit(state);
         self.state_store.save(state)
@@ -438,7 +440,7 @@ impl VmManager {
             if vmm_alive(&state) {
                 return Err(ChvmError::VmAlreadyRunning);
             }
-            self.record_exit(&mut state).await?;
+            self.record_exit(&mut state, WritableLayer::Kept).await?;
         }
 
         info!(vm_id = %state.id, "Starting VM");
@@ -466,7 +468,7 @@ impl VmManager {
         check_volumes(&state.vm_config.mounts)?;
         // The default kernel may be another one by now.
         check_memory(&state.vm_config)?;
-        self.release_leftovers(state).await?;
+        self.release_leftovers(state, WritableLayer::Kept).await?;
         let ch_bin =
             hypervisor::process::resolve_ch_binary(self.config.cloud_hypervisor_bin.as_deref())?;
 
@@ -542,9 +544,13 @@ impl VmManager {
     /// recorded status: a VMM nobody knows of, mounts, virtiofsd processes,
     /// sockets and network. Fails if something could not be removed that would
     /// harm the next run.
-    async fn release_leftovers(&mut self, state: &mut RuntimeState) -> Result<()> {
+    async fn release_leftovers(
+        &mut self,
+        state: &mut RuntimeState,
+        layer: WritableLayer,
+    ) -> Result<()> {
         self.kill_stray_vmm(state).await?;
-        self.cleanup_storage(state);
+        self.cleanup_storage(state, layer);
         self.cleanup_runtime_artifacts(&self.paths.vm_dir(&state.id));
         self.teardown_network(state).await?;
         state.start_in_progress = false;
@@ -599,7 +605,7 @@ impl VmManager {
         if let Err(e) = self.teardown_network(state).await {
             warn!(vm_id = %state.id, error = %e, "Failed to teardown network after start failure");
         }
-        self.cleanup_storage(state);
+        self.cleanup_storage(state, WritableLayer::Kept);
         self.cleanup_runtime_artifacts(vm_dir);
 
         state.vmm_pid = 0;
@@ -613,18 +619,24 @@ impl VmManager {
         let mut state = self.state_store.resolve_clone(&vm_id)?;
 
         if needs_reaping(&state) {
-            self.record_exit(&mut state).await?;
+            self.record_exit(&mut state, WritableLayer::Kept).await?;
         }
         if state.status != VmState::Running {
             return Err(ChvmError::VmNotRunning);
         }
 
-        self.stop_running(&mut state, timeout).await
+        self.stop_running(&mut state, timeout, WritableLayer::Kept)
+            .await
     }
 
     /// Stop the hypervisor and tear down resources for an already-resolved,
     /// Running VM. Assumes the caller holds the per-VM op lock.
-    async fn stop_running(&mut self, state: &mut RuntimeState, timeout: Duration) -> Result<()> {
+    async fn stop_running(
+        &mut self,
+        state: &mut RuntimeState,
+        timeout: Duration,
+        layer: WritableLayer,
+    ) -> Result<()> {
         info!(vm_id = %state.id, "Stopping VM");
 
         // Record the user's intent before touching the process: if this chvm
@@ -646,7 +658,7 @@ impl VmManager {
             )));
         }
 
-        self.record_exit(state).await?;
+        self.record_exit(state, layer).await?;
         info!(vm_id = %state.id, "VM stopped");
         Ok(())
     }
@@ -659,9 +671,11 @@ impl VmManager {
 
         if state.status == VmState::Running {
             if !vmm_alive(&state) {
-                self.record_exit(&mut state).await?;
+                self.record_exit(&mut state, WritableLayer::Discarded)
+                    .await?;
             } else if force {
-                self.stop_running(&mut state, Duration::ZERO).await?;
+                self.stop_running(&mut state, Duration::ZERO, WritableLayer::Discarded)
+                    .await?;
             } else {
                 return Err(ChvmError::Other(
                     "VM is running, use --force to remove".into(),
@@ -671,7 +685,10 @@ impl VmManager {
 
         // The state is the only record of what is still to be removed, so it
         // must outlive a failure.
-        if let Err(e) = self.release_leftovers(&mut state).await {
+        let released = self
+            .release_leftovers(&mut state, WritableLayer::Discarded)
+            .await;
+        if let Err(e) = released {
             self.state_store.save(&state)?;
             return Err(ChvmError::Other(format!(
                 "VM {} was not removed: {e}",
@@ -1348,8 +1365,8 @@ impl VmManager {
         Ok(())
     }
 
-    fn cleanup_storage(&self, state: &mut RuntimeState) {
-        cleanup::release_storage(&self.paths.vm_dir(&state.id));
+    fn cleanup_storage(&self, state: &mut RuntimeState, layer: WritableLayer) {
+        cleanup::release_storage(&self.paths.vm_dir(&state.id), layer);
         state.storage_state = None;
         for mount in &mut state.vm_config.mounts {
             mount.socket = None;
@@ -3165,7 +3182,7 @@ mod tests {
         let running =
             || crate::utils::processes_where(|args| args.contains(&argument.as_bytes())).len();
         assert_eq!(running(), 1);
-        manager.cleanup_storage(&mut state);
+        manager.cleanup_storage(&mut state, WritableLayer::Kept);
         for _ in 0..100 {
             if running() == 0 {
                 break;
