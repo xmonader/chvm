@@ -28,5 +28,7 @@ if clean_output <<< "$output" | awk '/^drwx/ && $NF == "etc" { found = 1 } END {
 else
     fail "Options reach the guest command (ls -la prints a long listing)" "$output"
 fi
+assert_exit "So do options that chvm has too, right after the image" 127 \
+    run_fg --rm --name "${TEST_PREFIX}-own" alpine:latest --name x
 
 test_end

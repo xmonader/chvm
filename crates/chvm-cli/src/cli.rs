@@ -239,12 +239,34 @@ pub struct VmArgs {
     #[arg(long)]
     pub mycelium_peers: Vec<String>,
 
-    /// Image reference
-    pub image: String,
+    /// Image reference, and the command to run with its arguments. Options of
+    /// chvm go before the image
+    #[arg(required = true, trailing_var_arg = true, value_names = ["IMAGE", "CMD"])]
+    image_and_cmd: Vec<String>,
+}
 
-    /// Command to run, with its arguments; options of chvm go before the image
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub cmd: Vec<String>,
+impl VmArgs {
+    pub fn image(&self) -> &str {
+        split_command(&self.image_and_cmd).0
+    }
+
+    pub fn cmd(&self) -> &[String] {
+        split_command(&self.image_and_cmd).1
+    }
+}
+
+/// Split what is run from the command that follows, with or without a `--`
+/// between them.
+///
+/// clap has them as one argument. It would take an option between two
+/// arguments for one of chvm.
+fn split_command(args: &[String]) -> (&str, &[String]) {
+    let (target, cmd) = args.split_first().expect("required by clap");
+    let cmd = match cmd {
+        [separator, cmd @ ..] if separator == "--" => cmd,
+        cmd => cmd,
+    };
+    (target, cmd)
 }
 
 #[derive(clap::Args)]
@@ -277,15 +299,16 @@ pub struct RmArgs {
 }
 
 #[derive(clap::Args)]
-#[command(trailing_var_arg = true)]
 pub struct ExecArgs {
-    /// Container ID or name
-    #[arg(add = ArgValueCompleter::new(complete_vm))]
-    pub container: String,
-
-    /// Command to execute
-    #[arg(allow_hyphen_values = true)]
-    pub cmd: Vec<String>,
+    /// Container ID or name, and the command to execute with its arguments.
+    /// Options of chvm go before the container
+    #[arg(
+        required = true,
+        trailing_var_arg = true,
+        value_names = ["CONTAINER", "CMD"],
+        add = ArgValueCompleter::new(complete_vm)
+    )]
+    container_and_cmd: Vec<String>,
 
     /// Environment variables
     #[arg(short, long)]
@@ -294,6 +317,16 @@ pub struct ExecArgs {
     /// Working directory
     #[arg(short, long)]
     pub workdir: Option<String>,
+}
+
+impl ExecArgs {
+    pub fn container(&self) -> &str {
+        split_command(&self.container_and_cmd).0
+    }
+
+    pub fn cmd(&self) -> &[String] {
+        split_command(&self.container_and_cmd).1
+    }
 }
 
 #[derive(clap::Args)]
@@ -464,6 +497,10 @@ pub struct LogoutArgs {
 mod tests {
     use super::*;
 
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(ToString::to_string).collect()
+    }
+
     fn create(args: &[&str]) -> Result<VmArgs, clap::Error> {
         let line = ["chvm", "create"].iter().chain(args);
         Cli::try_parse_from(line).map(|cli| match cli.command {
@@ -504,27 +541,59 @@ mod tests {
         assert!(parse_size_bytes("18446744073709551615K").is_err());
     }
 
+    fn exec(args: &[&str]) -> Result<ExecArgs, clap::Error> {
+        let line = ["chvm", "exec"].iter().chain(args);
+        Cli::try_parse_from(line).map(|cli| match cli.command {
+            Commands::Exec(args) => args,
+            _ => unreachable!(),
+        })
+    }
+
     #[test]
     fn the_command_keeps_its_own_options() {
-        let args = create(&[
-            "-e", "A=1", "alpine", "ls", "-la", "--name", "x", "--", "-e",
-        ]);
-        let args = args.unwrap();
-        assert_eq!(args.cmd, ["ls", "-la", "--name", "x", "--", "-e"]);
-        assert_eq!((args.name, args.env), (None, vec!["A=1".to_string()]));
+        for cmd in [
+            &["ls", "-la", "--name", "x", "--", "-e"][..],
+            // Options that chvm has too, right at the start.
+            &["-w", "/etc", "pwd"],
+            &["-e", "B=2"],
+            &["--name", "x"],
+            &["--env=B=2", "--verbose", "--help"],
+            &["-h"],
+            &["--unknown"],
+        ] {
+            let args = create(&[&["-eA=1", "alpine"], cmd].concat()).unwrap();
+            assert_eq!((args.image(), args.cmd()), ("alpine", &strings(cmd)[..]));
+            assert_eq!((args.name, args.env), (None, strings(&["A=1"])));
+
+            let args = exec(&[&["-e", "A=1", "web"], cmd].concat()).unwrap();
+            assert_eq!((args.container(), args.cmd()), ("web", &strings(cmd)[..]));
+            assert_eq!((args.workdir, args.env), (None, strings(&["A=1"])));
+        }
 
         let run = Cli::try_parse_from(["chvm", "run", "--rm", "alpine", "sh", "-c", "exit 3"]);
         let Commands::Run(run) = run.unwrap().command else {
             unreachable!()
         };
         assert!(run.rm);
-        assert_eq!(run.vm.cmd, ["sh", "-c", "exit 3"]);
+        assert_eq!(run.vm.cmd(), ["sh", "-c", "exit 3"]);
+    }
 
-        let exec = Cli::try_parse_from(["chvm", "exec", "web", "ls", "-la"]);
-        let Commands::Exec(exec) = exec.unwrap().command else {
-            unreachable!()
-        };
-        assert_eq!(exec.cmd, ["ls", "-la"]);
+    #[test]
+    fn a_separator_before_the_command_is_optional() {
+        assert_eq!(
+            exec(&["web", "--", "ls", "--"]).unwrap().cmd(),
+            ["ls", "--"]
+        );
+        assert_eq!(exec(&["--", "web", "ls"]).unwrap().container(), "web");
+        assert_eq!(create(&["alpine", "--", "ls"]).unwrap().cmd(), ["ls"]);
+        assert!(create(&["alpine"]).unwrap().cmd().is_empty());
+    }
+
+    #[test]
+    fn unknown_options_before_the_command_are_errors() {
+        assert!(create(&["--unknown", "alpine"]).is_err());
+        assert!(exec(&["-x", "web", "ls"]).is_err());
+        assert!(exec(&[]).is_err());
     }
 
     #[test]

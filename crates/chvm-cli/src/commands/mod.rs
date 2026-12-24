@@ -50,8 +50,8 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 /// Announce a download before `run` or `create`, which else seem to hang.
 pub fn announce_pull(manager: &VmManager, args: &VmArgs) {
-    if args.rootfs.is_none() && manager.image_cache.get(&args.image).is_err() {
-        eprintln!("Image {} is not cached, pulling it", args.image);
+    if args.rootfs.is_none() && manager.image_cache.get(args.image()).is_err() {
+        eprintln!("Image {} is not cached, pulling it", args.image());
     }
 }
 
@@ -75,7 +75,7 @@ pub fn build_create_options(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e: String| anyhow::anyhow!(e))?;
 
-    let registry = registry_from_image_ref(&args.image);
+    let registry = registry_from_image_ref(args.image());
     let credentials = resolve_credentials(&registry);
 
     Ok(CreateOptions {
@@ -83,7 +83,7 @@ pub fn build_create_options(
         image_ref: if args.rootfs.is_some() {
             None
         } else {
-            Some(args.image.clone())
+            Some(args.image().to_string())
         },
         rootfs_path: args.rootfs.clone(),
         vcpu: args.cpus,
@@ -94,7 +94,7 @@ pub fn build_create_options(
         network_mode: args.network,
         port_forwards,
         env: args.env.clone(),
-        cmd: args.cmd.clone(),
+        cmd: args.cmd().to_vec(),
         user: args.user.clone(),
         mounts,
         kernel_path: args.kernel.clone(),
