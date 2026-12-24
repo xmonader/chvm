@@ -90,8 +90,8 @@ sudo chvm run -d --name myvm alpine:latest sleep 3600
 # Execute a command inside the VM
 sudo chvm exec myvm cat /etc/os-release
 
-# Get an interactive shell (detach with Ctrl+P, Ctrl+Q)
-sudo chvm attach myvm
+# Get an interactive shell
+sudo chvm exec -it myvm sh
 
 # Stop and remove
 sudo chvm stop myvm
@@ -140,6 +140,12 @@ chvm logout docker.io
 # Run foreground (blocks until VM exits, returns the command's exit code)
 sudo chvm run --rm alpine:latest echo hello
 
+# Interactive shell in a new VM (Ctrl+P, Ctrl+Q leaves it running in the background)
+sudo chvm run --rm -it alpine:latest sh
+
+# Pipe data through a command
+echo data | sudo chvm run --rm -i busybox:latest cat
+
 # Run detached
 sudo chvm run -d --name web alpine:latest sleep 3600
 
@@ -170,8 +176,11 @@ sudo chvm list --all
 # Show detailed VM info as JSON
 sudo chvm inspect myvm
 
-# Show console logs
+# Show the output of the command (-f follows it until the VM stops)
 sudo chvm logs myvm
+
+# Show the messages of the guest's kernel and init
+sudo chvm logs --boot myvm
 
 # Show state transitions with their reasons
 sudo chvm events myvm
@@ -199,6 +208,9 @@ sudo chvm exec -e FOO=bar myvm env
 
 # With working directory
 sudo chvm exec -w /tmp myvm pwd
+
+# With input
+sudo chvm exec -i myvm sh -c 'cat > /tmp/config' < config
 
 # Interactive shell (detach with Ctrl+P, Ctrl+Q)
 sudo chvm attach myvm

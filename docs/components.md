@@ -35,8 +35,8 @@ Both `chvm stop myvm` (by name) and `chvm stop a1b2c3d4e5f6` (by ID) work. A uni
 | `remove()` | Force stop if requested, teardown, delete VM directory and state     |
 | `list()`   | Return all states, optionally filtered by running                    |
 | `prune()`  | Remove all Stopped and Failed VMs                                    |
-| `exec()`   | Connect to vsock port 1024, send ExecRequest, relay output           |
-| `attach()` | Connect to vsock port 1025, bidirectional terminal proxy             |
+| `exec()`   | Run a command over vsock port 1024, relay its streams                |
+| `attach()` | The same with a shell in a terminal                                  |
 
 The stop sequence and its timeouts are described in [Architecture](architecture.md#stop-path).
 
@@ -382,7 +382,7 @@ chvm exec myvm ls /
   +---> Unix socket ---------> vsock.sock ---------> AF_VSOCK port 1024
         "CONNECT 1024\n"                              vsock_server
         "OK <port>\n"                                   |
-        ExecRequest JSON  --------------------------->  exec_handler
+        JSON request      --------------------------->  exec_handler
         frame: stdout     <---------------------------    |
         frame: stderr     <---------------------------    |
         frame: exit code  <---------------------------  (process exited)
@@ -392,15 +392,15 @@ Cloud Hypervisor acts as a vsock-to-Unix-socket proxy. The host connects to the 
 
 ### Protocol Details
 
-**Port 1024 -- Exec**
-
-Request (JSON, one line):
+There is one port, 1024. A connection starts with a request (JSON, one line):
 
 ```json
-{ "cmd": ["ls", "/"], "env": ["FOO=bar"], "working_dir": "/tmp" }
+{ "cmd": ["ls", "/"], "env": ["FOO=bar"], "working_dir": "/tmp", "stdin": true, "tty": [24, 80] }
 ```
 
-The response is a stream of frames:
+`stdin` says that the client will send input; without it the command gets `/dev/null`. `tty`, the window size, gives the command a terminal. `"shell": true` instead of `cmd` runs the first shell the guest has. With `"input": true` no command is started: what follows is the stdin of the VM's own command (`chvm run -i`).
+
+After that, both sides send frames:
 
 ```
 [1 byte type][4 bytes payload length, big endian][payload]
@@ -413,16 +413,26 @@ The response is a stream of frames:
 | 3    | Exit code, 4 bytes big endian; the last frame |
 | 4    | Error message, if the command could not be run |
 | 5    | Shutdown acknowledged; no payload |
+| 16   | From the host: stdin, raw bytes; no payload is its end |
+| 17   | From the host: new window size, rows and columns, 2 bytes each, big endian |
 
-A payload has at most 16 MiB. The command runs as root with stdin from `/dev/null`. If the client disconnects, the command gets SIGTERM, and SIGKILL 2 seconds later. The guest serves up to 64 sessions at a time.
+A payload has at most 16 MiB. The command runs as root. If the client disconnects, the command gets SIGTERM (SIGHUP if it has a terminal), and SIGKILL 2 seconds later. The guest serves up to 64 sessions at a time.
 
 `{"shutdown": true, "grace_ms": 20000}` in place of a command asks the guest to shut down within that time, see the [stop path](architecture.md#stop-path).
 
-The host proxy provides two variants: `exec_command` (relays output to stdout and stderr) and `exec_capture` (captures output, used internally for mycelium probing).
+The host proxy provides `exec_command` and `interactive_shell` (connect the command to the streams of chvm), `provide_input` for the VM's own command, and `exec_capture` (captures output, used internally for mycelium probing).
 
-**Port 1025 -- Shell**
+### Console Log
 
-No JSON protocol. After connection, the guest opens a PTY, spawns a shell, and proxies raw bytes bidirectionally between the vsock fd and the PTY. The host puts the terminal in raw mode and forwards stdin/stdout. Changes of the window size are sent in-band as `\x01RSZ` followed by rows and columns (2 bytes each, big endian).
+**Files:** `crates/chvm-init/src/workload.rs`, `crates/chvm-lib/src/console/records.rs`
+
+Everything the guest writes to hvc0 ends up in `console.log`. What the command wrote is in records of up to 2048 bytes, everything else is text of the kernel and init:
+
+```
+0x1e, 8 hex digits of the key, stream, 3 hex digits length, data
+```
+
+The stream is `O` for stdout, `E` for stderr and `F` for the reason why the command could not be started. The key is the one `chvm-init` prints at boot for the [exit code](#poweroff-sequence). A record is written in one piece, so a kernel message can only be between two of them. The length tells where a record ends, so output that looks like a record or an exit code is just data. Root in the guest can write to hvc0 itself and so forge its own log, as it could with any other; readers treat it as untrusted and never hold more than one record in memory.
 
 ---
 
@@ -443,12 +453,12 @@ The init process runs as PID 1 inside the guest. It bootstraps the entire guest 
 6. Grow the ext4 root filesystem if its disk has grown
 7. Load kernel modules (vsock, virtiofs via init_module syscall)
 8. Start the zombie reaper
-9. Start vsock servers (exec port 1024, shell port 1025) and the serial rescue shell
+9. Start the vsock server (port 1024) and the serial rescue shell
 10. Configure network (loopback, eth0, IP, gateway, DNS)
 11. Mount volumes (virtiofs with tags from cmdline)
 12. Start mycelium (if configured)
 13. Set hostname to "chvm"
-14. Resolve the user, execute the command and wait for it
+14. Resolve the user, execute the command, copy its output to the console log and wait for it
 15. Power off
 ```
 
@@ -477,6 +487,7 @@ Reads `/proc/cmdline` and extracts `chvm.*` parameters. One that cannot be decod
 | `chvm.env`           | base64 (null-separated) | Environment variables      |
 | `chvm.workdir`       | base64                  | Working directory          |
 | `chvm.user`          | plain text              | User to run the command as (`USER[:GROUP]`) |
+| `chvm.io`            | comma-separated         | `stdin`, `tty`, `client` (one will connect to provide input), `ROWSxCOLS` |
 | `chvm.ip`            | CIDR notation           | Guest IP address           |
 | `chvm.gw`            | IP address              | Gateway                    |
 | `chvm.dns`           | comma-separated         | DNS servers                |
@@ -492,8 +503,8 @@ The init process reaps child processes using a dedicated thread that waits for S
 
 **File:** `crates/chvm-init/src/signal.rs`
 
-1. End the interactive shells
-2. SIGTERM to all processes, SIGKILL after 3 seconds
+1. SIGTERM to all processes, SIGKILL after 3 seconds
+2. Copy what is left of the command's output to the console
 3. `sync()`, then unmount volumes and filesystems
 4. Write `CHVM_EXIT_CODE=<key>:<n>` as the last line of the console, from which the host reads the command's exit code. It counts only with the random key that `chvm-init` wrote as `CHVM_EXIT_KEY=<key>` before anything else ran, so that output of the command cannot pass for it
 5. Power off through sysrq: write `o` to `/proc/sysrq-trigger`
