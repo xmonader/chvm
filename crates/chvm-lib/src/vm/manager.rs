@@ -59,6 +59,8 @@ pub struct CreateOptions {
     pub cmd: Vec<String>,
     /// `user[:group]` to run the command as instead of the image's user.
     pub user: Option<String>,
+    /// Directory to run the command in instead of the image's.
+    pub working_dir: Option<String>,
     pub mounts: Vec<MountConfig>,
     pub kernel_path: Option<String>,
     pub detach: bool,
@@ -936,6 +938,14 @@ impl VmManager {
         }
         if let Some(user) = &opts.user {
             builder = builder.user(user.clone());
+        }
+        if let Some(dir) = &opts.working_dir {
+            if !dir.starts_with('/') {
+                return Err(ChvmError::ConfigError(format!(
+                    "invalid working directory {dir:?}: must be an absolute path"
+                )));
+            }
+            builder = builder.working_dir(dir.clone());
         }
         builder = builder.storage_backend(storage_backend);
 
@@ -2054,6 +2064,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            working_dir: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2118,6 +2129,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            working_dir: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2166,6 +2178,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            working_dir: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2705,6 +2718,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            working_dir: None,
             mounts: vec![],
             kernel_path: Some(kernel.to_string_lossy().into()),
             detach: false,
@@ -3197,6 +3211,14 @@ mod tests {
         for user in ["a b", "a:", ":b", "a:b:c", "a\nb"] {
             assert!(validate_user(user).is_err(), "{user:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_working_directory_must_be_absolute() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.working_dir = Some("etc".into());
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("absolute path"), "{err}");
     }
 
     #[test]

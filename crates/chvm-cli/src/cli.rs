@@ -238,6 +238,10 @@ pub struct VmArgs {
     #[arg(short, long)]
     pub user: Option<String>,
 
+    /// Working directory of the command (default: the image's)
+    #[arg(short, long, value_name = "DIR")]
+    pub workdir: Option<String>,
+
     /// Volume mounts (HOST:GUEST[:ro])
     #[arg(short = 'v', long)]
     pub volume: Vec<String>,

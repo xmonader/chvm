@@ -126,6 +126,7 @@ pub fn build_create_options(
         env: resolve_env(&args.env)?,
         cmd: args.cmd().to_vec(),
         user: args.user.clone(),
+        working_dir: args.workdir.clone(),
         mounts,
         kernel_path: args.kernel.clone(),
         detach,

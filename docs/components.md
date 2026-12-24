@@ -59,7 +59,7 @@ CLI arguments > OCI image config > Global defaults
 | Command     | `cmd` args (replace both) | Entrypoint + Cmd | `/bin/sh`                    |
 | User        | `--user`     | Config.User       | root                                     |
 | Env vars    | `-e NAME[=VAL]` (per variable) | Config.Env | PATH, HOME, TERM                 |
-| Working dir | (from image) | Config.WorkingDir | `/`                                      |
+| Working dir | `--workdir`  | Config.WorkingDir | `/`                                      |
 | vCPUs       | `--cpus`     |                   | `config.default_vcpu` (1)                |
 | Memory      | `--memory`   |                   | `config.default_memory_mb` (512)         |
 | Network     | `--network`  |                   | `config.default_network_mode` (tap)      |

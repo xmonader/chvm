@@ -23,6 +23,9 @@ env_output=$(run_fg --rm -e A=1 -e B=hello123 --name "${TEST_PREFIX}-env" alpine
 assert_line "First -e reaches the workload" "A=1" "$env_output"
 assert_line "Second -e reaches the workload" "B=hello123" "$env_output"
 
+assert_eq "run -w sets the working directory" "/etc" \
+    "$(run_fg --rm -w /etc --name "${TEST_PREFIX}-dir" alpine:latest pwd 2>/dev/null | clean_output | grep '^/')"
+
 env_output=$(FROM_HOST=inherited run_fg --rm -e FROM_HOST -e NOT_SET --name "${TEST_PREFIX}-inherit" \
     alpine:latest env 2>&1) || true
 assert_line "-e NAME passes on the value of chvm's environment" "FROM_HOST=inherited" "$env_output"

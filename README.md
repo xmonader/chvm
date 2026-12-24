@@ -241,6 +241,9 @@ sudo --preserve-env=DB_HOST chvm run --rm -e DB_HOST alpine:latest env
 
 # Another user than the image's
 sudo chvm run --rm --user nobody alpine:latest id
+
+# In another directory than the image's
+sudo chvm run --rm -w /etc alpine:latest ls
 ```
 
 ### Storage
