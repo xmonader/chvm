@@ -44,6 +44,8 @@ pub enum NetworkMode {
     #[default]
     Tap,
     Mycelium,
+    /// On an existing bridge of the host, see [`crate::network::lan`].
+    Lan,
     None,
 }
 
@@ -52,6 +54,7 @@ impl std::fmt::Display for NetworkMode {
         match self {
             NetworkMode::Tap => write!(f, "tap"),
             NetworkMode::Mycelium => write!(f, "mycelium"),
+            NetworkMode::Lan => write!(f, "lan"),
             NetworkMode::None => write!(f, "none"),
         }
     }
@@ -81,6 +84,7 @@ impl std::str::FromStr for NetworkMode {
         match s {
             "tap" => Ok(NetworkMode::Tap),
             "mycelium" => Ok(NetworkMode::Mycelium),
+            "lan" => Ok(NetworkMode::Lan),
             "none" => Ok(NetworkMode::None),
             _ => Err(format!("unknown network mode: {s}")),
         }
@@ -176,6 +180,21 @@ pub struct NetworkConfig {
     pub mycelium_peers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mycelium_key: Option<String>,
+    /// Set with [`NetworkMode::Lan`] only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<LanConfig>,
+}
+
+/// Where a VM in LAN mode is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanConfig {
+    /// A bridge of the host, which chvm does not manage.
+    pub bridge: String,
+    /// Static IPv4 address with prefix length; DHCP if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,6 +456,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn network_settings_of_earlier_versions_still_load() {
+        let network: NetworkConfig =
+            serde_json::from_str(r#"{"mode":"tap","mac_address":"52:54:00:00:00:01"}"#).unwrap();
+        assert_eq!(network.lan, None);
+        assert!(!serde_json::to_string(&network).unwrap().contains("lan"));
+    }
+
+    #[test]
     fn network_mode_default() {
         let mode = NetworkMode::default();
         assert_eq!(mode, NetworkMode::Tap);
@@ -473,6 +500,7 @@ pub(crate) mod tests {
                 port_forwards: vec![],
                 mycelium_peers: vec![],
                 mycelium_key: None,
+                lan: None,
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".to_string()],
@@ -522,6 +550,7 @@ pub(crate) mod tests {
                 port_forwards: vec![],
                 mycelium_peers: vec![],
                 mycelium_key: None,
+                lan: None,
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".to_string()],
@@ -571,6 +600,7 @@ pub(crate) mod tests {
                 port_forwards: vec![],
                 mycelium_peers: vec![],
                 mycelium_key: None,
+                lan: None,
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".to_string()],
@@ -678,6 +708,7 @@ pub(crate) mod tests {
                     port_forwards: vec![],
                     mycelium_peers: vec![],
                     mycelium_key: None,
+                    lan: None,
                 },
                 init: InitConfig {
                     cmd: vec!["/bin/sh".to_string()],

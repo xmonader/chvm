@@ -22,6 +22,7 @@ pub struct VmBuilder {
     port_forwards: Vec<PortForward>,
     mounts: Vec<MountConfig>,
     mycelium_peers: Vec<String>,
+    lan: Option<LanConfig>,
     rootfs_source: String,
     rootfs_type: RootfsType,
     vsock_cid: u32,
@@ -50,6 +51,7 @@ impl VmBuilder {
             port_forwards: Vec::new(),
             mounts: Vec::new(),
             mycelium_peers: Vec::new(),
+            lan: None,
             rootfs_source: String::new(),
             rootfs_type: RootfsType::VirtioBlock,
             vsock_cid: 0,
@@ -137,6 +139,12 @@ impl VmBuilder {
 
     pub fn mycelium_peers(mut self, peers: Vec<String>) -> Self {
         self.mycelium_peers = peers;
+        self
+    }
+
+    /// Where the VM is, in LAN mode.
+    pub fn lan(mut self, lan: Option<LanConfig>) -> Self {
+        self.lan = lan;
         self
     }
 
@@ -230,7 +238,10 @@ impl VmBuilder {
             .user(user.as_deref().unwrap_or_default())
             .build();
 
-        let mac = generate_mac();
+        let mac = match network_mode {
+            NetworkMode::Lan => crate::vm::lan::generate_mac(),
+            _ => generate_mac(),
+        };
 
         let (block_disk_size_bytes, writable_quota_bytes) = match self.rootfs_type {
             RootfsType::VirtioBlock => (
@@ -272,6 +283,7 @@ impl VmBuilder {
                 port_forwards: self.port_forwards,
                 mycelium_peers: self.mycelium_peers,
                 mycelium_key: None,
+                lan: self.lan,
             },
             init: InitConfig {
                 cmd,

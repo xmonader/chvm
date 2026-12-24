@@ -31,6 +31,7 @@ use anyhow::Context;
 use crate::cli::VmArgs;
 use chvm_lib::error::ChvmError;
 use chvm_lib::oci::{registry_from_image_ref, resolve_credentials};
+use chvm_lib::vm::lan::LanOptions;
 use chvm_lib::vm::manager::CreateOptions;
 use chvm_lib::vm::state::{MountConfig, PortForward, StdioOptions};
 use chvm_lib::vm::VmManager;
@@ -218,6 +219,11 @@ pub fn build_create_options(
         detach,
         remove_after,
         mycelium_peers: args.mycelium_peers.clone(),
+        lan: LanOptions {
+            bridge: args.bridge.clone(),
+            address: args.ip.clone(),
+            gateway: args.gateway.clone(),
+        },
         credentials: Some(credentials),
     })
 }

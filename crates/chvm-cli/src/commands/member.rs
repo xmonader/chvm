@@ -52,6 +52,7 @@ fn list_vms(published: &Published, args: &ListArgs) -> anyhow::Result<()> {
                     memory_mb: vm.vm_config.memory_mb,
                     network: vm.vm_config.network.mode,
                     ports: &vm.vm_config.network.port_forwards,
+                    lan_address: list::lan_address(vm.vm_config.network.mode, &vm.network_state),
                 },
             );
         }

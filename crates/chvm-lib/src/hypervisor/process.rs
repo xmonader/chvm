@@ -393,6 +393,7 @@ mod tests {
                 port_forwards: vec![],
                 mycelium_peers: vec![],
                 mycelium_key: None,
+                lan: None,
             },
             init: InitConfig {
                 cmd: vec!["/bin/sh".into()],

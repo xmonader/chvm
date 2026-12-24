@@ -458,6 +458,21 @@ async fn capture_output(mut guest: impl AsyncRead + Unpin) -> Result<(i32, Strin
     }
 }
 
+/// The guest's IPv4 address with its prefix length, `None` if it has none.
+/// Unchecked text of the guest.
+pub async fn guest_address(vsock_path: &str) -> Result<Option<String>> {
+    let wait = Duration::from_secs(1);
+    let mut stream = connect_vsock(Path::new(vsock_path), VSOCK_PORT_EXEC, wait).await?;
+    send_request(&mut stream, &AddressRequest { address: true }).await?;
+    let (code, output) = capture_output(BufReader::new(stream)).await?;
+    if code != 0 {
+        return Err(ChvmError::VsockError(
+            "the guest cannot tell its address".into(),
+        ));
+    }
+    Ok(Some(output.trim().to_string()).filter(|a| !a.is_empty()))
+}
+
 /// Ask the guest to shut down gracefully.
 ///
 /// Returns `Ok` as soon as the guest has acknowledged the request. It then

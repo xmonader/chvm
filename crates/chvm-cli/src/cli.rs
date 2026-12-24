@@ -228,9 +228,21 @@ pub struct VmArgs {
     #[arg(long, value_parser = parse_size_bytes)]
     pub storage_quota: Option<u64>,
 
-    /// Network mode: tap, mycelium or none [default: default_network_mode of the config, or tap]
+    /// Network mode: tap, mycelium, lan or none [default: default_network_mode of the config, or tap]
     #[arg(long, value_parser = parse_network_mode)]
     pub network: Option<NetworkMode>,
+
+    /// Bridge of the host to join with --network lan [default: lan_bridge of the config]
+    #[arg(long, value_name = "NAME")]
+    pub bridge: Option<String>,
+
+    /// Static address with --network lan, such as 10.0.0.5/24 [default: from DHCP]
+    #[arg(long, value_name = "ADDRESS/PREFIX")]
+    pub ip: Option<String>,
+
+    /// Default gateway of the static address
+    #[arg(long, value_name = "ADDRESS")]
+    pub gateway: Option<String>,
 
     /// Publish ports (HOST:GUEST)
     #[arg(short, long)]
