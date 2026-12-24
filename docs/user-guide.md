@@ -892,7 +892,7 @@ The bridge and the rules shared by all VMs are checked and repaired whenever a V
 
 ### Kernel
 
-**Kernel module injection uses the host kernel version.** chvm injects vsock/virtiofs modules from `/lib/modules/$(uname -r)/`. If you boot the VM with a different kernel version (e.g., a custom-built kernel), these modules will fail to load due to version mismatch. This does not affect custom kernels, which have all drivers built in.
+**Kernel module injection uses the host kernel version.** chvm injects vsock/virtiofs modules from `/lib/modules/$(uname -r)/`. If you boot the VM with a different kernel version (e.g., a custom-built kernel), these modules will fail to load due to version mismatch, and the guest init warns about those whose driver is missing. This does not affect custom kernels, which have all drivers built in.
 
 **`chvm kernel check` needs the kernel's config.** It is read from the kernel itself (`CONFIG_IKCONFIG=y`), or from `/proc/config.gz` or `/boot/config-<release>` if they belong to the same release. Otherwise the capabilities are unknown, even if the kernel is functional.
 
