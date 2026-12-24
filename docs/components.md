@@ -280,6 +280,8 @@ For each `-p HOST:GUEST` mapping:
 3. **POSTROUTING MASQUERADE**: For connections from `127.0.0.1` and from other guests, so that replies come back through the host
 4. **CHVM-PUB-chvm0 ACCEPT**: Lets the forwarded connection through to the guest
 
+A start is refused if a program of the host listens on the port. While the VM runs, its hypervisor process holds a socket on it, so that no program takes it later.
+
 Connections to `127.0.0.1` need `route_localnet` on the bridge. It is set when the first port is published, together with rules that drop packets with loopback addresses arriving from any other interface.
 
 ### Mycelium Backend

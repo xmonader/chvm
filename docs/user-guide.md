@@ -583,7 +583,11 @@ chvm run -d --name web -p 8080:80 -p 8443:443 alpine:latest sleep 3600
 chvm run -d --name dns -p 5353:53/udp alpine:latest sleep 3600
 ```
 
-This creates iptables DNAT rules that forward traffic from the host port to the VM's assigned IP and guest port. The port is reachable from other machines, from the host (including `127.0.0.1`, but not IPv6 `::1`), and from other VMs through the host's address. Rules are automatically cleaned up when the VM is stopped or removed. A VM does not start if another active VM publishes the same port.
+This creates iptables DNAT rules that forward traffic from the host port to the VM's assigned IP and guest port. The port is reachable from other machines, from the host (including `127.0.0.1`, but not IPv6 `::1`), and from other VMs through the host's address. Rules are automatically cleaned up when the VM is stopped or removed.
+
+A VM does not start if a host port is taken, by another active VM or by any program that listens on it, because the rules would take over its traffic. It does not matter which IPv4 address the program listens on, except that addresses in `127.0.0.0/8` other than `127.0.0.1` are left alone: the resolver on `127.0.0.53:53` does not get in the way of `-p 53:53/udp`. A program that listens only on IPv6 does not either.
+
+While the VM runs, its `cloud-hypervisor` process holds the port, so a program that wants to listen on it later fails with "Address already in use". This is not possible if something like that resolver or an outgoing connection uses the same port number; then a program started later gets no traffic on the published port.
 
 > **Docker hosts:** if `net.bridge.bridge-nf-call-iptables` is 1, as Docker usually sets it, VMs cannot reach each other's published ports. Access from the host and from other machines is not affected. `chvm doctor` reports this.
 

@@ -452,7 +452,14 @@ impl VmManager {
 
     /// Launch the hypervisor for a fully prepared VM and see it running.
     async fn boot(&mut self, state: &mut RuntimeState, vm_dir: &Path, ch_bin: &str) -> Result<()> {
-        let mut vmm = hypervisor::process::spawn(&state.vm_config, vm_dir, ch_bin)?;
+        let mut vmm = {
+            let network = &state.vm_config.network;
+            let ports = match network.mode {
+                NetworkMode::None => Default::default(),
+                _ => network::hold_ports(&network.port_forwards),
+            };
+            hypervisor::process::spawn(&state.vm_config, vm_dir, ch_bin, ports)?
+        };
         state.vmm_pid = vmm.pid();
         if let Err(e) = self.state_store.save(state) {
             vmm.kill().await;
@@ -1344,7 +1351,7 @@ impl VmManager {
             .collect()
     }
 
-    /// Refuse host ports another VM publishes. The caller holds the network
+    /// Refuse host ports another VM publishes or another program listens on. The caller holds the network
     /// allocation lock and has reloaded all states.
     fn check_port_conflicts(&self, state: &RuntimeState) -> Result<()> {
         let others = self
@@ -1356,10 +1363,15 @@ impl VmManager {
             .map(|s| (s.name.as_str(), &s.vm_config.network.port_forwards[..]));
         let conflicts =
             network::find_port_conflicts(&state.vm_config.network.port_forwards, others);
-        if conflicts.is_empty() {
+        let mut list: Vec<String> = conflicts.iter().map(ToString::to_string).collect();
+        // A running VM holds its ports itself.
+        if list.is_empty() {
+            let in_use = network::find_ports_in_use(&state.vm_config.network.port_forwards)?;
+            list.extend(in_use.iter().map(ToString::to_string));
+        }
+        if list.is_empty() {
             return Ok(());
         }
-        let list: Vec<String> = conflicts.iter().map(ToString::to_string).collect();
         Err(ChvmError::NetworkError(list.join("; ")))
     }
 }
@@ -2911,14 +2923,20 @@ mod tests {
     }
 
     #[test]
-    fn a_published_port_of_an_active_vm_is_refused() {
+    fn a_published_port_that_is_taken_is_refused() {
+        // A port that nothing on this host uses.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
         let (_tmp, mut manager, _) = creatable();
         let mut web = make_state("vm-a", "web");
-        web.vm_config.network.port_forwards = vec!["8080:80".parse().unwrap()];
+        web.vm_config.network.port_forwards = vec![format!("{port}:80").parse().unwrap()];
         manager.state_store.create(&web).unwrap();
         let mut other = make_state("vm-b", "other");
-        other.vm_config.network.port_forwards = vec!["8080:8000".parse().unwrap()];
+        other.vm_config.network.port_forwards = vec![format!("{port}:8000").parse().unwrap()];
 
+        let err = manager.check_port_conflicts(&other).unwrap_err();
+        assert!(err.to_string().contains("by a program"), "{err}");
+        drop(listener);
         manager.check_port_conflicts(&other).unwrap();
         web.status = VmState::Running;
         manager.state_store.save(&web).unwrap();
