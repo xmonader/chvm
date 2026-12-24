@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::console::exit_code;
+use crate::disk::DiskConfig;
 use crate::error::{ChvmError, Result};
 use crate::hypervisor::process::is_vmm;
 use crate::oci::{CachedImage, ImageCache};
@@ -76,6 +77,8 @@ pub struct ConfigSummary {
     pub network: NetworkSummary,
     pub init: InitSummary,
     pub mounts: Vec<MountConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DiskConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -150,6 +153,10 @@ impl From<&RuntimeState> for VmSummary {
                         socket: None,
                         ..mount
                     })
+                    .collect(),
+                // Without the image files, which only root can get at.
+                disks: (config.disks.iter().cloned())
+                    .map(|disk| DiskConfig { path: None, ..disk })
                     .collect(),
             },
             status: state.status,
@@ -504,13 +511,19 @@ mod tests {
         state.vm_config.init.cmd = vec!["/bin/serve".into(), format!("--password={secret}")];
         state.vm_config.init.env = vec![format!("TOKEN={secret}"), secret.into()];
         state.vm_config.kernel.cmdline = format!("chvm.env={encoded}");
+        let mut disk: DiskConfig = "data:/data:ro".parse().unwrap();
+        disk.path = Some("/private/data.img".into());
+        state.vm_config.disks = vec![disk.clone()];
         store.create(&state).unwrap();
 
         let text = std::fs::read_to_string(paths.base.join("public/vms/aaa.json")).unwrap();
+        assert!(!text.contains("/private/"), "{text}");
         assert!(!text.contains(secret) && !text.contains(encoded), "{text}");
         let seen = Published::open(&paths).unwrap().vm("web").unwrap();
         assert_eq!(seen.vm_config.init.program, "/bin/serve");
         assert_eq!(seen.vm_config.init.env_names, ["TOKEN"]);
+        disk.path = None;
+        assert_eq!(seen.vm_config.disks, [disk]);
 
         state.vm_config.init.cmd = vec![format!("serve --password={secret}")];
         assert_eq!(VmSummary::from(&state).vm_config.init.program, "serve");

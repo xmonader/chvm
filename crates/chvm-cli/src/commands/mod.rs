@@ -2,6 +2,7 @@ pub mod attach;
 pub mod console;
 pub mod console_log;
 pub mod create;
+pub mod disk;
 pub mod doctor;
 pub mod events;
 pub mod exec;
@@ -187,6 +188,13 @@ pub fn build_create_options(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e: String| anyhow::anyhow!(e))?;
 
+    let disks = args
+        .disk
+        .iter()
+        .map(|d| d.parse())
+        .collect::<std::result::Result<Vec<_>, String>>()
+        .map_err(ChvmError::Usage)?;
+
     let registry = registry_from_image_ref(args.image());
     let credentials = resolve_credentials(&registry);
 
@@ -214,6 +222,7 @@ pub fn build_create_options(
             tty: args.tty,
         },
         mounts,
+        disks,
         kernel_path: args.kernel.clone(),
         detach,
         remove_after,

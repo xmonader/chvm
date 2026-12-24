@@ -41,6 +41,7 @@ fn only_displays(command: &Commands) -> bool {
         Commands::Version(_) => true,
         Commands::Doctor(args) => !args.gc,
         Commands::Stats(_) => true,
+        Commands::Disk(args) => matches!(args.command, cli::DiskCommands::List),
         command => required_access(command) == Access::Read,
     }
 }
@@ -137,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Stats(args) => commands::stats::execute(&mut manager, args).await,
         Commands::Events(args) => commands::events::execute(&mut manager, args),
         Commands::Images(args) => commands::images::execute(&mut manager, args),
+        Commands::Disk(args) => commands::disk::execute(&mut manager, args),
         Commands::Rmi(args) => commands::images::execute_remove(&mut manager, args),
         Commands::Prune(args) => commands::prune::execute(&mut manager, args).await,
         // Already handled above
@@ -178,6 +180,8 @@ mod tests {
             ("stats web", Access::Root, true),
             ("stop web", Access::Root, false),
             ("kernel list", Access::Root, false),
+            ("disk ls", Access::Root, true),
+            ("disk rm data", Access::Root, false),
         ] {
             let args = std::iter::once("chvm").chain(line.split(' '));
             let command = Cli::try_parse_from(args).unwrap().command;

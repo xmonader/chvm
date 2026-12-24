@@ -4,7 +4,7 @@
 //! /var/lib/chvm/        root:chvm 0750 (0700 without the group)
 //!   config.json         read by root only
 //!   bin/                helpers put there by the administrator
-//!   images/ base-images/ vms/ kernels/      root 0700
+//!   images/ base-images/ vms/ kernels/ disks/   root 0700
 //!   public/             what the chvm group may read, see `crate::public`
 //! ```
 
@@ -28,6 +28,8 @@ pub struct Paths {
     pub base_images: PathBuf,
     pub vms: PathBuf,
     pub kernels: PathBuf,
+    /// Data disks, see [`crate::disk`].
+    pub disks: PathBuf,
     pub config_file: PathBuf,
 }
 
@@ -38,6 +40,7 @@ impl Paths {
             base_images: base.join("base-images"),
             vms: base.join("vms"),
             kernels: base.join("kernels"),
+            disks: base.join("disks"),
             config_file: base.join("config.json"),
             base,
         }
@@ -80,7 +83,14 @@ impl Paths {
         // They hold root filesystems of images and guests, whose setuid
         // programs any user of the host could run, and the environment and
         // output of VMs.
-        for dir in [&self.images, &self.base_images, &self.vms, &self.kernels] {
+        // Data disks hold what VMs keep.
+        for dir in [
+            &self.images,
+            &self.base_images,
+            &self.vms,
+            &self.kernels,
+            &self.disks,
+        ] {
             create_private_dir(dir)?;
             set_dir_access(dir, false)?;
         }
@@ -287,6 +297,7 @@ mod tests {
         assert_eq!(paths.config_file, Path::new("/data/config.json"));
         assert_eq!(paths.base_images, Path::new("/data/base-images"));
         assert_eq!(paths.kernels, Path::new("/data/kernels"));
+        assert_eq!(paths.disks, Path::new("/data/disks"));
     }
 
     #[test]
@@ -303,6 +314,7 @@ mod tests {
             &paths.base_images,
             &paths.vms,
             &paths.kernels,
+            &paths.disks,
         ];
         for dir in private {
             assert_eq!(mode(dir), 0o700);

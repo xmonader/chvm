@@ -1,5 +1,6 @@
 pub mod config;
 pub mod console;
+pub mod disk;
 pub mod error;
 pub mod hypervisor;
 pub mod kernel;

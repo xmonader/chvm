@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::disk::DiskConfig;
 use crate::oci::ImageConfig;
 use crate::vm::state::*;
 
@@ -21,6 +22,7 @@ pub struct VmBuilder {
     stdio: StdioOptions,
     port_forwards: Vec<PortForward>,
     mounts: Vec<MountConfig>,
+    disks: Vec<DiskConfig>,
     mycelium_peers: Vec<String>,
     rootfs_source: String,
     rootfs_type: RootfsType,
@@ -49,6 +51,7 @@ impl VmBuilder {
             stdio: StdioOptions::default(),
             port_forwards: Vec::new(),
             mounts: Vec::new(),
+            disks: Vec::new(),
             mycelium_peers: Vec::new(),
             rootfs_source: String::new(),
             rootfs_type: RootfsType::VirtioBlock,
@@ -127,6 +130,11 @@ impl VmBuilder {
 
     pub fn port_forwards(mut self, pf: Vec<PortForward>) -> Self {
         self.port_forwards = pf;
+        self
+    }
+
+    pub fn disks(mut self, disks: Vec<DiskConfig>) -> Self {
+        self.disks = disks;
         self
     }
 
@@ -281,6 +289,7 @@ impl VmBuilder {
                 stdio: self.stdio,
             },
             mounts: self.mounts,
+            disks: self.disks,
             log_path: Some(self.log_path),
             vsock_cid: self.vsock_cid,
             state_dir: Some(self.state_dir),
