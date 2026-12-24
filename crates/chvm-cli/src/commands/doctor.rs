@@ -1,170 +1,95 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
 use crate::cli::DoctorArgs;
 use chvm_lib::config::Config;
-use chvm_lib::hypervisor::process::{find_ch_binary, is_vmm};
-use chvm_lib::network::exec::{
-    device_exists, ebtables_available, list_rules, remove_device, remove_rule, Removal,
-};
+use chvm_lib::hypervisor::process::{is_vmm, resolve_ch_binary};
+use chvm_lib::kernel::{validate_bootable_kernel, KernelManager};
+use chvm_lib::network::exec::{device_exists, list_rules, remove_device, remove_rule, Removal};
 use chvm_lib::network::gc::{try_vm_op_lock, VmOpLock};
 use chvm_lib::network::rules::{stale_ips, tap_device_name};
 use chvm_lib::network::{teardown_owned, TeardownOutcome};
 use chvm_lib::paths::Paths;
-use chvm_lib::utils::FileLock;
+use chvm_lib::permissions::is_root;
+use chvm_lib::storage::image::find_chvm_init;
+use chvm_lib::storage::overlay::qemu_img;
+use chvm_lib::storage::virtiofs::find_virtiofsd_path;
+use chvm_lib::utils::{find_command, FileLock};
 use chvm_lib::vm::manager::StateStore;
 use chvm_lib::vm::state::{RuntimeState, VmState};
 use chvm_lib::vm::VmManager;
 
+/// Oldest cloud-hypervisor that accepts the options chvm passes.
+const MIN_CH_VERSION: u32 = 52;
+
+/// Outcome of one check, with what to print about it.
+enum Check {
+    Ok(String),
+    /// Works, but not everything or not as well.
+    Warn(String),
+    /// VMs with default settings cannot run.
+    Fail(String),
+}
+
+use Check::{Fail, Ok as Good, Warn};
+
 pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
     println!("CHVM Doctor - System Check\n");
 
-    let mut all_ok = true;
     let paths = Paths::resolve();
-    let config = Config::load(&paths.config_file).unwrap_or_default();
-    let default_storage_backend = config.default_storage_backend.as_str();
+    let (config, config_check) = match Config::load(&paths.config_file) {
+        Ok(config) if paths.config_file.exists() => (
+            config,
+            Good(format!("OK ({})", paths.config_file.display())),
+        ),
+        Ok(config) => (config, Good("OK (defaults)".into())),
+        Err(e) => (Config::default(), Fail(format!("INVALID\n{e:#}"))),
+    };
+    let networking = config.default_network_mode != "none";
 
-    // Check Cloud Hypervisor
-    print!("Cloud Hypervisor: ");
-    match find_ch_binary() {
-        Some(path) => {
-            let version = Command::new(&path)
-                .arg("--version")
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_else(|_| "unknown version".into());
-            println!("OK ({path}) - {version}");
-        }
-        None => {
-            println!("NOT FOUND");
-            println!("  Install: https://github.com/cloud-hypervisor/cloud-hypervisor/releases");
-            all_ok = false;
-        }
-    }
-
-    // Check virtiofsd
-    print!("virtiofsd: ");
-    let virtiofsd_paths = [
-        "virtiofsd",
-        "/usr/libexec/virtiofsd",
-        "/usr/lib/virtiofsd",
-        "/usr/lib/qemu/virtiofsd",
-        "/usr/local/bin/virtiofsd",
+    let checks = [
+        ("Configuration", config_check),
+        ("Cloud Hypervisor", check_hypervisor(&config)),
+        ("chvm-init", check_init()),
+        ("virtiofsd", check_virtiofsd(&config)),
+        ("Kernel", check_kernel(&config, &paths)),
+        ("mkfs.ext4", check_mkfs(&config)),
+        ("qemu-img", check_qemu_img()),
+        (
+            "ip command",
+            check_command("ip", networking, "needed for networking"),
+        ),
+        (
+            "iptables",
+            check_command("iptables", networking, "needed for TAP networking"),
+        ),
+        ("ebtables", check_ebtables()),
+        ("/dev/net/tun", check_tun(networking)),
+        ("/dev/kvm", check_kvm()),
+        ("Data directory", check_data_dir(&paths)),
     ];
-    let found = virtiofsd_paths
-        .iter()
-        .any(|p| which::which(p).is_ok() || std::path::Path::new(p).exists());
-    if found {
-        println!("OK");
-    } else if default_storage_backend == "virtiofs" {
-        println!("NOT FOUND (default virtiofs will fall back to block)");
-    } else {
-        println!("NOT FOUND (optional, needed for virtiofs storage)");
+    let mut all_ok = true;
+    for (name, check) in checks {
+        let text = match check {
+            Good(text) | Warn(text) => text,
+            Fail(text) => {
+                all_ok = false;
+                text
+            }
+        };
+        println!("{name}: {}", text.replace('\n', "\n  "));
     }
-
-    // Check kernel
-    print!("Kernel: ");
-    let default_kernel = paths.kernels.join("vmlinux");
-    if default_kernel.exists() {
-        let size = std::fs::metadata(&default_kernel)
-            .map(|m| format!("{}MB", m.len() / 1_048_576))
-            .unwrap_or_else(|_| "?".into());
-        println!("OK ({}) - {size}", default_kernel.display());
-    } else {
-        let kernel_count = std::fs::read_dir(&paths.kernels)
-            .map(|e| e.count())
-            .unwrap_or(0);
-        if kernel_count > 0 {
-            println!(
-                "WARN - No default kernel symlink, but {} kernels found",
-                kernel_count
-            );
-        } else {
-            println!("NOT FOUND");
-            println!("  Run: chvm kernel extract-host");
-            all_ok = false;
-        }
-    }
-
-    // Check mkfs.ext4
-    print!("mkfs.ext4: ");
-    if which::which("mkfs.ext4").is_ok() {
-        println!("OK");
-    } else if default_storage_backend == "block" {
-        println!("NOT FOUND (required for default block storage)");
-        all_ok = false;
-    } else {
-        println!("NOT FOUND (optional, needed for block storage)");
-    }
-
-    // Check iptables
-    print!("iptables: ");
-    if which::which("iptables").is_ok() {
-        println!("OK");
-    } else {
-        println!("NOT FOUND (needed for TAP networking)");
-    }
-
-    print!("ebtables: ");
-    if ebtables_available() {
-        println!("OK");
-    } else {
-        println!("NOT FOUND (guests can spoof each other's addresses without it)");
-    }
-
-    if std::fs::read_to_string("/proc/sys/net/bridge/bridge-nf-call-iptables")
-        .is_ok_and(|v| v.trim() == "1")
-    {
-        println!("bridge-nf-call-iptables: NOTE - enabled (usually by Docker)");
-        println!("  VMs cannot reach each other's published ports through the host.");
-    }
-
-    // Check ip command
-    print!("ip command: ");
-    if which::which("ip").is_ok() {
-        println!("OK");
-    } else {
-        println!("NOT FOUND (needed for networking)");
-        all_ok = false;
-    }
-
-    // Older chvm versions set this globally. It is not ours to reset: another
-    // tool may rely on it by now.
-    if std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/route_localnet")
-        .is_ok_and(|v| v.trim() == "1")
-    {
-        println!("route_localnet: WARN - enabled on all interfaces");
-        println!("  This can expose loopback-only services to the local network, and may have");
-        println!("  been set by an older chvm. Unless another tool needs it:");
-        println!("  sysctl -w net.ipv4.conf.all.route_localnet=0");
-    }
-
-    // Check /dev/kvm
-    print!("/dev/kvm: ");
-    if std::path::Path::new("/dev/kvm").exists() {
-        println!("OK");
-    } else {
-        println!("NOT FOUND");
-        println!("  Enable KVM: modprobe kvm_intel (or kvm_amd)");
-        all_ok = false;
-    }
-
-    // Check data directory
-    print!("Data directory: ");
-    if paths.base.exists() {
-        println!("OK ({})", paths.base.display());
-    } else {
-        println!("Will be created at {}", paths.base.display());
-    }
+    print_host_notes();
 
     println!();
     if all_ok {
         println!("All checks passed! CHVM is ready to use.");
     } else {
-        println!("Some checks failed. Please install missing dependencies.");
+        println!("Some checks failed. Please fix the problems above.");
     }
 
     if args.gc {
@@ -178,6 +103,193 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn check_hypervisor(config: &Config) -> Check {
+    let path = match resolve_ch_binary(config.cloud_hypervisor_bin.as_deref()) {
+        Ok(path) => path,
+        Err(e) => {
+            return Fail(format!(
+                "NOT FOUND ({e})\n\
+                 Install: https://github.com/cloud-hypervisor/cloud-hypervisor/releases"
+            ))
+        }
+    };
+    match Command::new(&path).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            match major_version(&version) {
+                Some(major) if major < MIN_CH_VERSION => Fail(format!(
+                    "TOO OLD ({path}) - {version}, v{MIN_CH_VERSION} or newer is needed"
+                )),
+                Some(_) => Good(format!("OK ({path}) - {version}")),
+                None => Warn(format!(
+                    "WARN ({path}) - unknown version {version:?}, v{MIN_CH_VERSION} or newer is needed"
+                )),
+            }
+        }
+        Ok(out) => Fail(format!("CANNOT RUN ({path}): {}", out.status)),
+        Err(e) => Fail(format!("CANNOT RUN ({path}): {e}")),
+    }
+}
+
+/// Major version in `cloud-hypervisor v52.0` or `... v52.0-12-gabcdef`.
+fn major_version(output: &str) -> Option<u32> {
+    let version = output
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix('v'))?;
+    version.split(['.', '-']).next()?.parse().ok()
+}
+
+fn check_init() -> Check {
+    match find_chvm_init() {
+        Ok(path) => Good(format!("OK ({})", path.display())),
+        Err(e) => Fail(format!("NOT FOUND\n{e:#}")),
+    }
+}
+
+fn check_virtiofsd(config: &Config) -> Check {
+    let Ok(path) = find_virtiofsd_path(config.virtiofsd_bin.as_deref()) else {
+        return Warn(if config.default_storage_backend == "virtiofs" {
+            "NOT FOUND (default virtiofs will fall back to block, volumes need it)".into()
+        } else {
+            "NOT FOUND (optional, needed for virtiofs storage and volumes)".into()
+        });
+    };
+    match Command::new(&path).arg("--help").output() {
+        Ok(out) if lists_readonly(&String::from_utf8_lossy(&out.stdout)) => {
+            Good(format!("OK ({path})"))
+        }
+        Ok(_) => Warn(format!(
+            "WARN ({path}) - has no --readonly option, needed for read-only volumes (-v ...:ro)"
+        )),
+        Err(e) => Warn(format!("CANNOT RUN ({path}): {e}")),
+    }
+}
+
+/// Must agree with what storage::virtiofs asks for before a read-only share.
+fn lists_readonly(help: &str) -> bool {
+    help.split_whitespace().any(|word| word == "--readonly")
+}
+
+fn check_kernel(config: &Config, paths: &Paths) -> Check {
+    let default = paths.kernels.join("vmlinux");
+    let (path, configured) = match &config.kernel_path {
+        Some(path) => (Path::new(path), true),
+        None => (default.as_path(), false),
+    };
+    if configured || path.exists() {
+        return match validate_bootable_kernel(path) {
+            Ok(_) => {
+                let size = std::fs::metadata(path).map_or(0, |m| m.len());
+                Good(format!("OK ({}) - {}MB", path.display(), size / 1_048_576))
+            }
+            Err(e) => Fail(format!("NOT USABLE ({}): {e}", path.display())),
+        };
+    }
+    match KernelManager::new(&paths.kernels).list_kernels() {
+        Ok(kernels) if !kernels.is_empty() => Warn(format!(
+            "WARN - No default kernel symlink, but {} kernels found",
+            kernels.len()
+        )),
+        Ok(_) => Fail("NOT FOUND\nRun: chvm kernel extract-host".into()),
+        Err(e) => Fail(format!("CANNOT READ ({}): {e}", paths.kernels.display())),
+    }
+}
+
+/// Look for a command as root would, whose PATH has the sbin directories.
+fn find_system_command(name: &str) -> Option<String> {
+    let sbin = ["/usr/sbin", "/sbin"].map(|dir| format!("{dir}/{name}"));
+    find_command(name, &sbin.each_ref().map(String::as_str))
+}
+
+fn check_command(name: &str, required: bool, purpose: &str) -> Check {
+    match find_system_command(name) {
+        Some(_) => Good("OK".into()),
+        None if required => Fail(format!("NOT FOUND ({purpose})")),
+        None => Warn(format!("NOT FOUND (optional, {purpose})")),
+    }
+}
+
+fn check_mkfs(config: &Config) -> Check {
+    let required = config.default_storage_backend == "block";
+    check_command("mkfs.ext4", required, "needed for block storage")
+}
+
+fn check_qemu_img() -> Check {
+    match qemu_img() {
+        Some(path) => Good(format!("OK ({})", path.display())),
+        None => Warn("NOT FOUND (block storage will copy the whole disk for every VM)".into()),
+    }
+}
+
+fn check_ebtables() -> Check {
+    if ["ebtables", "ebtables-nft"]
+        .iter()
+        .any(|name| find_system_command(name).is_some())
+    {
+        Good("OK".into())
+    } else {
+        Warn("NOT FOUND (guests can spoof each other's addresses without it)".into())
+    }
+}
+
+/// Opening a device tells more than its existence: the driver may be missing.
+fn open_device(path: &str) -> std::io::Result<()> {
+    let options = &mut std::fs::File::options();
+    options.read(true).write(true).open(path).map(drop)
+}
+
+fn check_tun(required: bool) -> Check {
+    match open_device("/dev/net/tun") {
+        Ok(()) => Good("OK".into()),
+        Err(e) if required => Fail(format!(
+            "CANNOT OPEN ({e}), needed for TAP networking\nTry: modprobe tun"
+        )),
+        Err(e) => Warn(format!("CANNOT OPEN ({e}), needed for TAP networking")),
+    }
+}
+
+fn check_kvm() -> Check {
+    match open_device("/dev/kvm") {
+        Ok(()) => Good("OK".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Fail("NOT FOUND\nEnable KVM: modprobe kvm_intel (or kvm_amd)".into())
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && !is_root() => {
+            Good("OK (exists; run as root to check that it can be opened)".into())
+        }
+        Err(e) => Fail(format!(
+            "CANNOT OPEN ({e})\nIs virtualization enabled in the firmware, or for this VM?"
+        )),
+    }
+}
+
+fn check_data_dir(paths: &Paths) -> Check {
+    Good(if paths.base.exists() {
+        format!("OK ({})", paths.base.display())
+    } else {
+        format!("Will be created at {}", paths.base.display())
+    })
+}
+
+/// Settings of the host that are not wrong, but good to know about.
+fn print_host_notes() {
+    let is_on = |key: &str| {
+        std::fs::read_to_string(Path::new("/proc/sys").join(key)).is_ok_and(|v| v.trim() == "1")
+    };
+    if is_on("net/bridge/bridge-nf-call-iptables") {
+        println!("bridge-nf-call-iptables: NOTE - enabled (usually by Docker)");
+        println!("  VMs cannot reach each other's published ports through the host.");
+    }
+    // Older chvm versions set this globally. It is not ours to reset: another
+    // tool may rely on it by now.
+    if is_on("net/ipv4/conf/all/route_localnet") {
+        println!("route_localnet: WARN - enabled on all interfaces");
+        println!("  This can expose loopback-only services to the local network, and may have");
+        println!("  been set by an older chvm. Unless another tool needs it:");
+        println!("  sysctl -w net.ipv4.conf.all.route_localnet=0");
+    }
 }
 
 /// VMs sorted by whether garbage collection may touch their resources.
@@ -511,6 +623,43 @@ fn virtiofsd_vm_id(cmdline: &[u8], vms_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hypervisor_versions_are_understood() {
+        assert_eq!(major_version("cloud-hypervisor v52.0"), Some(52));
+        assert_eq!(major_version("cloud-hypervisor v9.0-12-gabcdef"), Some(9));
+        assert_eq!(major_version("cloud-hypervisor v54"), Some(54));
+        assert_eq!(major_version("something else"), None);
+    }
+
+    #[test]
+    fn a_configured_but_missing_or_broken_hypervisor_fails_the_check() {
+        // `false` exits with an error whatever it is asked.
+        for bin in ["/nonexistent/vmm", "/bin/false"] {
+            let check = check_hypervisor(&Config {
+                cloud_hypervisor_bin: Some(bin.into()),
+                ..Config::default()
+            });
+            assert!(matches!(check, Fail(text) if text.contains(bin)));
+        }
+    }
+
+    #[test]
+    fn a_configured_kernel_must_be_usable() {
+        let config = Config {
+            kernel_path: Some("/nonexistent/vmlinux".into()),
+            ..Config::default()
+        };
+        let paths = Paths::new("/nonexistent".into());
+        assert!(matches!(check_kernel(&config, &paths), Fail(_)));
+        assert!(matches!(check_kernel(&Config::default(), &paths), Fail(_)));
+    }
+
+    #[test]
+    fn read_only_support_is_recognised_as_an_option() {
+        assert!(lists_readonly("  --readonly   Set readonly"));
+        assert!(!lists_readonly("  --readonly-foo  or readonly"));
+    }
 
     #[test]
     fn a_virtiofsd_belongs_to_the_vm_it_has_its_socket_in() {

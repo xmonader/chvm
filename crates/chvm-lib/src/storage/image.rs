@@ -363,6 +363,11 @@ pub(crate) fn try_inject_binary(
     )
 }
 
+/// The chvm-init that guests would get now, for checking the installation.
+pub fn find_chvm_init() -> anyhow::Result<PathBuf> {
+    Ok(find_helper(&CHVM_INIT, &[])?.path)
+}
+
 /// A host binary that gets copied into guests.
 struct HelperSpec<'a> {
     name: &'a str,
