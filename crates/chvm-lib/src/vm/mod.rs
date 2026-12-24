@@ -7,3 +7,4 @@ pub mod store;
 
 pub use manager::VmManager;
 pub use state::*;
+pub use store::StateStore;

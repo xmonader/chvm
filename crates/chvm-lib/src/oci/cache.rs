@@ -14,6 +14,8 @@ use crate::oci::image_config::ImageConfig;
 use crate::oci::layer;
 use crate::oci::pull::{verify_layer_blob, PullResult};
 use crate::oci::registry::sanitize_digest;
+use crate::paths::Paths;
+use crate::public::Publisher;
 use crate::storage::image::{guest_bootstrap_key, try_inject_guest_bootstrap};
 use crate::utils::{atomic_write, FileLock};
 
@@ -47,6 +49,8 @@ pub struct CachedImage {
 pub struct ImageCache {
     cache_dir: PathBuf,
     index: CacheIndex,
+    /// Gets a copy for the `chvm` group of whatever is written.
+    publisher: Option<Publisher>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +75,33 @@ impl ImageCache {
         Ok(Self {
             cache_dir: cache_dir.to_path_buf(),
             index,
+            publisher: None,
         })
+    }
+
+    /// The images of a data directory, whose list the `chvm` group can see.
+    pub fn open(paths: &Paths) -> Result<Self> {
+        let mut cache = Self::new(&paths.images)?;
+        cache.publisher = Some(Publisher::new(paths));
+        Ok(cache)
+    }
+
+    /// Publish the list if an interrupted chvm did not, or anyway with `force`.
+    pub(crate) fn publish_missed(&mut self, force: bool) -> Result<()> {
+        let is_current = |publisher: &Publisher| !force && publisher.has_images(&self.list());
+        if self.publisher.as_ref().is_none_or(is_current) {
+            return Ok(());
+        }
+        let _lock = FileLock::exclusive(&self.index_path())?;
+        self.reload_index()?;
+        self.publish();
+        Ok(())
+    }
+
+    fn publish(&self) {
+        if let Some(publisher) = &self.publisher {
+            publisher.publish_images(&self.list());
+        }
     }
 
     fn index_path(&self) -> PathBuf {
@@ -356,6 +386,7 @@ impl ImageCache {
         let path = self.index_path();
         let data = serde_json::to_string_pretty(&self.index)?;
         atomic_write(&path, data.as_bytes())?;
+        self.publish();
         Ok(())
     }
 

@@ -15,6 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::permissions::{self, invoker_uid, is_root, private_group};
+use crate::public::Publisher;
 
 /// The same for every user.
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/chvm";
@@ -83,7 +84,7 @@ impl Paths {
             create_private_dir(dir)?;
             set_dir_access(dir, false)?;
         }
-        Ok(())
+        Publisher::new(self).ensure_dirs()
     }
 
     /// Let the `chvm` group into the data directory, whichever it is. This does

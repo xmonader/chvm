@@ -12,6 +12,7 @@ pub mod list;
 pub mod login;
 pub mod logout;
 pub mod logs;
+pub mod member;
 pub mod prune;
 pub mod pull;
 pub mod rm;

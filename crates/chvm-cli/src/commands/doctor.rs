@@ -374,7 +374,7 @@ async fn gc_cleanup(dry_run: bool) -> anyhow::Result<()> {
     // Level 1: crashed VMs. Counted before a VmManager exists, because merely
     // constructing one reconciles them. For that reason a dry run must not
     // construct one at all.
-    let mut store = StateStore::new(&vms_dir)?;
+    let mut store = StateStore::open(&paths)?;
     let crashed = store
         .list()
         .iter()

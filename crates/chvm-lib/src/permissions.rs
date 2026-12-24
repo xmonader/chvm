@@ -1,14 +1,14 @@
 //! Privilege model for chvm.
 //!
-//! chvm manipulates `/dev/kvm`, TAP devices, and iptables, so mutating
-//! operations require root (euid 0). Read-only operations (`list`,
-//! `inspect`, `logs`, `stats`, `images`, `events`) are also open to members
-//! of the `chvm` group, created by `chvm setup`. The `console` is not one of
-//! them: it takes input.
+//! Everything needs root, except that members of the `chvm` group, created by
+//! `chvm setup`, may run `list`, `inspect`, `logs`, `images` and `events`.
+//! They read what root publishes for them, see [`crate::public`]. It is the
+//! permissions of those files that count, not a check in chvm.
 
 use std::fs::{File, Permissions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 
 use nix::errno::Errno;
 use nix::unistd::{fchown, Gid, Group, Uid};
@@ -75,44 +75,52 @@ pub fn set_access(file: &File, mode: u32, group: Option<Gid>) -> std::io::Result
     file.set_permissions(Permissions::from_mode(mode))
 }
 
-/// Whether the effective user belongs to the `chvm` access group, either via
-/// a supplementary group or the primary group.
-pub fn in_access_group() -> bool {
-    let group = match nix::unistd::Group::from_name(ACCESS_GROUP) {
-        Ok(Some(group)) => group,
-        _ => return false,
+/// Whether the user is in the group, and whether this process is. The latter
+/// was decided at login.
+fn membership(group: &Group) -> (bool, bool) {
+    let in_process = nix::unistd::getegid() == group.gid
+        || nix::unistd::getgroups().is_ok_and(|groups| groups.contains(&group.gid));
+    let user = nix::unistd::User::from_uid(nix::unistd::geteuid());
+    let in_database = user
+        .ok()
+        .flatten()
+        .is_some_and(|user| user.gid == group.gid || group.mem.contains(&user.name));
+    (in_database || in_process, in_process)
+}
+
+/// Why this user cannot read what chvm publishes in `data_dir`, and what to do.
+pub fn read_denied(data_dir: &Path) -> String {
+    let advice = match Group::from_name(ACCESS_GROUP).ok().flatten() {
+        None => format!(
+            "The group does not exist yet. Set it up with: sudo chvm setup\n\
+             Then add yourself with: sudo usermod -aG {ACCESS_GROUP} $USER (and log in again)"
+        ),
+        Some(group) => match membership(&group) {
+            (false, _) => format!(
+                "Add yourself with: sudo usermod -aG {ACCESS_GROUP} $USER (then log in again)"
+            ),
+            (true, false) => format!(
+                "You are a member, but were not when you logged in: log in again, or run: newgrp {ACCESS_GROUP}"
+            ),
+            (true, true) => format!(
+                "You are a member, but {} is closed to the group. Open it with: sudo chvm setup",
+                data_dir.display()
+            ),
+        },
     };
-
-    if nix::unistd::getegid() == group.gid {
-        return true;
-    }
-
-    nix::unistd::getgroups()
-        .map(|groups| groups.contains(&group.gid))
-        .unwrap_or(false)
+    format!(
+        "permission denied: read-only chvm access requires root or membership in the '{ACCESS_GROUP}' group\n{advice}"
+    )
 }
 
-/// Gate for read-only operations: root or `chvm` group member.
-pub fn check_read_access() -> Result<(), String> {
-    if is_root() || in_access_group() {
-        return Ok(());
-    }
-    Err(format!(
-        "permission denied: read-only chvm access requires root or membership in the '{ACCESS_GROUP}' group\n\
-         Add yourself with: sudo usermod -aG {ACCESS_GROUP} $USER (then log in again)"
-    ))
-}
-
-/// Gate for mutating operations (run/create/stop/rm/setup/exec/attach/...).
-pub fn check_mutation_access() -> Result<(), String> {
+/// Gate for everything that is not open to the group.
+pub fn check_root() -> Result<(), String> {
     if is_root() {
         return Ok(());
     }
-    Err(
-        "permission denied: chvm mutating operations require root (they manage /dev/kvm, TAP devices, and iptables)\n\
+    Err("permission denied: this chvm command requires root\n\
          Re-run via doas/sudo, e.g.: sudo chvm <command>"
-            .to_string(),
-    )
+        .to_string())
 }
 
 #[cfg(test)]
@@ -122,13 +130,6 @@ mod tests {
     #[test]
     fn root_check_matches_euid() {
         assert_eq!(is_root(), nix::unistd::geteuid().is_root());
-    }
-
-    #[test]
-    fn group_lookup_does_not_panic_for_missing_group() {
-        // The chvm group may not exist on every machine; the check must
-        // simply report no access rather than fail.
-        let _ = in_access_group();
     }
 
     #[test]
@@ -149,22 +150,14 @@ mod tests {
     }
 
     #[test]
-    fn mutation_error_mentions_privilege_escalation() {
-        if is_root() {
-            eprintln!("running as root — cannot test the unprivileged error path");
-            return;
+    fn errors_say_what_to_do() {
+        if !is_root() {
+            assert!(check_root().unwrap_err().contains("doas/sudo"));
         }
-        let err = check_mutation_access().unwrap_err();
-        assert!(err.contains("doas/sudo"));
-    }
-
-    #[test]
-    fn read_error_mentions_the_access_group() {
-        if is_root() || in_access_group() {
-            eprintln!("already privileged — cannot test the denied path");
-            return;
-        }
-        let err = check_read_access().unwrap_err();
-        assert!(err.contains(ACCESS_GROUP));
+        let err = read_denied(Path::new("/data"));
+        assert!(err.contains("'chvm' group"), "{err}");
+        assert!(["usermod", "newgrp", "chvm setup"]
+            .iter()
+            .any(|s| err.contains(s)));
     }
 }

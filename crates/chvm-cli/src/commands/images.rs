@@ -1,11 +1,18 @@
 use crate::cli::{ImageCommands, ImageRmArgs, ImagesArgs};
 use crate::commands::truncate;
+use chvm_lib::public::ImageSummary;
 use chvm_lib::vm::VmManager;
 
 pub fn execute(manager: &mut VmManager, args: &ImagesArgs) -> anyhow::Result<()> {
     match &args.command {
         Some(ImageCommands::Rm(args)) => execute_remove(manager, args),
-        None => execute_list(manager),
+        None => {
+            let images: Vec<_> = (manager.image_cache.list().into_iter())
+                .map(ImageSummary::from)
+                .collect();
+            print(&images);
+            Ok(())
+        }
     }
 }
 
@@ -29,9 +36,7 @@ pub fn execute_remove(manager: &mut VmManager, args: &ImageRmArgs) -> anyhow::Re
     Ok(())
 }
 
-fn execute_list(manager: &VmManager) -> anyhow::Result<()> {
-    let images = manager.image_cache.list();
-
+pub fn print(images: &[ImageSummary]) {
     println!(
         "{:<50} {:<20} {:<12} {:<24}",
         "REPOSITORY:TAG", "DIGEST", "SIZE", "CREATED"
@@ -55,8 +60,6 @@ fn execute_list(manager: &VmManager) -> anyhow::Result<()> {
             created,
         );
     }
-
-    Ok(())
 }
 
 fn format_size(bytes: u64) -> String {

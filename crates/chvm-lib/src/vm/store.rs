@@ -21,6 +21,8 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::error::{ChvmError, Result};
+use crate::paths::Paths;
+use crate::public::Publisher;
 use crate::utils::{atomic_write, FileLock};
 use crate::vm::fsm;
 use crate::vm::state::{RuntimeState, VmState};
@@ -35,6 +37,8 @@ pub struct StateStore {
     state_dir: PathBuf,
     states: HashMap<String, RuntimeState>,
     unreadable: BTreeMap<String, String>,
+    /// Gets a copy for the `chvm` group of whatever is written.
+    publisher: Option<Publisher>,
 }
 
 impl StateStore {
@@ -44,9 +48,39 @@ impl StateStore {
             state_dir: state_dir.to_path_buf(),
             states: HashMap::new(),
             unreadable: BTreeMap::new(),
+            publisher: None,
         };
         store.load_all()?;
         Ok(store)
+    }
+
+    /// The VMs of a data directory, which the `chvm` group can see.
+    pub fn open(paths: &Paths) -> Result<Self> {
+        let mut store = Self::new(&paths.vms)?;
+        store.publisher = Some(Publisher::new(paths));
+        Ok(store)
+    }
+
+    /// Publish what an interrupted chvm did not, or everything with `force`.
+    pub(crate) fn publish_missed(&self, force: bool) -> Result<()> {
+        let Some(publisher) = &self.publisher else {
+            return Ok(());
+        };
+        let outdated = (self.states.values())
+            .filter(|state| force || !publisher.has_vm(state))
+            .map(|state| state.id.clone());
+        let removed = (publisher.vm_ids().into_iter())
+            .filter(|id| !self.states.contains_key(id) && !self.unreadable.contains_key(id));
+        for vm_id in outdated.chain(removed) {
+            let _lock = self.state_lock(&vm_id)?;
+            // What was loaded may itself be outdated.
+            match self.load_state(&vm_id) {
+                Ok(state) => publisher.publish_vm(&state, &self.vm_dir(&vm_id)),
+                Err(ChvmError::VmNotFound(_)) => publisher.forget_vm(&vm_id),
+                Err(e) => debug!(vm_id = %vm_id, error = %e, "Not publishing an unreadable state"),
+            }
+        }
+        Ok(())
     }
 
     fn state_path(&self, vm_id: &str) -> PathBuf {
@@ -199,6 +233,9 @@ impl StateStore {
     fn write(&mut self, state: &RuntimeState) -> Result<()> {
         let data = serde_json::to_string_pretty(state)?;
         atomic_write(&self.state_path(&state.id), data.as_bytes())?;
+        if let Some(publisher) = &self.publisher {
+            publisher.publish_vm(state, &self.vm_dir(&state.id));
+        }
         self.states.insert(state.id.clone(), state.clone());
         Ok(())
     }
@@ -228,11 +265,6 @@ impl StateStore {
         self.states
             .get(vm_id)
             .ok_or_else(|| ChvmError::VmNotFound(vm_id.to_string()))
-    }
-
-    /// For showing something other than what is on disk.
-    pub(super) fn get_mut(&mut self, vm_id: &str) -> Option<&mut RuntimeState> {
-        self.states.get_mut(vm_id)
     }
 
     pub fn get_by_name(&self, name: &str) -> Result<&RuntimeState> {
@@ -308,6 +340,9 @@ impl StateStore {
             _ => {}
         }
         self.states.remove(vm_id);
+        if let Some(publisher) = &self.publisher {
+            publisher.forget_vm(vm_id);
+        }
         self.empty_trash();
         Ok(())
     }

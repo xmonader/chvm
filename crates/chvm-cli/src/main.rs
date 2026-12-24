@@ -18,7 +18,7 @@ enum Access {
     /// Root and the `chvm` group (see docs/security.md).
     Read,
     /// Root only.
-    Mutate,
+    Root,
 }
 
 fn required_access(command: &Commands) -> Access {
@@ -26,13 +26,11 @@ fn required_access(command: &Commands) -> Access {
         Commands::Version(_) | Commands::Login(_) | Commands::Logout(_) => Access::Open,
         // The checks tell a user what is missing before anything is set up.
         Commands::Doctor(args) if !args.gc => Access::Open,
-        Commands::List(_)
-        | Commands::Logs(_)
-        | Commands::Inspect(_)
-        | Commands::Stats(_)
-        | Commands::Events(_) => Access::Read,
+        Commands::List(_) | Commands::Logs(_) | Commands::Inspect(_) | Commands::Events(_) => {
+            Access::Read
+        }
         Commands::Images(args) if args.command.is_none() => Access::Read,
-        _ => Access::Mutate,
+        _ => Access::Root,
     }
 }
 
@@ -41,6 +39,7 @@ fn only_displays(command: &Commands) -> bool {
     match command {
         Commands::Version(_) => true,
         Commands::Doctor(args) => !args.gc,
+        Commands::Stats(_) => true,
         command => required_access(command) == Access::Read,
     }
 }
@@ -68,13 +67,13 @@ async fn main() -> anyhow::Result<()> {
         .without_time()
         .init();
 
-    let check = match required_access(&cli.command) {
-        Access::Open => Ok(()),
-        Access::Read => chvm_lib::permissions::check_read_access(),
-        Access::Mutate => chvm_lib::permissions::check_mutation_access(),
-    };
-    if let Err(msg) = check {
-        anyhow::bail!(msg);
+    match required_access(&cli.command) {
+        Access::Read if !chvm_lib::permissions::is_root() => {
+            chvm_lib::utils::exit_on_closed_pipe();
+            return commands::member::execute(&cli.command);
+        }
+        Access::Root => chvm_lib::permissions::check_root().map_err(anyhow::Error::msg)?,
+        Access::Open | Access::Read => {}
     }
 
     // Handle commands that don't need a full manager
@@ -95,13 +94,11 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize paths and config
     let paths = Paths::resolve();
-    if chvm_lib::permissions::is_root() {
-        paths.ensure_dirs()?;
-    }
+    paths.ensure_dirs()?;
 
     let config = Config::load(&paths.config_file)?;
     let mut manager = VmManager::new(config, paths)?;
-    // Not earlier: as root, this also cleans up after VMs that have crashed.
+    // Not earlier: this also cleans up after VMs that have crashed.
     if only_displays(&cli.command) {
         chvm_lib::utils::exit_on_closed_pipe();
     }
@@ -155,14 +152,15 @@ mod tests {
             ("version", Access::Open, true),
             ("login example.com", Access::Open, false),
             ("doctor", Access::Open, true),
-            ("doctor --gc", Access::Mutate, false),
-            ("doctor --gc --dry-run", Access::Mutate, false),
+            ("doctor --gc", Access::Root, false),
+            ("doctor --gc --dry-run", Access::Root, false),
             ("images", Access::Read, true),
-            ("images rm alpine", Access::Mutate, false),
-            ("rmi alpine", Access::Mutate, false),
+            ("images rm alpine", Access::Root, false),
+            ("rmi alpine", Access::Root, false),
             ("logs web", Access::Read, true),
-            ("stop web", Access::Mutate, false),
-            ("kernel list", Access::Mutate, false),
+            ("stats web", Access::Root, true),
+            ("stop web", Access::Root, false),
+            ("kernel list", Access::Root, false),
         ] {
             let args = std::iter::once("chvm").chain(line.split(' '));
             let command = Cli::try_parse_from(args).unwrap().command;

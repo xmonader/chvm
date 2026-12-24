@@ -112,7 +112,7 @@ pub struct RootfsConfig {
     pub block_format: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortForward {
     pub host_port: u16,
     pub guest_port: u16,
@@ -189,7 +189,7 @@ pub struct InitConfig {
     pub user: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MountConfig {
     /// Host directory.
     pub source: String,
@@ -278,7 +278,7 @@ pub struct VmConfig {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // PortForward parsing tests
@@ -747,7 +747,7 @@ impl VmConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tap_device: Option<String>,
