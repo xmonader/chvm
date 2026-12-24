@@ -79,6 +79,8 @@ pub mod exec;
 pub mod gc;
 pub mod host_ports;
 pub mod lan;
+#[cfg(test)]
+mod lan_netns_tests;
 pub mod mycelium;
 #[cfg(test)]
 mod netns_tests;
