@@ -49,18 +49,16 @@
         <span class="d r"></span><span class="d y"></span><span class="d g"></span>
         <span class="t">bash — chvm</span>
       </div>
-<pre><span class="p">$</span> <span class="c">chvm run</span> <span class="a">--name web</span> <span class="c">docker.io/library/nginx:latest</span>
-<span class="o">→ pulling nginx:latest ......... done</span>
-<span class="o">→ preparing rootfs (virtiofs) .. done</span>
-<span class="o">→ booting microVM ............. done</span>
-<span class="k">web</span>  <span class="m">a1b2c3d4</span>  running  <span class="m">400::1a2b  (mycelium)</span>
+<pre><span class="p">$</span> <span class="c">sudo chvm run -d</span> <span class="a">--name web -p 8080:80</span> <span class="c">nginx:latest</span>
+<span class="m">a1b2c3d4e5f6</span>
+<span class="o">Container web started in background</span>
 
-<span class="p">$</span> <span class="c">chvm exec</span> <span class="k">web</span> <span class="c">nginx -v</span>
+<span class="p">$</span> <span class="c">sudo chvm exec</span> <span class="k">web</span> <span class="c">nginx -v</span>
 <span class="o">nginx version: nginx/1.27.4</span>
 
-<span class="p">$</span> <span class="c">chvm ls</span>
-<span class="m">NAME  ID        STATE    CPU  MEM    NETWORK</span>
-<span class="k">web</span>   a1b2c3d4  running  1    512M   mycelium</span></pre>
+<span class="p">$</span> <span class="c">sudo chvm ls</span>
+<span class="m">CONTAINER ID  NAME  IMAGE         STATUS   CPUS  MEMORY</span>
+a1b2c3d4e5f6  <span class="k">web</span>   nginx:latest  running  1     512MB</pre>
     </div>
   </div>
 </header>
@@ -78,7 +76,7 @@
       <div class="card"><div class="ico">📦</div><h3>OCI image support</h3><p>Pull from Docker Hub and any OCI-compatible registry, with sha256 digest verification and layer caching.</p></div>
       <div class="card"><div class="ico">🛡️</div><h3>Hardware isolation</h3><p>Every VM boots a real Linux kernel with its own memory and network stack — a stronger boundary than a container.</p></div>
       <div class="card"><div class="ico">⚡</div><h3>Fast boot</h3><p>MicroVMs start in 2–5 seconds thanks to Cloud Hypervisor's minimal device model.</p></div>
-      <div class="card"><div class="ico">🌐</div><h3>Mycelium & TAP networking</h3><p>Peer-to-peer IPv6 overlay with automatic IP tracking, or bridged TAP with NAT and port forwarding.</p></div>
+      <div class="card"><div class="ico">🌐</div><h3>TAP & mycelium networking</h3><p>Bridged TAP with NAT and port forwarding, or an opt-in peer-to-peer IPv6 overlay.</p></div>
       <div class="card"><div class="ico">💾</div><h3>virtiofs & block storage</h3><p>Share host directories or back VMs with ext4 block devices — chosen per VM.</p></div>
       <div class="card"><div class="ico">🔌</div><h3>Exec & attach over vsock</h3><p>Run commands or drop into an interactive shell through a host↔guest vsock channel — no SSH required.</p></div>
       <div class="card"><div class="ico">🧹</div><h3>Self-healing cleanup</h3><p><code>chvm doctor --gc</code> reclaims leaked TAP devices, iptables rules, and orphaned processes from crashed VMs.</p></div>
@@ -124,15 +122,15 @@
     </div>
     <div class="cmds">
       <div class="cmd"><code>chvm run &lt;image&gt;</code><p>Pull an image and boot it as a microVM. <code>--name</code>, <code>--cpus</code>, <code>--memory</code>, <code>-e KEY=VAL</code>, <code>-v host:guest</code>, <code>-p host:guest</code>.</p></div>
-      <div class="cmd"><code>chvm ls</code><p>List VMs with state, resources, and network address. <code>-a</code> includes stopped VMs.</p></div>
+      <div class="cmd"><code>chvm ls</code><p>List VMs with image, state, and resources. <code>-a</code> includes stopped VMs.</p></div>
       <div class="cmd"><code>chvm exec &lt;vm&gt; &lt;cmd&gt;</code><p>Run a command inside a running VM over vsock and stream its output back, exit code intact.</p></div>
       <div class="cmd"><code>chvm attach &lt;vm&gt;</code><p>Open an interactive shell inside the guest — no SSH, no open ports.</p></div>
-      <div class="cmd"><code>chvm stop &lt;vm&gt;</code><p>Gracefully shut the VMM down, then reclaim its TAP device and iptables rules.</p></div>
+      <div class="cmd"><code>chvm stop &lt;vm&gt;</code><p>Let the workload shut down (SIGTERM, then forced after <code>--time</code>), and reclaim its TAP device and firewall rules.</p></div>
       <div class="cmd"><code>chvm rm &lt;vm&gt;</code><p>Remove a VM and its rootfs. <code>-f</code> stops it first if still running.</p></div>
-      <div class="cmd"><code>chvm logs &lt;vm&gt;</code><p>Show the guest's serial console output for boot and runtime debugging.</p></div>
-      <div class="cmd"><code>chvm images</code><p>List locally cached OCI images and their digests. <code>chvm login</code> for private registries.</p></div>
+      <div class="cmd"><code>chvm logs &lt;vm&gt;</code><p>Show the output of the guest's command, init and kernel. <code>-f</code> follows it.</p></div>
+      <div class="cmd"><code>chvm images</code><p>List locally cached OCI images and their digests. <code>chvm rmi</code> removes one, <code>chvm login</code> is for private registries.</p></div>
       <div class="cmd"><code>chvm doctor [--gc]</code><p>Check host prerequisites (KVM, hypervisor, virtiofsd); <code>--gc</code> reclaims leaked resources.</p></div>
-      <div class="cmd"><code>chvm setup</code><p>One-time host prep: extract a kernel and create the network bridge.</p></div>
+      <div class="cmd"><code>chvm setup</code><p>One-time host prep: create the data directory and extract a kernel.</p></div>
     </div>
   </div>
 </section>
@@ -147,19 +145,19 @@
     </div>
     <div class="duo" style="margin-bottom:18px">
       <div class="mode">
-        <div class="h"><span class="ico">🌐</span><h3>mycelium</h3><span class="badge">default</span></div>
-        <ul>
-          <li>Peer-to-peer IPv6 overlay, end-to-end encrypted</li>
-          <li>Guest gets a routable address, no port mapping needed</li>
-          <li>Binary auto-injected into the guest, IP tracked on the host</li>
-        </ul>
-      </div>
-      <div class="mode">
-        <div class="h"><span class="ico">🔗</span><h3>tap</h3><span class="badge">bridged</span></div>
+        <div class="h"><span class="ico">🔗</span><h3>tap</h3><span class="badge">default</span></div>
         <ul>
           <li>Bridged TAP device with NAT to the host network</li>
           <li>Port forwarding via <code>-p host:guest</code> and DNS</li>
           <li>Leaked devices &amp; rules reclaimed by <code>doctor --gc</code></li>
+        </ul>
+      </div>
+      <div class="mode">
+        <div class="h"><span class="ico">🌐</span><h3>mycelium</h3><span class="badge">opt-in</span></div>
+        <ul>
+          <li>Peer-to-peer IPv6 overlay, end-to-end encrypted</li>
+          <li>Guest gets a globally unique address, no port mapping needed</li>
+          <li>Enabled with <code>--network mycelium</code>; binary auto-injected into the guest</li>
         </ul>
       </div>
     </div>
@@ -195,8 +193,8 @@
     <div class="flow">
       <div class="step"><h3>Clone &amp; build</h3><p><code>make build</code> compiles the CLI and a musl-static guest <code>init</code>.</p></div>
       <div class="step"><h3>Check the host</h3><p><code>chvm doctor</code> verifies KVM, Cloud Hypervisor, virtiofsd and networking.</p></div>
-      <div class="step"><h3>Set up</h3><p><code>sudo chvm setup</code> extracts a kernel and creates the bridge.</p></div>
-      <div class="step"><h3>Run</h3><p><code>chvm run nginx</code> pulls the image and boots the VM.</p></div>
+      <div class="step"><h3>Set up</h3><p><code>sudo chvm setup</code> extracts a kernel for the guests.</p></div>
+      <div class="step"><h3>Run</h3><p><code>sudo chvm run nginx</code> pulls the image and boots the VM.</p></div>
     </div>
 
     <div class="term" style="margin-top:36px">
@@ -207,17 +205,14 @@
 <pre><span class="m"># Clone the repo</span>
 <span class="p">$</span> <span class="c">git clone https://github.com/xmonader/chvm.git && cd chvm</span>
 
-<span class="m"># One-time: static musl target for the guest init</span>
-<span class="p">$</span> <span class="c">rustup target add x86_64-unknown-linux-musl</span>
-
 <span class="m"># Build host CLI + guest init, then install</span>
 <span class="p">$</span> <span class="c">make build && make install</span>
 
-<span class="m"># Prepare the host (kernel + bridge)</span>
-<span class="p">$</span> <span class="c">chvm doctor && sudo chvm setup</span>
+<span class="m"># Prepare the host (guest kernel), then check it</span>
+<span class="p">$</span> <span class="c">sudo chvm setup && chvm doctor</span>
 
 <span class="m"># Boot your first microVM</span>
-<span class="p">$</span> <span class="c">chvm run docker.io/library/alpine:latest</span></pre>
+<span class="p">$</span> <span class="c">sudo chvm run --rm alpine:latest uname -a</span></pre>
     </div>
   </div>
 </section>
@@ -232,17 +227,17 @@
           <h2>A thin, honest stack</h2>
         </div>
         <ul>
-          <li><b>OCI pull</b> fetches and sha256-verifies image layers, then flattens them into a rootfs (honoring whiteouts).</li>
-          <li><b>Guest init</b> — a static PID 1 written in Rust — mounts the rootfs, brings up networking, and reaps children.</li>
+          <li><b>OCI pull</b> fetches image layers and verifies their digests, then flattens them into a rootfs (honoring whiteouts).</li>
+          <li><b>Guest init</b> — a static PID 1 written in Rust — mounts the rootfs, brings up networking, runs the workload, and reaps children.</li>
           <li><b>Cloud Hypervisor</b> boots a real kernel with the rootfs over virtiofs or an ext4 block device.</li>
           <li><b>vsock channel</b> carries <code>exec</code> and <code>attach</code> traffic between host and guest with binary-safe framing.</li>
-          <li><b>mycelium</b> injects a peer-to-peer IPv6 overlay so VMs get routable addresses out of the box.</li>
+          <li><b>mycelium</b> optionally adds a peer-to-peer IPv6 overlay that gives VMs globally unique addresses.</li>
         </ul>
       </div>
       <div class="reqs">
         <h3>Requirements</h3>
         <div class="row"><span>OS</span><span>Linux + KVM</span></div>
-        <div class="row"><span>Hypervisor</span><span>cloud-hypervisor v50+</span></div>
+        <div class="row"><span>Hypervisor</span><span>cloud-hypervisor v52+</span></div>
         <div class="row"><span>Shares</span><span>virtiofsd</span></div>
         <div class="row"><span>Privileges</span><span>root / doas / sudo</span></div>
         <div class="row"><span>Tooling</span><span>iptables · iproute2 · mkfs.ext4</span></div>
@@ -266,6 +261,8 @@
       <a class="doc" href="docs.html#concepts"><span class="di">💡</span><div><h4>Concepts</h4><p>Images, rootfs, networking, storage.</p></div></a>
       <a class="doc" href="docs.html#architecture"><span class="di">🏗️</span><div><h4>Architecture</h4><p>How the crates fit together.</p></div></a>
       <a class="doc" href="docs.html#components"><span class="di">🧩</span><div><h4>Components</h4><p>lib, cli, and guest init internals.</p></div></a>
+      <a class="doc" href="docs.html#security"><span class="di">🔒</span><div><h4>Security</h4><p>Privileges, isolation, and known limits.</p></div></a>
+      <a class="doc" href="docs.html#upgrading"><span class="di">⬆️</span><div><h4>Upgrading</h4><p>Coming from an older version.</p></div></a>
       <a class="doc" href="docs.html#testing"><span class="di">🧪</span><div><h4>Testing</h4><p>Unit and integration test suites.</p></div></a>
     </div>
   </div>
