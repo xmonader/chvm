@@ -14,7 +14,7 @@ use crate::oci::image_config::ImageConfig;
 use crate::oci::layer;
 use crate::oci::pull::{verify_layer_blob, PullResult};
 use crate::oci::registry::sanitize_digest;
-use crate::storage::image::try_inject_guest_bootstrap;
+use crate::storage::image::{guest_bootstrap_key, try_inject_guest_bootstrap};
 use crate::utils::{atomic_write, FileLock};
 
 /// Bump to rebuild prepared rootfs trees. v3: injection became strict, so v2
@@ -273,19 +273,29 @@ impl ImageCache {
         cached: &CachedImage,
         inject_mycelium: bool,
     ) -> Result<String> {
-        self.ensure_prepared_rootfs_with(cached, inject_mycelium, |rootfs| {
-            try_inject_guest_bootstrap(rootfs, inject_mycelium)
+        let current_key = || {
+            guest_bootstrap_key(inject_mycelium)
+                .map_err(|e| ChvmError::OciError(format!("failed to prepare rootfs: {e:#}")))
+        };
+        let key = current_key()?;
+        let variant = prepared_rootfs_variant(inject_mycelium, &key);
+        self.ensure_prepared_rootfs_with(cached, &variant, |rootfs| {
+            try_inject_guest_bootstrap(rootfs, inject_mycelium)?;
+            anyhow::ensure!(
+                current_key()? == key,
+                "chvm guest binaries changed meanwhile; try again"
+            );
+            Ok(())
         })
     }
 
     fn ensure_prepared_rootfs_with(
         &mut self,
         cached: &CachedImage,
-        inject_mycelium: bool,
+        variant: &str,
         inject: impl FnOnce(&Path) -> anyhow::Result<()>,
     ) -> Result<String> {
-        let variant = prepared_rootfs_variant(inject_mycelium);
-        if let Some(path) = existing_dir(cached.prepared_rootfs_paths.get(&variant)) {
+        if let Some(path) = existing_dir(cached.prepared_rootfs_paths.get(variant)) {
             return Ok(path);
         }
 
@@ -293,7 +303,7 @@ impl ImageCache {
         let rootfs = self.ensure_rootfs(cached)?;
         let digest_dir = self.image_dir(&digest)?;
         std::fs::create_dir_all(&digest_dir)?;
-        let prepared_dir = digest_dir.join(&variant);
+        let prepared_dir = digest_dir.join(variant);
         let _prepare_lock = FileLock::exclusive(&prepared_dir)?;
 
         // Only ever renamed into place, so if it exists it is complete.
@@ -306,7 +316,7 @@ impl ImageCache {
                 ChvmError::OciError(format!("failed to prepare rootfs {variant}: {e:#}"))
             })?;
         }
-        self.record_prepared_rootfs_path(&digest, &variant, &prepared_dir)?;
+        self.record_prepared_rootfs_path(&digest, variant, &prepared_dir)?;
 
         Ok(prepared_dir.to_string_lossy().to_string())
     }
@@ -391,9 +401,11 @@ fn stored_ref_for_image(img: &CachedImage, reference: &str) -> Option<String> {
     img.refs.iter().find(|r| *r == &normalized).cloned()
 }
 
-fn prepared_rootfs_variant(inject_mycelium: bool) -> String {
+/// `key` identifies the injected binaries, so that VMs get the ones of the
+/// installed chvm. Trees with older ones may be in use and stay.
+fn prepared_rootfs_variant(inject_mycelium: bool, key: &str) -> String {
     let flavor = if inject_mycelium { "mycelium" } else { "base" };
-    format!("prepared-rootfs-{flavor}-{PREPARED_ROOTFS_VERSION}")
+    format!("prepared-rootfs-{flavor}-{PREPARED_ROOTFS_VERSION}-{key}")
 }
 
 fn existing_dir(path: Option<&String>) -> Option<String> {
@@ -499,7 +511,7 @@ mod tests {
         cache.save_index().unwrap();
 
         let prepared = cache
-            .ensure_prepared_rootfs_with(&cached, false, |rootfs| {
+            .ensure_prepared_rootfs_with(&cached, "variant", |rootfs| {
                 Ok(std::fs::write(rootfs.join("chvm-init"), b"init")?)
             })
             .unwrap();
@@ -510,9 +522,16 @@ mod tests {
             .get(&cached.digest)
             .unwrap()
             .prepared_rootfs_paths
-            .get(&prepared_rootfs_variant(false))
+            .get("variant")
             .cloned();
         assert_eq!(reloaded.as_deref(), Some(prepared.as_str()));
+
+        // Other injected content, another tree; the first may be in use.
+        let other = cache
+            .ensure_prepared_rootfs_with(&cached, "other", |_| Ok(()))
+            .unwrap();
+        assert_ne!(other, prepared);
+        assert!(Path::new(&prepared).exists());
     }
 
     #[test]
@@ -525,11 +544,10 @@ mod tests {
         cache.save_index().unwrap();
 
         let err = cache
-            .ensure_prepared_rootfs_with(&cached, false, |_| anyhow::bail!("no chvm-init"))
+            .ensure_prepared_rootfs_with(&cached, "variant", |_| anyhow::bail!("no chvm-init"))
             .unwrap_err();
         assert!(err.to_string().contains("no chvm-init"));
-        let variant = prepared_rootfs_variant(false);
-        assert!(!temp.path().join(&digest).join(&variant).exists());
+        assert!(!temp.path().join(&digest).join("variant").exists());
         assert!(cache
             .get(&cached.digest)
             .unwrap()
