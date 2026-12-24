@@ -59,6 +59,7 @@ pub struct CreateOptions {
     pub cmd: Vec<String>,
     /// `user[:group]` to run the command as instead of the image's user.
     pub user: Option<String>,
+    pub stdio: StdioOptions,
     pub mounts: Vec<MountConfig>,
     pub kernel_path: Option<String>,
     pub detach: bool,
@@ -71,6 +72,15 @@ pub struct ExecOptions {
     pub cmd: Vec<String>,
     pub env: Vec<String>,
     pub working_dir: Option<String>,
+    pub stdio: StdioOptions,
+}
+
+/// The chvm that runs a VM in the foreground and is about to connect to it, see
+/// [`crate::vsock::proxy::provide_input`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Client {
+    /// Rows and columns of its terminal.
+    pub size: Option<(u16, u16)>,
 }
 
 /// VmManager orchestrates VM lifecycle operations.
@@ -372,6 +382,11 @@ impl VmManager {
 
     /// Start a created VM.
     pub async fn start(&mut self, id_or_name: &str) -> Result<()> {
+        self.start_for(id_or_name, None).await
+    }
+
+    /// Start a created VM, which is told of the client that will connect.
+    pub async fn start_for(&mut self, id_or_name: &str, client: Option<Client>) -> Result<()> {
         let vm_id = self.state_store.resolve(id_or_name)?.id.clone();
         // Hold the per-VM lock for the whole start so a concurrent start can't
         // double-launch the hypervisor; re-read status from disk under the lock.
@@ -390,7 +405,7 @@ impl VmManager {
         state.exit_code = None;
 
         let vm_dir = self.paths.vm_dir(&state.id);
-        if let Err(e) = self.launch(&mut state, &vm_dir).await {
+        if let Err(e) = self.launch(&mut state, &vm_dir, client).await {
             self.fail_start(&mut state, &vm_dir, &e).await;
             return Err(e);
         }
@@ -401,7 +416,12 @@ impl VmManager {
 
     /// Prepare storage and network, launch the hypervisor and persist the VM as
     /// running. On error the caller releases whatever `state` says was taken.
-    async fn launch(&mut self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
+    async fn launch(
+        &mut self,
+        state: &mut RuntimeState,
+        vm_dir: &Path,
+        client: Option<Client>,
+    ) -> Result<()> {
         check_volumes(&state.vm_config.mounts)?;
         self.release_leftovers(state).await?;
         let ch_bin =
@@ -415,6 +435,8 @@ impl VmManager {
         // Rebuild the runtime kernel cmdline from the pristine base so repeated
         // start/stop cycles don't accumulate stale/duplicate chvm.* parameters.
         strip_runtime_cmdline_params(&mut state.vm_config.kernel.cmdline);
+        let stdio = stdio_param(state.vm_config.init.stdio, client);
+        state.vm_config.kernel.cmdline.push_str(&stdio);
 
         // Prepare storage
         let storage_result = self.prepare_storage(state, vm_dir).await?;
@@ -629,32 +651,30 @@ impl VmManager {
 
     /// Execute a command in a running VM via vsock.
     pub async fn exec(&self, id_or_name: &str, opts: ExecOptions) -> Result<i32> {
-        let state = self.state_store.resolve(id_or_name)?;
-        if state.status != VmState::Running {
-            return Err(ChvmError::VmNotRunning);
-        }
-
-        let vsock_path = state
-            .vm_config
-            .vsock_socket_path()
-            .ok_or_else(|| ChvmError::VsockError("no state dir".into()))?;
-
+        let vsock_path = self.running_vsock(id_or_name)?;
         crate::vsock::proxy::exec_command(&vsock_path, &opts).await
     }
 
     /// Attach an interactive shell to a running VM via vsock.
     pub async fn attach(&self, id_or_name: &str) -> Result<i32> {
+        let vsock_path = self.running_vsock(id_or_name)?;
+        crate::vsock::proxy::interactive_shell(&vsock_path).await
+    }
+
+    fn running_vsock(&self, id_or_name: &str) -> Result<String> {
         let state = self.state_store.resolve(id_or_name)?;
         if state.status != VmState::Running {
             return Err(ChvmError::VmNotRunning);
         }
+        (state.vm_config.vsock_socket_path())
+            .ok_or_else(|| ChvmError::VsockError("no state dir".into()))
+    }
 
-        let vsock_path = state
-            .vm_config
-            .vsock_socket_path()
-            .ok_or_else(|| ChvmError::VsockError("no state dir".into()))?;
-
-        crate::vsock::proxy::interactive_session(&vsock_path).await
+    /// Whether the VM is running or being started, so that its log may grow.
+    /// Leaves it to others to record that it has ended.
+    pub fn is_active(&mut self, vm_id: &str) -> bool {
+        matches!(self.state_store.reload_vm(vm_id), Ok(Some(state))
+            if state.start_in_progress || (state.status == VmState::Running && vmm_alive(&state)))
     }
 
     /// Retrieve runtime counters (network, block, etc.) for a running VM.
@@ -906,6 +926,7 @@ impl VmManager {
             .kernel_path(kernel_path)
             .cmd(opts.cmd.clone())
             .env(opts.env.clone())
+            .stdio(opts.stdio)
             .port_forwards(opts.port_forwards.clone())
             .mounts(resolve_volumes(&opts.mounts)?)
             .mycelium_peers({
@@ -1127,6 +1148,7 @@ impl VmManager {
             ],
             env: vec![],
             working_dir: None,
+            stdio: StdioOptions::default(),
         };
 
         let process_alive = matches!(
@@ -1161,6 +1183,7 @@ impl VmManager {
             ],
             env: vec![],
             working_dir: None,
+            stdio: StdioOptions::default(),
         };
 
         if let Ok((0, output)) = crate::vsock::proxy::exec_capture(vsock_path, &ip_opts).await {
@@ -1174,6 +1197,7 @@ impl VmManager {
             cmd: vec!["cat".into(), "/proc/net/if_inet6".into()],
             env: vec![],
             working_dir: None,
+            stdio: StdioOptions::default(),
         };
 
         if let Ok((0, output)) = crate::vsock::proxy::exec_capture(vsock_path, &proc_opts).await {
@@ -1674,10 +1698,32 @@ fn network_params(ip: Option<&str>, gateway: Option<&str>, peers: &[String]) -> 
     .collect()
 }
 
+/// Kernel parameter for the workload's standard streams, with a space before it;
+/// empty if there is nothing special about them.
+fn stdio_param(stdio: StdioOptions, client: Option<Client>) -> String {
+    let size = client.and_then(|client| client.size);
+    let words: Vec<String> = [
+        stdio.stdin.then(|| "stdin".into()),
+        stdio.tty.then(|| "tty".into()),
+        (stdio.stdin && client.is_some()).then(|| "client".into()),
+        size.filter(|_| stdio.tty)
+            .map(|(rows, cols)| format!("{rows}x{cols}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    format!(" chvm.io={}", words.join(","))
+}
+
 /// The kernel command line `config` will about have once started, for refusing
 /// at creation what could never start.
 fn expected_cmdline(config: &VmConfig) -> String {
     let mut cmdline = config.kernel.cmdline.clone();
+    let size = Some((u16::MAX, u16::MAX));
+    cmdline.push_str(&stdio_param(config.init.stdio, Some(Client { size })));
     let mode = config.network.mode;
     if mode != NetworkMode::None {
         let peers = Some(config.network.mycelium_peers.as_slice())
@@ -1734,7 +1780,8 @@ fn validate_user(user: &str) -> Result<()> {
 /// repeated start/stop cycles rebuild them fresh instead of accumulating stale,
 /// duplicated entries (e.g. an old `chvm.ip=` that now belongs to another VM).
 fn strip_runtime_cmdline_params(cmdline: &mut String) {
-    const RUNTIME_PREFIXES: [&str; 5] = [
+    const RUNTIME_PREFIXES: [&str; 6] = [
+        "chvm.io=",
         "chvm.ip=",
         "chvm.gw=",
         "chvm.dns=",
@@ -1811,10 +1858,26 @@ mod tests {
     use crate::paths::Paths;
 
     #[test]
+    fn stdio_is_described_to_the_guest() {
+        let stdio = |stdin, tty| StdioOptions { stdin, tty };
+        let size = Some((24, 80));
+        let client = Some(Client { size });
+        for (stdio, client, expected) in [
+            (stdio(false, false), client, ""),
+            (stdio(true, false), client, " chvm.io=stdin,client"),
+            (stdio(true, true), client, " chvm.io=stdin,tty,client,24x80"),
+            (stdio(true, true), None, " chvm.io=stdin,tty"),
+            (stdio(false, true), Some(Client::default()), " chvm.io=tty"),
+        ] {
+            assert_eq!(stdio_param(stdio, client), expected);
+        }
+    }
+
+    #[test]
     fn strip_runtime_cmdline_params_removes_injected_and_is_idempotent() {
         let base = "console=ttyS0 root=/dev/vda rw chvm.cmd=abc";
         let mut cmdline = format!(
-            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts_b64=bW91bnQwPS9kYXRh chvm.mycelium_peer=tcp://x"
+            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts_b64=bW91bnQwPS9kYXRh chvm.mycelium_peer=tcp://x chvm.io=tty"
         );
         strip_runtime_cmdline_params(&mut cmdline);
         assert_eq!(cmdline, base);
@@ -1863,6 +1926,7 @@ mod tests {
                     env: vec![],
                     working_dir: None,
                     user: None,
+                    stdio: StdioOptions::default(),
                 },
                 mounts: vec![],
                 log_path: None,
@@ -2054,6 +2118,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            stdio: StdioOptions::default(),
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2118,6 +2183,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            stdio: StdioOptions::default(),
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2166,6 +2232,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            stdio: StdioOptions::default(),
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2705,6 +2772,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            stdio: StdioOptions::default(),
             mounts: vec![],
             kernel_path: Some(kernel.to_string_lossy().into()),
             detach: false,

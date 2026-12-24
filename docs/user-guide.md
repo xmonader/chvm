@@ -114,6 +114,9 @@ All options of chvm must come **before** the image. Everything after the image i
 | `-v, --volume <HOST:GUEST[:ro]>`     |                | Volume mount (repeatable)                            |
 | `--kernel <PATH>`                    |                | Custom kernel path                                   |
 | `-d, --detach`                       | false          | Run in background                                    |
+| `-i, --interactive`                  | false          | Pass stdin to the command                            |
+| `-t, --tty`                          | false          | Run the command in a terminal                        |
+| `--show-boot`                        | false          | Also print the messages of the guest's kernel and init, on stderr; not with `-d` |
 | `--rm`                               | false          | Remove VM when it exits                              |
 | `--rootfs <DIR>`                     |                | Use local rootfs directory; `<IMAGE>` is still required, but ignored |
 | `--mycelium-peers <ADDR>`            | from config    | Mycelium peer addresses (repeatable), only with `--network mycelium` |
@@ -123,6 +126,12 @@ Defaults for `--cpus`, `--memory`, `--storage`, `--disk-size`, `--storage-quota`
 ```bash
 # Foreground (blocks until exit)
 chvm run --rm alpine:latest echo "hello world"
+
+# Interactive shell
+chvm run --rm -it alpine:latest sh
+
+# In a pipe
+tar c src | chvm run --rm -i alpine:latest sh -c 'tar x && ls -R' > listing
 
 # Detached
 chvm run -d --name myvm alpine:latest sleep 3600
@@ -138,7 +147,23 @@ chvm run -d \
   alpine:latest /app/server
 ```
 
-In the foreground, `chvm run` prints the VM ID and then the output of the VM. The first `Ctrl+C` (or SIGTERM) stops the VM gracefully, a second one forces it.
+#### Input and Output
+
+In the foreground, `chvm run` writes exactly what the command writes, stdout to stdout and stderr to stderr. Messages of chvm go to stderr. The messages of the guest's kernel and init are shown, on stderr, with `--show-boot` or if the VM or guest init fails.
+
+| Options | stdin of the command | stdout and stderr | `Ctrl+C` |
+| ------- | -------------------- | ----------------- | -------- |
+| none    | Empty                | Separate          | Stops the VM gracefully, the second one forces it |
+| `-i`    | stdin of chvm, up to its end | Separate  | As above |
+| `-it`   | Your terminal        | One terminal      | Goes to the command |
+
+- `-t` needs a terminal on stdin, unless you also use `-d`. For piped input use `-i` alone.
+- With `-it`, `Ctrl+P, Ctrl+Q` leaves the VM running in the background, and so does closing the terminal. You cannot connect to the command again, but `chvm exec -it` opens a shell and `chvm logs` shows its output.
+- Without `-i`, a shell has nothing to read and ends at once. `chvm run -d alpine:latest` therefore stops right away; `-dit` keeps its shell running.
+- Without `-t`, output goes to a pipe. Many programs then write it in blocks, so it appears late; Python for example needs `-u` or `PYTHONUNBUFFERED=1`.
+- If the reader of the output goes away, as in `chvm run alpine:latest yes | head -1`, the VM is stopped and the exit code is 141.
+- If chvm itself is killed, the VM keeps running, and its output is in the logs. With `-i` its input ends.
+- SIGTERM to chvm stops the VM like `Ctrl+C`.
 
 #### Exit Codes
 
@@ -152,7 +177,7 @@ A foreground `chvm run` exits with the code of the guest's command. Other codes:
 | 128+n | The command was killed by signal n |
 | 137  | The VM was killed before the command reported a code |
 
-A VM that fails to start is removed, with or without `--rm`, and the end of its logs is printed.
+A VM that fails to start is removed, with or without `--rm`, and the end of its logs is printed. If the command cannot be started, the reason is on stderr.
 
 ---
 
@@ -164,7 +189,7 @@ Create a VM without starting it.
 chvm create [OPTIONS] <IMAGE> [CMD...]
 ```
 
-Takes the same options as `chvm run` except `-d` and `--rm`. The VM is created in `Created` state and can be started later with `chvm start`.
+Takes the same options as `chvm run` except `-d`, `--rm` and `--show-boot`. The VM is created in `Created` state and can be started later with `chvm start`.
 
 ```bash
 chvm create --name worker alpine:latest /usr/bin/worker
@@ -232,6 +257,8 @@ chvm exec [OPTIONS] <CONTAINER> <CMD...>
 | ----------------------- | ------------------------------------- |
 | `-e, --env <KEY=VALUE>` | Set environment variable (repeatable) |
 | `-w, --workdir <DIR>`   | Set working directory                 |
+| `-i, --interactive`     | Pass stdin to the command             |
+| `-t, --tty`             | Run the command in a terminal         |
 
 ```bash
 chvm exec myvm echo hello
@@ -239,11 +266,13 @@ chvm exec myvm ls -la /
 chvm exec myvm ping -c 4 8.8.8.8
 chvm exec -e DB=prod myvm env
 chvm exec -w /tmp myvm pwd
+chvm exec -it myvm sh
+chvm exec -i myvm sh -c 'cat > /tmp/file' < file
 ```
 
-Options like `-e` and `-w` must come before the container name. Everything after the container name is the command. A `--` separator before the command is optional.
+Options like `-e` and `-i` must come before the container name. Everything after the container name is the command. A `--` separator before the command is optional.
 
-The command runs as root, whatever `--user` the VM has, and without stdin; use `chvm attach` for interactive work. `chvm exec` returns the command's exit code, 126 if it cannot be executed or 127 if it is not found. If you interrupt it, the command in the guest is ended too.
+The command runs as root, whatever `--user` the VM has. Without `-i` its stdin is empty. `-t` needs a terminal on stdin; every key then goes to the command, so end a shell with `exit`. `chvm exec` returns the command's exit code, 126 if it cannot be executed or 127 if it is not found. If you interrupt it, the command in the guest is ended too.
 
 Right after a start, `exec` and `attach` wait up to 15 seconds for the guest to be ready.
 
@@ -257,13 +286,12 @@ Attach an interactive shell to a running VM.
 chvm attach <CONTAINER>
 ```
 
-Opens a PTY-based shell session. The shell is determined by what's available in the guest (`bash`, `ash`, or `sh`). Detach with `Ctrl+P, Ctrl+Q` (leaves the VM running), or type `exit` to end the shell.
+Like `chvm exec -it`, but takes the first shell the guest has of `bash`, `ash` and `sh`, and `Ctrl+P, Ctrl+Q` ends the session. It is a new shell, not a connection to the command of the VM. It returns the exit code of the shell, and needs a terminal on stdin.
 
 ```bash
 chvm attach myvm
 # You're now inside the VM
-# Ctrl+P, Ctrl+Q to detach (VM keeps running)
-# Type 'exit' to end the shell
+# Ctrl+P, Ctrl+Q or 'exit' to leave (VM keeps running)
 ```
 
 ---
@@ -287,7 +315,7 @@ chvm console myvm
 # Ctrl-Q to detach
 ```
 
-Use this as the first diagnostic step when a VM won't boot, when `chvm attach` can't connect, or when `chvm logs` stops early — everything the kernel printed before init died is visible here. Normal `chvm logs` output is unaffected: guest init stdio still goes to `console.log` via the virtio console (hvc0).
+Use this as the first diagnostic step when a VM won't boot, when `chvm attach` can't connect, or when `chvm logs --boot` stops early — everything the kernel printed before init died is visible here.
 
 ---
 
@@ -318,17 +346,22 @@ chvm ls -a             # Alias with --all
 
 ### chvm logs
 
-Show VM console output.
+Show the output of a VM's command.
 
 ```
-chvm logs [-f] <CONTAINER>
+chvm logs [-f] [--boot] <CONTAINER>
 ```
 
 | Option         | Description       |
 | -------------- | ----------------- |
-| `-f, --follow` | Follow log output |
+| `-f, --follow` | Print new output until the VM stops |
+| `--boot`       | Show the messages of the guest's kernel and init instead |
 
-Shows what the VM printed since its last start: output of the guest's kernel, init and command. The log of the run before that is kept as `console.log.1` in the VM's directory.
+Shows the output since the last start of the VM, stdout on stdout and stderr on stderr. To see only errors, use `chvm logs myvm 2>&1 >/dev/null`. A command with a terminal (`-t`) has only stdout. The output of `chvm exec` and `chvm attach` is not logged.
+
+`-f` ends when the VM stops or is removed; it does not go on with the next start.
+
+Both kinds of output are in `console.log` in the VM's directory, which grows as long as the VM runs. The log of the run before is kept as `console.log.1`. The file marks what the command wrote with control characters, so read it with `chvm logs`.
 
 ---
 
@@ -845,7 +878,7 @@ sudo cat /var/lib/chvm/vms/<vm-id>/cloud-hypervisor.stderr.log
 
 ### exec/attach times out
 
-Both wait up to 15 seconds for the guest to boot, so there is no need to sleep after `chvm run -d`. If they still time out, look at `chvm logs` and connect with `chvm console`.
+Both wait up to 15 seconds for the guest to boot, so there is no need to sleep after `chvm run -d`. If they still time out, look at `chvm logs --boot` and connect with `chvm console`.
 
 ### Network connectivity issues
 

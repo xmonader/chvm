@@ -116,7 +116,7 @@ Run a simple foreground command:
 sudo chvm run --rm alpine:latest echo "Hello from a microVM!"
 ```
 
-The `--rm` flag removes the VM after it exits. After the ID of the VM and possibly some boot messages, you should see:
+The `--rm` flag removes the VM after it exits. You should see:
 
 ```
 Hello from a microVM!
@@ -203,10 +203,11 @@ sudo chvm inspect tutorial-vm
 
 This outputs the full VM state as JSON, including configuration, network state, storage state, and timestamps.
 
-View console logs:
+View the output of its command, here none, and the messages of the guest's kernel and init:
 
 ```bash
 sudo chvm logs tutorial-vm
+sudo chvm logs --boot tutorial-vm
 ```
 
 ## Step 10: Stop and Clean Up

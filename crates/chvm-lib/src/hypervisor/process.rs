@@ -335,7 +335,9 @@ pub fn find_ch_binary() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::state::{InitConfig, KernelConfig, MountConfig, NetworkConfig, RootfsConfig};
+    use crate::vm::state::{
+        InitConfig, KernelConfig, MountConfig, NetworkConfig, RootfsConfig, StdioOptions,
+    };
 
     fn sample_vm_config(rootfs_type: RootfsType, mounts: Vec<MountConfig>) -> VmConfig {
         VmConfig {
@@ -371,6 +373,7 @@ mod tests {
                 env: vec![],
                 working_dir: Some("/".into()),
                 user: None,
+                stdio: StdioOptions::default(),
             },
             mounts,
             log_path: None,

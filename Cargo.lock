@@ -208,6 +208,7 @@ dependencies = [
  "chvm-lib",
  "clap",
  "clap_complete",
+ "libc",
  "rpassword",
  "serde",
  "serde_json",

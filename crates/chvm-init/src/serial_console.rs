@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn ctrl_c_interrupts_a_command_in_the_rescue_shell() {
         crate::process::tests::start_reaper();
-        let (mut master, slave) = crate::shell_handler::open_pty().unwrap();
+        let (mut master, slave) = crate::pty::open().unwrap();
         let shell = spawn_shell(slave).unwrap();
         let start = Instant::now();
         master

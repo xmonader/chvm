@@ -17,6 +17,7 @@ pub struct VmBuilder {
     cmd: Vec<String>,
     env: Vec<String>,
     user: Option<String>,
+    stdio: StdioOptions,
     port_forwards: Vec<PortForward>,
     mounts: Vec<MountConfig>,
     mycelium_peers: Vec<String>,
@@ -43,6 +44,7 @@ impl VmBuilder {
             cmd: Vec::new(),
             env: Vec::new(),
             user: None,
+            stdio: StdioOptions::default(),
             port_forwards: Vec::new(),
             mounts: Vec::new(),
             mycelium_peers: Vec::new(),
@@ -107,6 +109,11 @@ impl VmBuilder {
     /// Run the command as `user[:group]` instead of the image's user.
     pub fn user(mut self, user: String) -> Self {
         self.user = Some(user);
+        self
+    }
+
+    pub fn stdio(mut self, stdio: StdioOptions) -> Self {
+        self.stdio = stdio;
         self
     }
 
@@ -269,6 +276,7 @@ impl VmBuilder {
                 env,
                 working_dir: Some(working_dir),
                 user,
+                stdio: self.stdio,
             },
             mounts: self.mounts,
             log_path: Some(self.log_path),

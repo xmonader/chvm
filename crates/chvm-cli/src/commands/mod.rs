@@ -26,7 +26,7 @@ pub mod version;
 use crate::cli::VmArgs;
 use chvm_lib::oci::{registry_from_image_ref, resolve_credentials};
 use chvm_lib::vm::manager::CreateOptions;
-use chvm_lib::vm::state::{MountConfig, PortForward};
+use chvm_lib::vm::state::{MountConfig, PortForward, StdioOptions};
 use chvm_lib::vm::VmManager;
 
 /// Truncate a string to max length, adding "..." if truncated.
@@ -46,6 +46,16 @@ pub fn truncate(s: &str, max: usize) -> String {
         .map(|(i, _)| i)
         .unwrap_or(s.len());
     format!("{}...", &s[..end])
+}
+
+/// Fail if stdin is not a terminal, which `what` needs.
+pub fn require_terminal(what: &str) -> anyhow::Result<()> {
+    if chvm_lib::terminal::on_stdin() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{what} needs a terminal, but stdin is not one; use -i without -t for piped input"
+    )
 }
 
 /// Announce a download before `run` or `create`, which else seem to hang.
@@ -96,6 +106,10 @@ pub fn build_create_options(
         env: args.env.clone(),
         cmd: args.cmd.clone(),
         user: args.user.clone(),
+        stdio: StdioOptions {
+            stdin: args.interactive,
+            tty: args.tty,
+        },
         mounts,
         kernel_path: args.kernel.clone(),
         detach,

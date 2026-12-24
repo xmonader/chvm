@@ -74,5 +74,7 @@ fn show_logs(published: &Published, args: &LogsArgs) -> anyhow::Result<()> {
             }
         );
     }
-    logs::show(ConsoleLog::new(path), args.follow)
+    logs::show(ConsoleLog::new(path), args, || {
+        (published.vm(&vm.id)).is_ok_and(|vm| vm.status == VmState::Running)
+    })
 }

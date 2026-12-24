@@ -173,8 +173,7 @@ assert_contains() {
     fi
 }
 
-# assert_line DESC EXPECTED TEXT: one whole line of TEXT equals EXPECTED, so an
-# echo of the command line in the boot log does not count.
+# assert_line DESC EXPECTED TEXT: one whole line of TEXT equals EXPECTED.
 assert_line() {
     local text
     text=$(clean_output <<< "$3")

@@ -1,5 +1,7 @@
 use crate::cli::ExecArgs;
+use crate::commands::require_terminal;
 use chvm_lib::vm::manager::ExecOptions;
+use chvm_lib::vm::state::StdioOptions;
 use chvm_lib::vm::VmManager;
 
 pub async fn execute(manager: &VmManager, args: &ExecArgs) -> anyhow::Result<()> {
@@ -14,10 +16,18 @@ pub async fn execute(manager: &VmManager, args: &ExecArgs) -> anyhow::Result<()>
         anyhow::bail!("no command specified");
     }
 
+    if args.tty {
+        require_terminal("-t")?;
+    }
+
     let opts = ExecOptions {
         cmd,
         env: args.env.clone(),
         working_dir: args.workdir.clone(),
+        stdio: StdioOptions {
+            stdin: args.interactive,
+            tty: args.tty,
+        },
     };
 
     let exit_code = manager.exec(&args.container, opts).await?;

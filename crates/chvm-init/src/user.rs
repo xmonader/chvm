@@ -108,15 +108,12 @@ impl User {
         }
     }
 
-    /// Give the user the console that serves as stdio. Images commonly log by
-    /// opening /dev/stdout, which checks the permissions of the console.
-    pub fn own_stdio(&self) {
-        for fd in 0..=2 as RawFd {
-            // -1: leave the group unchanged
-            if unsafe { libc::fchown(fd, self.uid, u32::MAX) } != 0 {
-                let e = std::io::Error::last_os_error();
-                eprintln!("[init] Warning: cannot hand over stdio: {e}");
-            }
+    /// Make the user the owner of what is behind an open file.
+    pub fn own(&self, fd: RawFd) {
+        // -1: leave the group unchanged
+        if unsafe { libc::fchown(fd, self.uid, u32::MAX) } != 0 {
+            let e = std::io::Error::last_os_error();
+            eprintln!("[init] Warning: cannot hand over stdio: {e}");
         }
     }
 }

@@ -4,11 +4,10 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const VSOCK_PORT_EXEC: u32 = 1024;
-const VSOCK_PORT_SHELL: u32 = 1025;
 const VSOCK_CID_ANY: u32 = 0xFFFFFFFF;
 
 /// Cap on concurrent handler threads so a connection flood can't exhaust guest
-/// memory by spawning unbounded threads. Shared across the exec/shell servers.
+/// memory by spawning unbounded threads.
 const MAX_ACTIVE_HANDLERS: usize = 64;
 /// Extra handlers that may only turn the client away with an error, or accept
 /// a shutdown request.
@@ -40,26 +39,23 @@ impl Drop for Slot {
     }
 }
 
-/// A connection handler; the flag says the server is over its session limit.
-type Handler = fn(OwnedFd, bool);
-
-/// Whether a connection comes from the host. The servers hand out root, and
-/// with vsock loopback any process in the guest can connect to them too.
+/// Whether a connection comes from the host. The server hands out root, and
+/// with vsock loopback any process in the guest can connect to it too.
 fn is_host(peer: &libc::sockaddr_vm) -> bool {
     peer.svm_family == libc::AF_VSOCK as libc::sa_family_t && peer.svm_cid == libc::VMADDR_CID_HOST
 }
 
-/// Run a vsock server on the given port, dispatching connections to handler.
-fn run_server(port: u32, name: &str, handler: Handler) {
-    let fd = match create_vsock_listener(port) {
+/// Serve sessions, each on a thread of its own.
+pub fn run_exec_server() {
+    let fd = match create_vsock_listener(VSOCK_PORT_EXEC) {
         Ok(fd) => fd,
         Err(e) => {
-            eprintln!("[init] Warning: Failed to create {name} vsock: {e}");
+            eprintln!("[init] Warning: Failed to create the vsock server: {e}");
             return;
         }
     };
 
-    println!("[init] {name} server listening on vsock port {port}");
+    println!("[init] Listening on vsock port {VSOCK_PORT_EXEC}");
 
     loop {
         let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
@@ -80,38 +76,23 @@ fn run_server(port: u32, name: &str, handler: Handler) {
         }
         let conn = unsafe { OwnedFd::from_raw_fd(conn_fd) };
         if !is_host(&peer) {
-            eprintln!(
-                "[init] {name}: rejected connection from CID {}",
-                peer.svm_cid
-            );
+            eprintln!("[init] Rejected connection from CID {}", peer.svm_cid);
             continue;
         }
         let Some(slot) = Slot::claim() else {
-            eprintln!("[init] {name}: handler limit reached, dropping connection");
+            eprintln!("[init] Session limit reached, dropping connection");
             continue;
         };
         // On failure the closure is dropped, closing the connection and
         // releasing the slot.
         let started = std::thread::Builder::new().spawn(move || {
-            handler(conn, slot.overloaded);
+            crate::exec_handler::handle_connection(conn, slot.overloaded);
             drop(slot);
         });
         if let Err(e) = started {
-            eprintln!("[init] {name}: cannot start a handler: {e}");
+            eprintln!("[init] Cannot start a session: {e}");
         }
     }
-}
-
-pub fn run_exec_server() {
-    run_server(VSOCK_PORT_EXEC, "Exec", crate::exec_handler::handle_exec);
-}
-
-pub fn run_shell_server() {
-    run_server(
-        VSOCK_PORT_SHELL,
-        "Shell",
-        crate::shell_handler::handle_shell,
-    );
 }
 
 fn create_vsock_listener(port: u32) -> Result<i32, String> {
