@@ -42,7 +42,7 @@ Members can read `public/`, where root keeps a copy of what they may know. They 
 
 ## Process sandboxing
 
-- **cloud-hypervisor** runs with its seccomp filter enabled (its default; chvm does not turn it off). The VMM's syscall surface is restricted to what it needs; violations kill the offending thread.
+- **cloud-hypervisor** runs as root, without a jail of its own, and with its seccomp filter enabled (its default; chvm does not turn it off). The VMM's syscall surface is restricted to what it needs; violations kill the offending thread.
 - **virtiofsd** runs as root with its own default sandbox and seccomp filter; chvm passes no options that weaken them. Each instance shares one directory: the VM's root filesystem or one volume.
 - **Guest init** (`chvm-init`) is a statically linked musl binary running as PID 1 inside the guest; it holds no host privileges (the hypervisor grants it only the devices the VM was configured with). Its vsock server gives root in the guest, and accepts connections only from the host (vsock CID 2), not from processes in the guest. The command of the VM runs as the user of the image or `--user`, `chvm exec` and `chvm attach` run as root.
 - **Helper binaries** that are put into guests are never taken from the current directory. As root, chvm refuses files that others can write to, or that do not belong to root. Only next to a chvm that runs from a cargo target directory, or where a `CHVM_*_BIN` variable names one, may a file belong to the user calling `sudo`/`doas`.
