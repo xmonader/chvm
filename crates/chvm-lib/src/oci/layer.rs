@@ -151,8 +151,7 @@ impl Layer<'_> {
 
         if kind.is_hard_link() {
             let target = entry.link_name()?.context("hard link without target")?;
-            let target = sanitize_archive_path(target.strip_prefix("/").unwrap_or(&target))
-                .context("unsafe hard link target")?;
+            let target = sanitize_archive_path(&target).context("unsafe hard link target")?;
             let source = self
                 .root
                 .locate_existing(&target)?
@@ -235,13 +234,15 @@ impl Layer<'_> {
     }
 }
 
+/// Path of an entry relative to the rootfs. As in Docker, an absolute path
+/// starts at the root of the image; some image builders write such paths.
 fn sanitize_archive_path(path: &Path) -> Option<PathBuf> {
     let mut sanitized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::Normal(part) => sanitized.push(part),
-            Component::CurDir => {}
-            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
+            Component::CurDir | Component::RootDir => {}
+            Component::Prefix(_) | Component::ParentDir => return None,
         }
     }
     Some(sanitized)
@@ -259,8 +260,12 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_archive_path_rejects_absolute_paths() {
-        assert!(sanitize_archive_path(Path::new("/etc/passwd")).is_none());
+    fn sanitize_archive_path_puts_absolute_paths_below_the_root() {
+        assert_eq!(
+            sanitize_archive_path(Path::new("//etc/passwd")),
+            Some(PathBuf::from("etc/passwd"))
+        );
+        assert!(sanitize_archive_path(Path::new("/../etc/passwd")).is_none());
     }
 
     #[test]
@@ -406,8 +411,26 @@ mod tests {
     }
 
     #[test]
-    fn traversal_and_absolute_paths_fail() {
-        for path in ["../evil", "a/../../evil", "/evil"] {
+    fn absolute_paths_start_at_the_root_of_the_image() {
+        let f = Fixture::new();
+        let secret = f.outside.join("secret").to_str().unwrap().to_string();
+        f.extract(vec![
+            Tar::new().file("/app/a", "x").file("/app/b", "x").bytes(),
+            Tar::new()
+                .file("/app/.wh.a", "")
+                .hard_link("/c", "/app/b")
+                .file(&secret, "guest")
+                .bytes(),
+        ])
+        .unwrap();
+        assert!(!f.exists("app/a"));
+        assert_eq!(f.read("c"), "x");
+        assert_eq!(f.read(secret.trim_start_matches('/')), "guest");
+    }
+
+    #[test]
+    fn traversal_fails() {
+        for path in ["../evil", "a/../../evil", "/../evil"] {
             let f = Fixture::new();
             assert!(f.extract(vec![Tar::new().file(path, "x").bytes()]).is_err());
             assert!(!f.tmp.path().join("image/evil").exists());
