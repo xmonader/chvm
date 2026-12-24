@@ -33,7 +33,7 @@ use crate::paths::{create_private_dir, set_dir_access, Paths};
 use crate::permissions::{access_group, read_denied, set_access};
 use crate::vm::manager::exit_outcome;
 use crate::vm::state::{
-    MountConfig, NetworkMode, NetworkState, PortForward, RootfsType, RuntimeState,
+    LanConfig, MountConfig, NetworkMode, NetworkState, PortForward, RootfsType, RuntimeState,
     TransitionRecord, VmState,
 };
 use crate::vm::StateStore;
@@ -100,6 +100,8 @@ pub struct RootfsSummary {
 pub struct NetworkSummary {
     pub mode: NetworkMode,
     pub port_forwards: Vec<PortForward>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<LanConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +143,7 @@ impl From<&RuntimeState> for VmSummary {
                 network: NetworkSummary {
                     mode: config.network.mode,
                     port_forwards: config.network.port_forwards.clone(),
+                    lan: config.network.lan.clone(),
                 },
                 init: InitSummary {
                     program: program.to_string(),

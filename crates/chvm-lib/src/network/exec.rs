@@ -20,6 +20,7 @@ pub enum Removal {
 fn resolve(program: Program) -> Option<&'static str> {
     let candidates: &[&'static str] = match program {
         Program::Iptables => &["iptables"],
+        Program::Ip6tables => &["ip6tables"],
         Program::Ebtables => &["ebtables", "ebtables-nft"],
     };
     candidates.iter().copied().find(|c| which::which(c).is_ok())
@@ -153,6 +154,19 @@ pub fn list_rules() -> anyhow::Result<Vec<ListedRule>> {
         let listing = output("iptables", &args)
             .map_err(|e| anyhow::anyhow!("failed to list iptables {table} rules: {e}"))?;
         rules.extend(ListedRule::parse_iptables(table, &listing));
+    }
+    // Only LAN VMs have rules there; a host without IPv6 has none to list.
+    if resolve(Program::Ip6tables).is_some() {
+        let mut args = Program::Ip6tables.lock_args().to_vec();
+        args.extend(["-t", "filter", "-S"]);
+        match output("ip6tables", &args) {
+            Ok(listing) => rules.extend(ListedRule::parse_xtables(
+                Program::Ip6tables,
+                "filter",
+                &listing,
+            )),
+            Err(e) => warn!(error = %e, "Failed to list ip6tables rules"),
+        }
     }
     if let Some(ebtables) = resolve(Program::Ebtables) {
         let mut args = Program::Ebtables.lock_args().to_vec();

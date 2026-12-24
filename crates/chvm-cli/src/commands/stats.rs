@@ -18,6 +18,9 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 pub async fn execute(manager: &mut VmManager, args: &StatsArgs) -> anyhow::Result<()> {
+    if let Err(e) = manager.refresh_lan_address(&args.container).await {
+        eprintln!("Warning: failed to ask the VM for its address: {e}");
+    }
     let (state, usage, counters) = manager.stats(&args.container).await?;
 
     let short_id = &state.vm_config.id[..12.min(state.vm_config.id.len())];

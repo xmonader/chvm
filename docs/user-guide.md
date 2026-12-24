@@ -107,7 +107,10 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--storage <TYPE>`                   | virtiofs       | Storage backend: `block` or `virtiofs`               |
 | `--disk-size <SIZE>`                 |                | Root disk size, `block` only (`2G`, `1536M`)         |
 | `--storage-quota <SIZE>`             |                | Limit on what the guest can write to its root filesystem, `virtiofs` only |
-| `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, or `none`           |
+| `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, `lan`, or `none`    |
+| `--bridge <NAME>`                    | from config    | Bridge of the host to join, only with `--network lan` |
+| `--ip <ADDRESS/PREFIX>`              | from DHCP      | Static address, only with `--network lan`            |
+| `--gateway <ADDRESS>`                |                | Default gateway of `--ip`                            |
 | `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable); not without a network |
 | `-e, --env <NAME[=VALUE]>`           |                | Environment variable (repeatable), see [below](#environment-of-the-command) |
 | `--env-file <FILE>`                  |                | File of environment variables (repeatable), see [below](#environment-of-the-command) |
@@ -380,7 +383,7 @@ Aliases: `chvm ps`, `chvm ls`
 | `-a, --all`   | Show all VMs (default: running only) |
 | `-q, --quiet` | Print only the IDs                   |
 
-A VM that ended by itself or was stopped is `stopped`, followed by the exit code of its command, if it reported one: `stopped (3)`. A VM that crashed or could not start is `failed`. `PORTS` shows the published ports of running VMs, as `HOST->GUEST/PROTOCOL`.
+A VM that ended by itself or was stopped is `stopped`, followed by the exit code of its command, if it reported one: `stopped (3)`. A VM that crashed or could not start is `failed`. `PORTS` shows the published ports of running VMs, as `HOST->GUEST/PROTOCOL`, and for a VM in [LAN mode](#lan-networking) its address.
 
 ```bash
 chvm list              # Running VMs only
@@ -642,7 +645,7 @@ VMs cannot connect to each other directly, and ports that are not published are 
 
 Starting fails if the host already has a route that overlaps `192.168.200.0/24`.
 
-If no static IP is passed via the kernel cmdline, the guest init falls back to DHCP.
+If no static IP is passed via the kernel cmdline, the guest init falls back to a DHCP client of the image. (LAN mode uses its own.)
 
 ### Port Forwarding
 
@@ -729,6 +732,66 @@ MYC2_IP=$(chvm inspect myc2 --check-mycelium-health | jq -r '.network_state.myce
 # Ping from myc1 to myc2
 chvm exec myc1 ping -6 -c 4 "$MYC2_IP"
 ```
+
+### LAN Networking
+
+With `--network lan` a VM is a machine of its own on a network of your host: it gets an address there, and every machine on that network reaches all its ports. Nothing is translated or forwarded.
+
+```bash
+chvm run -d --name web --network lan --bridge br0 alpine:latest sleep 3600
+chvm list                      # PORTS shows the address of the VM
+chvm run -d --name db --network lan --bridge br0 \
+  --ip 192.168.1.50/24 --gateway 192.168.1.1 alpine:latest sleep 3600
+```
+
+`lan_bridge` in [config.json](#configjson) saves the `--bridge`; with `default_network_mode` set to `lan` as well, plain `chvm run` puts VMs on the LAN. These settings are fixed when the VM is created.
+
+#### The bridge is yours
+
+chvm needs a Linux bridge that already exists and is up. It never creates, configures or deletes it, its addresses or routes; it only adds and removes its own TAP device. `chvm0`, the bridge of TAP mode, is refused.
+
+To put VMs on your wired network, the Ethernet interface has to be a port of the bridge, and the host's address has to move to the bridge. Set this up with the tool that manages your network, and keep another way into a remote machine while you do. With netplan, for example:
+
+```yaml
+network:
+  version: 2
+  ethernets:
+    eno1: {}
+  bridges:
+    br0:
+      interfaces: [eno1]
+      dhcp4: true
+      macaddress: "aa:bb:cc:dd:ee:ff"   # that of eno1, to keep the host's address
+      parameters:
+        stp: false
+```
+
+- A Wi-Fi interface cannot be bridged like this: an access point only accepts frames from the MAC address that signed on.
+- Many hosting providers and hypervisors drop frames with MAC addresses they do not know. There a VM gets no answer unless they are allowed.
+- With spanning tree on, a new port passes nothing for a while (30 seconds by default), and the VM gets its address only after that.
+
+#### Addresses
+
+- **DHCP** (default): chvm's guest init has a DHCP client of its own, so the image needs none. It renews the lease as long as the VM runs, sends the VM's name as host name, and uses the DNS servers and search domain of the lease (those of the host if it has none). Booting waits up to 10 seconds for a lease before the command starts; the client keeps trying after that. The client asks the server to answer by broadcast, and a server that ignores this is not heard.
+- **Static**: `--ip 192.168.1.50/24`, with `--gateway` for a default route. DNS servers are those of the host, as in TAP mode. Nothing checks that the address is free.
+
+`chvm inspect` and `chvm list` ask a running DHCP VM for its address over vsock and record it in `network_state.ip_address`; the `chvm` group sees the last one recorded.
+
+The MAC address is random, locally administered (`02:...`), and stays with the VM, so a DHCP server gives it the same address again. See `network_state.mac_address` to make a reservation for it.
+
+IPv6 is left to the network: the guest configures itself from router advertisements of your routers, as any Linux machine does.
+
+#### Docker and other firewalls
+
+With `net.bridge.bridge-nf-call-iptables=1`, which Docker sets, frames that a bridge forwards pass the host's `FORWARD` chain, and Docker's policy there drops them. chvm then adds rules that accept the frames of the VM's own TAP device, and removes them with the VM. They come first, so rules of yours in `FORWARD` do not filter this VM's traffic. If you start Docker, or reload a firewall, while a LAN VM runs and it loses its network, stop and start the VM.
+
+#### What differs from TAP mode
+
+- `-p` is refused: every port of the VM is reachable at its address.
+- VMs on the bridge reach each other directly.
+- `exec`, `attach` and `logs` work as always: they use vsock, not the network.
+
+See [Security](security.md#lan-mode) for what this opens.
 
 ### No Networking
 
@@ -838,7 +901,8 @@ All fields are optional. Command-line options take precedence over them. A file 
 | ----- | ------- | ----------- |
 | `default_vcpu` | `1` | Number of vCPUs |
 | `default_memory_mb` | `512` | Memory in MB |
-| `default_network_mode` | `"tap"` | `tap`, `mycelium` or `none` |
+| `default_network_mode` | `"tap"` | `tap`, `mycelium`, `lan` or `none` |
+| `lan_bridge` | none | Bridge of the host that VMs in [LAN mode](#lan-networking) join |
 | `default_storage_backend` | `"virtiofs"` | `virtiofs` or `block` |
 | `default_block_disk_size_mb` | `null` | Default for `--disk-size`, in MB |
 | `default_virtiofs_quota_mb` | `null` | Default for `--storage-quota`, in MB |

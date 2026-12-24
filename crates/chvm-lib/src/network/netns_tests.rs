@@ -53,13 +53,13 @@ const OPEN: Guest = Guest {
     mac: "52:54:00:00:00:0d",
 };
 
-fn sh(command: &str) -> String {
+pub(super) fn sh(command: &str) -> String {
     let args: Vec<&str> = command.split_whitespace().collect();
     output(args[0], &args[1..]).unwrap_or_else(|e| panic!("`{command}` failed: {e}"))
 }
 
 /// Run `f` on a thread that has entered `netns` (empty: the "host").
-fn within<T: Send + 'static>(netns: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn within<T: Send + 'static>(netns: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
     let netns = netns.to_string();
     std::thread::spawn(move || {
         if !netns.is_empty() {
@@ -77,7 +77,7 @@ fn within<T: Send + 'static>(netns: &str, f: impl FnOnce() -> T + Send + 'static
 }
 
 /// Serve `addr` in `netns`, answering "<name> <client ip>".
-fn serve(netns: &str, addr: &'static str, name: &'static str) {
+pub(super) fn serve(netns: &str, addr: &'static str, name: &'static str) {
     let listener = within(netns, move || TcpListener::bind(addr).unwrap());
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
@@ -87,7 +87,7 @@ fn serve(netns: &str, addr: &'static str, name: &'static str) {
     });
 }
 
-fn probe(netns: &str, addr: &str) -> Option<String> {
+pub(super) fn probe(netns: &str, addr: &str) -> Option<String> {
     let addr: SocketAddr = addr.parse().unwrap();
     within(netns, move || connect(addr))
 }

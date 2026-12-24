@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 
 use crate::cli::ListArgs;
 use crate::commands::truncate;
-use chvm_lib::vm::state::{NetworkMode, PortForward, VmState};
+use chvm_lib::vm::state::{NetworkMode, NetworkState, PortForward, VmState};
 use chvm_lib::vm::VmManager;
 
 pub struct Row<'a> {
@@ -16,11 +16,17 @@ pub struct Row<'a> {
     pub memory_mb: u32,
     pub network: NetworkMode,
     pub ports: &'a [PortForward],
+    /// Of a VM in LAN mode, which is reached there and not at published ports.
+    pub lan_address: Option<&'a str>,
 }
 
 pub async fn execute(manager: &mut VmManager, args: &ListArgs) -> anyhow::Result<()> {
     if let Err(e) = manager.refresh_status().await {
         eprintln!("Warning: Failed to refresh VM status: {e}");
+    }
+
+    if let Err(e) = manager.refresh_lan_addresses().await {
+        eprintln!("Warning: Failed to ask VMs for their addresses: {e}");
     }
 
     let unreadable = manager.state_store.unreadable();
@@ -46,6 +52,7 @@ pub async fn execute(manager: &mut VmManager, args: &ListArgs) -> anyhow::Result
                     memory_mb: vm.vm_config.memory_mb,
                     network: vm.vm_config.network.mode,
                     ports: &vm.vm_config.network.port_forwards,
+                    lan_address: lan_address(vm.vm_config.network.mode, &vm.network_state),
                 },
             );
         }
@@ -59,6 +66,11 @@ pub async fn execute(manager: &mut VmManager, args: &ListArgs) -> anyhow::Result
     }
 
     Ok(())
+}
+
+pub fn lan_address(mode: NetworkMode, state: &Option<NetworkState>) -> Option<&str> {
+    let state = state.as_ref().filter(|_| mode == NetworkMode::Lan)?;
+    state.ip_address.as_deref()
 }
 
 pub fn print_header(args: &ListArgs) {
@@ -84,10 +96,13 @@ fn format_vm(vm: &Row) -> String {
         _ => vm.status.to_string(),
     };
     // As with docker, only ports that are published now.
-    let ports: Vec<String> = (vm.ports.iter())
+    let mut ports: Vec<String> = (vm.ports.iter())
         .filter(|_| vm.status == VmState::Running && vm.network != NetworkMode::None)
         .map(|p| format!("{}->{}/{}", p.host_port, p.guest_port, p.protocol))
         .collect();
+    if vm.status == VmState::Running {
+        ports.extend(vm.lan_address.map(String::from));
+    }
     let row = format!(
         "{:<14} {:<20} {:<30} {status:<13} {:<20} {:<6} {:<8} {}",
         &vm.id[..std::cmp::min(12, vm.id.len())],
@@ -119,6 +134,7 @@ mod tests {
             memory_mb: 512,
             network: NetworkMode::Tap,
             ports: &ports,
+            lan_address: None,
         };
         let running = format_vm(&vm);
         assert!(
@@ -140,5 +156,10 @@ mod tests {
         vm.status = VmState::Running;
         vm.network = NetworkMode::None;
         assert!(format_vm(&vm).ends_with(" 512MB"));
+
+        vm.network = NetworkMode::Lan;
+        vm.ports = &[];
+        vm.lan_address = Some("10.0.0.5/24");
+        assert!(format_vm(&vm).ends_with("  512MB    10.0.0.5/24"));
     }
 }

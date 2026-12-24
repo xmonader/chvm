@@ -84,7 +84,7 @@ fn disable_ipv6(name: &str) -> anyhow::Result<()> {
 /// The bridge name comes from the configuration file and ends up in interface
 /// names (15 bytes at most), firewall rules (where a trailing `+` would be a
 /// wildcard) and `/proc/sys` paths.
-fn validate_bridge_name(name: &str) -> anyhow::Result<()> {
+pub(super) fn validate_bridge_name(name: &str) -> anyhow::Result<()> {
     let valid = (1..=15).contains(&name.len())
         && !name.starts_with(['-', '.'])
         && name

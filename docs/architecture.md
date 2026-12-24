@@ -109,6 +109,7 @@ chvm-lib/src/
     state.rs        # All state/config structs (VmConfig, RuntimeState, NetworkMode enum, etc.)
     fsm.rs          # Allowed state transitions
     store.rs        # State files on disk and their locks
+    lan.rs          # LAN mode: options, guest parameters, asking for the address
     builder.rs      # VmBuilder: merges CLI args + image config + defaults
     manager.rs      # VmManager: create, start, stop, rm, list, exec, attach
     manager/disks.rs # Which VM holds which data disk
@@ -129,6 +130,7 @@ chvm-lib/src/
     bridge.rs       # Linux bridge + shared rules
     tap.rs          # TAP device backend
     mycelium.rs     # Mycelium overlay network backend
+    lan.rs          # LAN mode: a TAP on a bridge of the host, and its filters
     rules.rs        # iptables and ebtables rules
     ports.rs        # Port forward validation and conflicts between VMs
     host_ports.rs   # Ports used by other programs, and holding published ones
@@ -178,6 +180,7 @@ chvm-init/src/
   helpers.rs         # Shared utilities (binary lookup, env setup, modules)
   mounts.rs          # Mount proc, sys, dev, tmpfs, virtiofs volumes
   mycelium.rs        # Start and restart mycelium daemon in guest
+  dhcp.rs            # DHCP client of LAN mode
   network.rs         # Configure eth0, IP, gateway, DNS
   process.rs         # Spawn processes and collect their exit status
   pty.rs             # Pseudo-terminals

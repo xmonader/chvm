@@ -97,6 +97,12 @@ A VM gets the first address that no other active VM has. VMs are isolated: they 
 
 **Mycelium (opt-in):** Extends TAP networking with a peer-to-peer IPv6 overlay. The `mycelium` binary is injected into the guest and started by chvm-init. Each VM gets a globally-unique IPv6 address.
 
+**LAN (opt-in):** The TAP device is a port of a bridge that the host already has, and the VM is a machine on that network: it gets its address from the DHCP server there (or `--ip`), and is reachable on all ports. chvm does not manage that bridge.
+
+```
+LAN <--> eth0 <-- br0 (yours) --> TAP --> VM (address from the LAN)
+```
+
 **None:** No network configuration. vsock (exec/attach) still works.
 
 **Port forwarding:** iptables DNAT rules forward host ports to guest ports. Supports TCP (default) and UDP (`-p 5353:53/udp`).

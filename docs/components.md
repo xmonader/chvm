@@ -296,6 +296,12 @@ Extends TAP networking by passing mycelium peer addresses to the guest via kerne
 
 The binary is searched like [chvm-init](user-guide.md#helper-binaries).
 
+### LanNetwork
+
+**File:** `crates/chvm-lib/src/network/lan.rs`
+
+For `--network lan`: adds the VM's TAP to a bridge that the host already has, with per-VM `ebtables` filters and, where `br_netfilter` is active, rules accepting its frames in `FORWARD`. It changes nothing else about the bridge. In the guest, `chvm-init` gets the address with its own DHCP client (`dhcp.rs`), and tells the host over vsock which one it has. See [Security](security.md#lan-mode).
+
 ---
 
 ## Storage Backends
