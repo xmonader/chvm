@@ -9,7 +9,6 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 - **Docker-like CLI** -- `chvm run`, `chvm exec`, `chvm attach`, `chvm console`, `chvm stop`, `chvm rm`
 - **OCI image support** -- Pull images from Docker Hub and other OCI-compatible registries
 - **Registry authentication** -- `chvm login`/`chvm logout` with credentials stored in `~/.docker/config.json`
-- **Fast boot** -- MicroVMs start in 2-5 seconds
 - **Copy-on-write disks** -- Per-VM qcow2 overlays over an immutable per-image base: instant disk creation, grow-only resize
 - **TAP networking** -- Bridge-based networking with NAT, port forwarding, and DNS
 - **Mycelium networking** -- Opt-in peer-to-peer IPv6 overlay network with automatic binary injection
@@ -35,6 +34,26 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 - Recommended: `ebtables` (pins each guest to its own address), `qemu-img` (copy-on-write disks for the block backend)
 
 ## Installation
+
+### From a Release
+
+For x86_64 Linux. Download, verify and install the latest release:
+
+```bash
+V=chvm-0.1.1-x86_64-linux-musl
+U=https://github.com/xmonader/chvm/releases/download/v0.1.1
+curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &&
+sha256sum -c SHA256SUMS && tar xzf $V.tar.gz &&
+sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
+```
+
+Both binaries must belong to root, which `sudo install` sees to. The tarball also has bash, zsh and fish completions in `completions/`; for bash:
+
+```bash
+sudo install -D -m 0644 $V/completions/chvm.bash /usr/local/share/bash-completion/completions/chvm
+```
+
+Then go on with [System Setup](#system-setup).
 
 ### From Source
 
@@ -288,7 +307,7 @@ sudo chvm run --rm --rootfs /path/to/rootfs alpine:latest /bin/sh -c "echo custo
 | `virtiofs` (default) | `--storage virtiofs` | Uses overlay + virtiofsd. Requires `virtiofsd` and a kernel with `CONFIG_FUSE_FS` + `CONFIG_VIRTIO_FS` built in, such as the custom kernel; the host-extracted kernel typically does not have them. |
 | `block`              | `--storage block`    | Uses an ext4 disk: a qcow2 overlay per VM over a shared base image. Works with any kernel that has virtio-blk and ext4. No extra daemons. |
 
-If no backend is named and the host cannot use virtiofs, chvm warns and uses `block`.
+If no backend is named and the host cannot use virtiofs, chvm uses `block`; `chvm doctor` says when that is so.
 
 See [Kernel Management](#kernel-management) for building a custom kernel.
 

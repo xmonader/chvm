@@ -520,13 +520,13 @@ chvm doctor [--gc [--dry-run]]
 
 Checks for:
 
-- Cloud Hypervisor binary
-- virtiofsd binary
+- The configuration file
+- Cloud Hypervisor and `chvm-init`
+- virtiofsd
 - Kernel availability
-- mkfs.ext4
-- iptables, ebtables and settings that affect guest networking
-- ip (iproute2)
-- /dev/kvm access
+- mkfs.ext4 and qemu-img
+- ip (iproute2), iptables, ebtables and settings that affect guest networking
+- /dev/net/tun and /dev/kvm access
 - Data directory
 
 Exits with 1 if a required check fails.
@@ -538,7 +538,7 @@ When passed `--gc`, doctor also cleans up leaked host resources left behind by c
 - Marks VMs recorded as running whose process has died as Failed (or Stopped, if their command had finished), and releases their network and storage
 - Removes TAP devices and firewall rules recorded for, or tagged with the ID of, VMs that are not running
 - Kills `virtiofsd` processes of VMs that are not running
-- Gives the data directory back to the user who called `sudo`/`doas`
+- Removes shared base disks that no VM uses
 
 VMs that another chvm is working on are skipped, and so are rules of VMs it does not know, which may belong to another `CHVM_HOME`. `--dry-run` prints what would be removed and changes nothing.
 
@@ -744,7 +744,7 @@ What the guest writes takes space on the host without a limit, unless `--storage
 - `virtiofsd` installed (typically at `/usr/libexec/virtiofsd` or `/usr/lib/qemu/virtiofsd` — check with `chvm doctor`)
 - A kernel with `CONFIG_FUSE_FS=y` and `CONFIG_VIRTIO_FS=y`
 
-The custom kernel built by `scripts/build-kernel.sh` has both drivers compiled in. The host-extracted kernel (`vmlinux-host`) typically has not. If a requirement is missing, chvm warns and uses the block backend; with an explicit `--storage virtiofs`, it fails instead.
+The custom kernel built by `scripts/build-kernel.sh` has both drivers compiled in. The host-extracted kernel (`vmlinux-host`) typically has not. If a requirement is missing, chvm uses the block backend, which `chvm doctor` reports; with an explicit `--storage virtiofs`, it fails instead.
 
 ### Block Device
 

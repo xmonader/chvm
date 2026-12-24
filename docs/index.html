@@ -3,295 +3,378 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>chvm — Docker-like microVMs on Cloud Hypervisor</title>
-<meta name="description" content="chvm is a Docker-like CLI for running OCI images as hardware-isolated microVMs powered by Cloud Hypervisor. Real Linux kernels, fast boot, mycelium networking.">
-<meta property="og:title" content="chvm — Docker-like microVMs">
-<meta property="og:description" content="Pull OCI images and run them as hardware-isolated microVMs with a familiar Docker-style workflow.">
+<title>chvm: run a container image on its own kernel</title>
+<meta name="description" content="chvm is a daemonless command-line tool in Rust that runs OCI images as Cloud Hypervisor microVMs, each with its own Linux kernel, using Docker-style commands.">
+<meta property="og:title" content="chvm: run a container image on its own kernel">
+<meta property="og:description" content="A daemonless, Docker-style CLI that runs OCI images as Cloud Hypervisor microVMs.">
 <meta property="og:type" content="website">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%A1%3C/text%3E%3C/svg%3E">
+<meta property="og:url" content="https://xmonader.github.io/chvm/">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/site.css">
+<script src="assets/copy.js" defer></script>
 </head>
 <body>
-
-<nav>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
   <div class="wrap">
-    <a class="brand" href="index.html"><span class="spark">⚡</span>chvm</a>
-    <div class="links">
-      <a href="#features">Features</a>
-      <a href="#compare">Why microVMs</a>
+    <a class="brand" href="./"><img src="assets/favicon.svg" alt="">chvm</a>
+    <nav aria-label="Main">
+      <a href="#install">Install</a>
       <a href="#commands">Commands</a>
-      <a href="#quickstart">Quick Start</a>
+      <a href="#machine">How it works</a>
+      <a href="#security">Security</a>
       <a href="docs.html">Docs</a>
-      <a class="gh-btn" href="https://github.com/xmonader/chvm">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-        GitHub
-      </a>
-    </div>
-  </div>
-</nav>
-
-<header class="hero">
-  <div class="wrap">
-    <span class="tag"><span class="dot"></span>Written in Rust · Cloud Hypervisor</span>
-    <h1>Container workflow.<br><span class="grad">Real VM isolation.</span></h1>
-    <p class="lede">
-      chvm pulls OCI images and runs them as hardware-isolated microVMs — each booting
-      a real Linux kernel with its own network stack — through a Docker-style CLI you
-      already know.
-    </p>
-    <div class="cta">
-      <a class="btn btn-primary" href="#quickstart">Get started →</a>
-      <a class="btn btn-ghost" href="docs.html">Read the docs</a>
-    </div>
-
-    <div class="term">
-      <div class="term-bar">
-        <span class="d r"></span><span class="d y"></span><span class="d g"></span>
-        <span class="t">bash — chvm</span>
-      </div>
-<pre><span class="p">$</span> <span class="c">sudo chvm run -d</span> <span class="a">--name web -p 8080:80</span> <span class="c">nginx:latest</span>
-<span class="m">a1b2c3d4e5f6</span>
-<span class="o">Container web started in background</span>
-
-<span class="p">$</span> <span class="c">sudo chvm exec</span> <span class="k">web</span> <span class="c">nginx -v</span>
-<span class="o">nginx version: nginx/1.27.4</span>
-
-<span class="p">$</span> <span class="c">sudo chvm ls</span>
-<span class="m">CONTAINER ID  NAME  IMAGE         STATUS   CPUS  MEMORY</span>
-a1b2c3d4e5f6  <span class="k">web</span>   nginx:latest  running  1     512MB</pre>
-    </div>
+      <a href="https://github.com/xmonader/chvm">GitHub</a>
+    </nav>
   </div>
 </header>
 
-<!-- FEATURES -->
-<section id="features">
-  <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">Capabilities</div>
-      <h2>Everything you'd expect — plus a hypervisor underneath</h2>
-      <p>A familiar command surface backed by KVM-accelerated microVMs instead of shared-kernel namespaces.</p>
+<main id="main">
+<div class="wrap hero">
+  <div>
+    <h1>Run a container image on its own kernel.</h1>
+    <p class="lede">chvm boots OCI images as <a href="https://www.cloudhypervisor.org/">Cloud Hypervisor</a> microVMs. You keep <code>run</code>, <code>exec</code>, <code>logs</code> and <code>stop</code>. Each VM gets its own Linux kernel behind KVM, and there is no daemon.</p>
+    <div class="term code">
+<pre><code>V=chvm-0.1.1-x86_64-linux-musl
+U=https://github.com/xmonader/chvm/releases/download/v0.1.1
+curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &amp;&amp;
+sha256sum -c SHA256SUMS &amp;&amp; tar xzf $V.tar.gz &amp;&amp;
+sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
+sudo chvm setup &amp;&amp; sudo chvm doctor</code></pre>
     </div>
-    <div class="grid">
-      <div class="card"><div class="ico">🐳</div><h3>Docker-like CLI</h3><p><code>run</code>, <code>exec</code>, <code>attach</code>, <code>stop</code>, <code>rm</code> — the verbs you already know, backed by full VMs.</p></div>
-      <div class="card"><div class="ico">📦</div><h3>OCI image support</h3><p>Pull from Docker Hub and any OCI-compatible registry, with sha256 digest verification and layer caching.</p></div>
-      <div class="card"><div class="ico">🛡️</div><h3>Hardware isolation</h3><p>Every VM boots a real Linux kernel with its own memory and network stack — a stronger boundary than a container.</p></div>
-      <div class="card"><div class="ico">⚡</div><h3>Fast boot</h3><p>MicroVMs start in 2–5 seconds thanks to Cloud Hypervisor's minimal device model.</p></div>
-      <div class="card"><div class="ico">🌐</div><h3>TAP & mycelium networking</h3><p>Bridged TAP with NAT and port forwarding, or an opt-in peer-to-peer IPv6 overlay.</p></div>
-      <div class="card"><div class="ico">💾</div><h3>virtiofs & block storage</h3><p>Share host directories or back VMs with ext4 block devices — chosen per VM.</p></div>
-      <div class="card"><div class="ico">🔌</div><h3>Exec & attach over vsock</h3><p>Run commands or drop into an interactive shell through a host↔guest vsock channel — no SSH required.</p></div>
-      <div class="card"><div class="ico">🧹</div><h3>Self-healing cleanup</h3><p><code>chvm doctor --gc</code> reclaims leaked TAP devices, iptables rules, and orphaned processes from crashed VMs.</p></div>
-      <div class="card"><div class="ico">🔑</div><h3>Registry auth & completions</h3><p><code>chvm login</code>/<code>logout</code> with <code>~/.docker/config.json</code>, plus dynamic shell tab completion.</p></div>
+    <p class="small">x86_64 Linux with KVM and Cloud Hypervisor 52 or later. <a href="#install">What these lines do, and building from source</a>.</p>
+  </div>
+
+  <figure class="proof">
+    <div class="zone">
+      <h2>On the host</h2>
+<pre><code><span class="cmd">cat /proc/sys/kernel/random/boot_id</span>
+<span class="id">8c2a5049-eb62-4070-aec3-ebf6b5091d34</span></code></pre>
+    </div>
+    <div class="zone">
+      <h2>In a Docker container: the same kernel</h2>
+<pre><code><span class="cmd">docker run --rm --network none alpine:latest \</span>
+<span class="cont">    cat /proc/sys/kernel/random/boot_id</span>
+<span class="id">8c2a5049-eb62-4070-aec3-ebf6b5091d34</span></code></pre>
+    </div>
+    <div class="boundary"><span>KVM boundary</span></div>
+    <div class="zone guest">
+      <h2>In a chvm VM: another kernel</h2>
+<pre><code><span class="cmd">sudo chvm run --rm alpine:latest \</span>
+<span class="cont">    cat /proc/sys/kernel/random/boot_id</span>
+<span class="id">e9497a0c-51d5-4ddf-9cf1-4668fb6ec813</span></code></pre>
+    </div>
+    <figcaption>Linux picks a new <code>boot_id</code> each time a kernel boots. These are three real runs on one machine.</figcaption>
+  </figure>
+</div>
+
+<section class="band" id="install">
+  <div class="wrap">
+    <h2>Install</h2>
+    <p class="intro">The release is one tarball with two static binaries: <code>chvm</code>, and <code>chvm-init</code>, which becomes process 1 inside each VM. <code>sudo install</code> makes root their owner; as root, chvm refuses a <code>chvm-init</code> that another user owns or can write to.</p>
+
+    <div class="row">
+      <div>
+        <h3>From a release</h3>
+        <p>Download, verify the checksum, install. <code>setup</code> creates <code>/var/lib/chvm</code> and the <code>chvm</code> group, and extracts your running kernel for the guests. <code>doctor</code> says what is missing.</p>
+      </div>
+      <div>
+        <div class="term code">
+<pre><code>V=chvm-0.1.1-x86_64-linux-musl
+U=https://github.com/xmonader/chvm/releases/download/v0.1.1
+curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &amp;&amp;
+sha256sum -c SHA256SUMS &amp;&amp; tar xzf $V.tar.gz &amp;&amp;
+sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
+sudo chvm setup &amp;&amp; sudo chvm doctor</code></pre>
+        </div>
+        <p>Bash completion is optional. Files for zsh and fish are in <code>completions/</code> too.</p>
+        <div class="term code">
+<pre><code>sudo install -D -m 0644 $V/completions/chvm.bash /usr/local/share/bash-completion/completions/chvm</code></pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <h3>From source</h3>
+        <p>You need <code>rustup</code> and a C compiler for musl (<code>musl-tools</code> on Debian and Ubuntu). Run <code>make</code> as yourself; it elevates only to copy files.</p>
+      </div>
+      <div class="term code">
+<pre><code>git clone https://github.com/xmonader/chvm.git
+cd chvm
+make build
+make install
+sudo chvm setup &amp;&amp; sudo chvm doctor</code></pre>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <h3>Which guest kernel</h3>
+        <p>The kernel <code>setup</code> takes from the host usually cannot boot from virtiofs, so VMs get block storage. That works without further steps.</p>
+      </div>
+      <div>
+        <p>For virtiofs root filesystems and a smaller kernel, build one from a source checkout. The script needs a C toolchain, <code>flex</code>, <code>bison</code>, <code>bc</code>, the libelf and OpenSSL headers, and about 5&nbsp;GB of disk.</p>
+        <div class="term code">
+<pre><code>sudo bash scripts/build-kernel.sh
+sudo chvm kernel set-default vmlinux-chvm-6.12.123</code></pre>
+        </div>
+      </div>
     </div>
   </div>
 </section>
 
-<!-- COMPARISON -->
-<section id="compare" class="alt">
+<section class="band" id="commands">
   <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">Why microVMs</div>
-      <h2>The isolation of a VM, the ergonomics of a container</h2>
-      <p>Containers share the host kernel; a shared kernel is a shared attack surface. chvm gives each workload its own kernel without giving up the container workflow.</p>
+    <h2>The commands you already type</h2>
+    <p class="intro">The transcripts are from real runs of chvm 0.1.1. Lines in <span style="color:var(--guest)">ultramarine</span> were printed by a program inside a VM. <code>[...]</code> marks what was cut. Options of chvm go before the image or VM name; everything after it is the guest's command.</p>
+
+    <div class="row">
+      <div>
+        <h3>Run, publish a port, look inside</h3>
+        <p><code>-d</code> prints the VM ID once the VM runs. <code>-p</code> publishes a port on all addresses of the host. <code>exec</code> goes over vsock, so it needs no network and no SSH.</p>
+      </div>
+      <div class="term">
+<pre><code><span class="cmd">sudo chvm run -d --name test_site_web -p 18093:80 alpine:latest sh -c \</span>
+<span class="cont">    'while true; do printf "HTTP/1.1 200 OK\r\n\r\nhello from the VM\n" | nc -l -p 80; done'</span>
+654a92f9a68e
+<span class="cmd">sudo chvm exec test_site_web head -n 2 /etc/os-release</span>
+<span class="vm">NAME="Alpine Linux"
+ID=alpine</span>
+<span class="cmd">curl -s --max-time 5 http://127.0.0.1:18093/</span>
+<span class="vm">hello from the VM</span>
+<span class="cmd">sudo chvm ps</span>
+CONTAINER ID   NAME                 IMAGE                          STATUS        CREATED              CPUS   MEMORY   PORTS
+654a92f9a68e   test_site_web        alpine:latest                  running       2026-12-24 20:47:09  1      512MB    18093-&gt;80/tcp</code></pre>
+      </div>
     </div>
-    <div class="cmp-scroll">
+
+    <div class="row">
+      <div>
+        <h3>Logs, stop, history</h3>
+        <p><code>logs</code> shows what the VM's command wrote. <code>stop</code> sends it SIGTERM and forces the VM off after 20 seconds, or <code>--time</code>. <code>events</code> keeps the last 32 state changes with their reasons.</p>
+      </div>
+      <div class="term">
+<pre><code><span class="cmd">sudo chvm logs test_site_web</span>
+<span class="vm">GET / HTTP/1.1
+Host: 127.0.0.1:18093
+User-Agent: curl/8.5.0
+Accept: */*</span>
+<span class="cmd">sudo chvm stop test_site_web</span>
+test_site_web
+<span class="cmd">sudo chvm events test_site_web</span>
+TIME                     FROM     TO       REASON
+2026-12-24 20:47:10.457  created  running  started
+2026-12-24 20:47:18.032  running  stopped  stopped by request
+<span class="cmd">sudo chvm rm test_site_web</span>
+test_site_web</code></pre>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <h3>Volumes and storage</h3>
+        <p><code>-v HOST:GUEST[:ro]</code> shares a host directory through <code>virtiofsd</code>, which enforces <code>:ro</code> on the host. <code>--storage block</code> puts the root filesystem on a copy-on-write ext4 disk; <code>virtiofs</code> takes <code>--storage-quota</code>.</p>
+      </div>
+      <div class="term">
+<pre><code><span class="cmd">sudo chvm run --rm -v "$PWD/share:/mnt/data:ro" alpine:latest \</span>
+<span class="cont">    sh -c 'cat /mnt/data/greeting.txt; touch /mnt/data/x'</span>
+<span class="vm">hello from the host
+touch: /mnt/data/x: Read-only file system</span>
+<span class="cmd">sudo chvm run --rm --storage block --disk-size 2G alpine:latest df -h /</span>
+<span class="vm">Filesystem                Size      Used Available Use% Mounted on
+/dev/root                 2.0G     11.8M      1.8G   1% /</span></code></pre>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <h3>Environment and exit codes</h3>
+        <p><code>--env-file</code> reads <code>NAME=VALUE</code> lines, which keeps values out of the host's process list. They are still readable inside the guest. A foreground <code>run</code> exits with the command's code.</p>
+      </div>
+      <div class="term">
+<pre><code><span class="cmd">cat app.env</span>
+# app settings
+APP_ENV=production
+API_TOKEN=example-not-a-real-token
+<span class="cmd">sudo chvm run --rm --env-file app.env alpine:latest sh -c "echo \$APP_ENV"</span>
+<span class="vm">production</span>
+<span class="cmd">sudo chvm run --rm alpine:latest sh -c 'exit 3'</span>
+<span class="cmd">echo $?</span>
+3</code></pre>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <h3>Networking and mycelium</h3>
+        <p>By default a VM gets a TAP device on the <code>chvm0</code> bridge (192.168.200.0/24) with NAT. <code>--network none</code> gives it no network.</p>
+        <p><code>--network mycelium</code> adds a <a href="https://github.com/threefoldtech/mycelium">mycelium</a> peer-to-peer IPv6 address. Install the <a href="docs.html#user-guide--setup">mycelium binary</a> first. Whatever the VM serves on that address is open to everyone on the network.</p>
+      </div>
+      <div class="term code">
+<pre><code>sudo chvm run -d --name myc1 --network mycelium alpine:latest sleep 3600
+sudo chvm inspect myc1 --check-mycelium-health</code></pre>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <h3>Clean up after crashes</h3>
+        <p><code>doctor --gc</code> releases the TAP devices, firewall rules and <code>virtiofsd</code> processes of VMs that are no longer running, and removes unused base disks. <code>--dry-run</code> only lists them.</p>
+      </div>
+      <div class="term">
+<pre><code><span class="cmd">sudo chvm doctor --gc --dry-run</span>
+[...]
+--- Garbage Collection ---
+
+No crashed VMs found
+No orphaned TAP devices or iptables rules found
+No orphaned virtiofsd found
+Would remove unused base image /var/lib/chvm/images/[...]/rootfs-8674e4282c0f893f.ext4.img (28MB)
+[...]</code></pre>
+      </div>
+    </div>
+    <p>There is also <code>create</code> and <code>start</code>, <code>attach</code>, <code>console</code> (a serial rescue shell), <code>stats</code>, <code>pull</code>, <code>images</code>, <code>login</code> and <code>prune</code>. The <a href="docs.html#user-guide">user guide</a> has every flag.</p>
+  </div>
+</section>
+
+<section class="band" id="machine">
+  <div class="wrap">
+    <h2>How a VM is put together</h2>
+    <p class="intro">A <code>chvm</code> command does its work and exits; only a foreground <code>run</code>, <code>exec</code>, <code>attach</code> or the like stays while you are connected. What stays behind for a VM is one <code>cloud-hypervisor</code> process, a <code>virtiofsd</code> per shared directory, a TAP device, firewall rules and files in <code>/var/lib/chvm</code>. Each line below is a way across the boundary.</p>
+    <figure class="diagram" aria-label="What connects the host and a chvm VM across the KVM boundary">
+      <div class="machine">
+        <div class="h head">Host</div><div class="x head wall"></div><div class="g head">microVM</div>
+
+        <div class="h"><code>chvm</code><small>pulls the image, prepares disk and network, describes the VM to Cloud Hypervisor over its API socket</small></div>
+        <div class="x"><span>kernel command line</span></div>
+        <div class="g"><code>chvm-init</code> (PID 1)<small>reads <code>/proc/cmdline</code>: command, environment, address, mounts</small></div>
+
+        <div class="h">qcow2 overlay on a shared ext4 base<small>block storage</small></div>
+        <div class="x"><span>virtio-blk</span></div>
+        <div class="g"><code>/</code> as <code>/dev/vda</code></div>
+
+        <div class="h"><code>virtiofsd</code> on an overlay of the image<small>virtiofs storage, instead of the disk</small></div>
+        <div class="x"><span>virtio-fs</span></div>
+        <div class="g"><code>/</code></div>
+
+        <div class="h">One <code>virtiofsd</code> per <code>-v</code> directory</div>
+        <div class="x"><span>virtio-fs</span></div>
+        <div class="g">The volume's mount point</div>
+
+        <div class="h">TAP on bridge <code>chvm0</code><small>NAT, port forwards, isolation rules</small></div>
+        <div class="x"><span>virtio-net</span></div>
+        <div class="g"><code>eth0</code></div>
+
+        <div class="h"><code>exec</code>, <code>attach</code>, <code>stop</code><small>through a Unix socket</small></div>
+        <div class="x"><span>vsock, port 1024</span></div>
+        <div class="g">Server in <code>chvm-init</code><small>accepts only the host</small></div>
+
+        <div class="h"><code>console.log</code>, read by <code>run</code> and <code>logs</code></div>
+        <div class="x"><span>virtio console</span></div>
+        <div class="g">Output of your command and of <code>chvm-init</code></div>
+
+        <div class="h"><code>chvm console</code></div>
+        <div class="x"><span>serial port</span></div>
+        <div class="g">Rescue shell and kernel messages</div>
+
+        <div class="h foot">Host kernel with KVM</div><div class="x foot wall"></div><div class="g foot">Guest kernel</div>
+      </div>
+    </figure>
+    <p>More in <a href="docs.html#concepts">concepts</a> and <a href="docs.html#architecture">architecture</a>.</p>
+  </div>
+</section>
+
+<section class="band" id="security">
+  <div class="wrap">
+    <h2>What the boundary covers, and what it does not</h2>
+    <p class="intro">chvm is made for one trusted administrator, or a small team, running untrusted workloads on a trusted host. It is version 0.1 and has no published security audit. The <a href="docs.html#security">security model</a> has the details.</p>
+    <div class="two">
+      <div>
+        <h3>What holds</h3>
+        <ul>
+          <li>Each VM has its own kernel and memory, and reaches the host through virtio devices and the network chvm set up.</li>
+          <li>VMs cannot send to each other directly. Other machines reach only published ports.</li>
+          <li>With <code>ebtables</code> installed, a guest is pinned to its own MAC and IPv4 address.</li>
+          <li><code>:ro</code> volumes are enforced on the host.</li>
+          <li>Image manifests and layers are checked against their digests.</li>
+          <li><code>cloud-hypervisor</code> runs with its seccomp filter.</li>
+        </ul>
+      </div>
+      <div class="not">
+        <h3>What it does not do</h3>
+        <ul>
+          <li>Whoever may run chvm as root controls the host. <code>cloud-hypervisor</code> and <code>virtiofsd</code> run as root too.</li>
+          <li>Outgoing connections are not restricted: a guest reaches the internet, your local network, and services on the host that listen on IPv4.</li>
+          <li>A guest writes to a volume as root on the host, and can create setuid files there.</li>
+          <li>Values of <code>-e</code> show in the host's process list, and every process in the guest can read the VM's environment.</li>
+          <li>The mycelium overlay is not filtered.</li>
+          <li>Disk use is unlimited unless you set <code>--disk-size</code> or <code>--storage-quota</code>, and always for volumes.</li>
+          <li>Members of the <code>chvm</code> group can read the logs of VMs.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="compare">
+  <div class="wrap">
+    <h2>Container, chvm or a full VM</h2>
+    <p class="intro">A container is lighter and has the richer tooling. chvm costs a kernel boot and dedicated guest memory, and buys a second kernel between the workload and your host.</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Comparison table">
       <table class="cmp">
-        <thead>
-          <tr><th>Property</th><th>Containers</th><th class="hl">chvm</th><th>Traditional VM</th></tr>
-        </thead>
+        <thead><tr><td></td><th scope="col">Container</th><th scope="col" class="us">chvm</th><th scope="col">Traditional VM</th></tr></thead>
         <tbody>
-          <tr><td>Kernel</td><td>Shared with host</td><td class="hl">Own Linux kernel</td><td>Own kernel</td></tr>
-          <tr><td>Isolation boundary</td><td>Namespaces / cgroups</td><td class="hl">Hardware (KVM)</td><td>Hardware (KVM)</td></tr>
-          <tr><td>Boot time</td><td class="yes">&lt; 1s</td><td class="hl">2–5s</td><td class="no">30s+</td></tr>
-          <tr><td>Image format</td><td>OCI</td><td class="hl">OCI</td><td class="no">Disk images</td></tr>
-          <tr><td>Memory footprint</td><td class="yes">Minimal</td><td class="hl">Low (microVM)</td><td class="no">High</td></tr>
-          <tr><td>Device model</td><td>n/a</td><td class="hl">virtio only</td><td>Full emulation</td></tr>
-          <tr><td>Escape blast radius</td><td class="no">Host kernel</td><td class="hl yes">Guest kernel only</td><td class="yes">Guest kernel only</td></tr>
+          <tr><th scope="row">Kernel</th><td><span class="cmp-kind">Container: </span>The host's</td><td class="us"><span class="cmp-kind">chvm: </span>Its own, chosen per VM</td><td><span class="cmp-kind">Traditional VM: </span>Its own, installed in the guest</td></tr>
+          <tr><th scope="row">Boundary</th><td><span class="cmp-kind">Container: </span>Namespaces, cgroups, seccomp</td><td class="us"><span class="cmp-kind">chvm: </span>KVM and virtio devices</td><td><span class="cmp-kind">Traditional VM: </span>KVM and a device model, often much larger</td></tr>
+          <tr><th scope="row">What you start from</th><td><span class="cmp-kind">Container: </span>OCI image</td><td class="us"><span class="cmp-kind">chvm: </span>OCI image, <code>linux/amd64</code> only</td><td><span class="cmp-kind">Traditional VM: </span>Disk or installer image</td></tr>
+          <tr><th scope="row">Inside</th><td><span class="cmp-kind">Container: </span>Your processes</td><td class="us"><span class="cmp-kind">chvm: </span><code>chvm-init</code> and your command</td><td><span class="cmp-kind">Traditional VM: </span>A whole operating system</td></tr>
+          <tr><th scope="row">To start</th><td><span class="cmp-kind">Container: </span>No kernel to boot</td><td class="us"><span class="cmp-kind">chvm: </span>Boots a kernel</td><td><span class="cmp-kind">Traditional VM: </span>Boots a kernel and an operating system</td></tr>
+          <tr><th scope="row">Daemon</th><td><span class="cmp-kind">Container: </span>Docker has one, Podman does not</td><td class="us"><span class="cmp-kind">chvm: </span>None</td><td><span class="cmp-kind">Traditional VM: </span>Depends on the manager</td></tr>
+          <tr><th scope="row">Tooling</th><td><span class="cmp-kind">Container: </span>Builds, Compose, orchestrators</td><td class="us"><span class="cmp-kind">chvm: </span>No build, Compose or restart policies; one host</td><td><span class="cmp-kind">Traditional VM: </span>Depends on the manager</td></tr>
         </tbody>
       </table>
     </div>
+    <p>To run your own image, build it with Docker or Podman: when a registry does not have an image, chvm looks for it in the local Docker or Podman.</p>
   </div>
 </section>
 
-<!-- COMMAND REFERENCE -->
-<section id="commands">
+<section class="band" id="requirements">
   <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">Command reference</div>
-      <h2>One CLI, the whole lifecycle</h2>
-      <p>If you know Docker, you already know chvm. Reference VMs by name, full ID, or a unique ID prefix.</p>
-    </div>
-    <div class="cmds">
-      <div class="cmd"><code>chvm run &lt;image&gt;</code><p>Pull an image and boot it as a microVM. <code>--name</code>, <code>--cpus</code>, <code>--memory</code>, <code>-e KEY=VAL</code>, <code>-v host:guest</code>, <code>-p host:guest</code>.</p></div>
-      <div class="cmd"><code>chvm ls</code><p>List VMs with image, state, and resources. <code>-a</code> includes stopped VMs.</p></div>
-      <div class="cmd"><code>chvm exec &lt;vm&gt; &lt;cmd&gt;</code><p>Run a command inside a running VM over vsock and stream its output back, exit code intact.</p></div>
-      <div class="cmd"><code>chvm attach &lt;vm&gt;</code><p>Open an interactive shell inside the guest — no SSH, no open ports.</p></div>
-      <div class="cmd"><code>chvm stop &lt;vm&gt;</code><p>Let the workload shut down (SIGTERM, then forced after <code>--time</code>), and reclaim its TAP device and firewall rules.</p></div>
-      <div class="cmd"><code>chvm rm &lt;vm&gt;</code><p>Remove a VM and its rootfs. <code>-f</code> stops it first if still running.</p></div>
-      <div class="cmd"><code>chvm logs &lt;vm&gt;</code><p>Show the output of the guest's command. <code>-f</code> follows it, <code>--boot</code> shows the kernel and init.</p></div>
-      <div class="cmd"><code>chvm images</code><p>List locally cached OCI images and their digests. <code>chvm rmi</code> removes one, <code>chvm login</code> is for private registries.</p></div>
-      <div class="cmd"><code>chvm doctor [--gc]</code><p>Check host prerequisites (KVM, hypervisor, virtiofsd); <code>--gc</code> reclaims leaked resources.</p></div>
-      <div class="cmd"><code>chvm setup</code><p>One-time host prep: create the data directory and extract a kernel.</p></div>
-    </div>
+    <h2>Requirements</h2>
+    <dl class="spec">
+      <dt>Machine</dt><dd>x86_64 Linux with KVM (<code>/dev/kvm</code>)</dd>
+      <dt>Privileges</dt><dd>Root through <code>sudo</code> or <code>doas</code>. <code>doctor</code>, <code>version</code> and <code>login</code> run as any user; the <code>chvm</code> group may also list and inspect.</dd>
+      <dt>Hypervisor</dt><dd><a href="https://github.com/cloud-hypervisor/cloud-hypervisor">Cloud Hypervisor</a> 52 or later</dd>
+      <dt>Tools</dt><dd><code>mkfs.ext4</code>, <code>ip</code>, <code>iptables</code></dd>
+      <dt>Recommended</dt><dd><code>ebtables</code> (address pinning), <code>qemu-img</code> (copy-on-write disks)</dd>
+      <dt>For volumes and virtiofs</dt><dd><a href="https://gitlab.com/virtio-fs/virtiofsd"><code>virtiofsd</code></a>; <code>:ro</code> needs one with <code>--readonly</code></dd>
+    </dl>
   </div>
 </section>
 
-<!-- NETWORKING / STORAGE -->
-<section class="alt">
+<section class="band" id="guides">
   <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">Networking & storage</div>
-      <h2>Pluggable where it matters</h2>
-      <p>Pick a networking mode and a storage backend per VM — defaults are sensible, overrides are one flag away.</p>
-    </div>
-    <div class="duo" style="margin-bottom:18px">
-      <div class="mode">
-        <div class="h"><span class="ico">🔗</span><h3>tap</h3><span class="badge">default</span></div>
-        <ul>
-          <li>Bridged TAP device with NAT to the host network</li>
-          <li>Port forwarding via <code>-p host:guest</code> and DNS</li>
-          <li>Leaked devices &amp; rules reclaimed by <code>doctor --gc</code></li>
-        </ul>
-      </div>
-      <div class="mode">
-        <div class="h"><span class="ico">🌐</span><h3>mycelium</h3><span class="badge">opt-in</span></div>
-        <ul>
-          <li>Peer-to-peer IPv6 overlay, end-to-end encrypted</li>
-          <li>Guest gets a globally unique address, no port mapping needed</li>
-          <li>Enabled with <code>--network mycelium</code>; binary auto-injected into the guest</li>
-        </ul>
-      </div>
-    </div>
-    <div class="duo">
-      <div class="mode">
-        <div class="h"><span class="ico">📂</span><h3>virtiofs</h3><span class="badge">default</span></div>
-        <ul>
-          <li>Rootfs and volumes shared straight from the host FS</li>
-          <li>No disk image to size or format — instant prep</li>
-          <li>Optional quota via <code>default_virtiofs_quota_mb</code></li>
-        </ul>
-      </div>
-      <div class="mode">
-        <div class="h"><span class="ico">🧱</span><h3>block</h3><span class="badge">ext4</span></div>
-        <ul>
-          <li>Dedicated ext4 block device per VM</li>
-          <li>Sized with <code>default_block_disk_size_mb</code></li>
-          <li>Stronger isolation of the guest's writable layer</li>
-        </ul>
-      </div>
-    </div>
+    <h2>Guides</h2>
+    <ul class="guides">
+      <li><a href="docs.html#tutorial">Tutorial</a><span>From installation to the first VMs, step by step.</span></li>
+      <li><a href="docs.html#user-guide">User guide</a><span>Every command, flag, default and config field.</span></li>
+      <li><a href="docs.html#concepts">Concepts</a><span>Images, VMs, kernels, storage and networking.</span></li>
+      <li><a href="docs.html#architecture">Architecture</a><span>Crates, data flow and the state machine.</span></li>
+      <li><a href="docs.html#components">Components</a><span>Each subsystem in detail.</span></li>
+      <li><a href="docs.html#security">Security</a><span>Privileges, isolation rules and known limits.</span></li>
+      <li><a href="docs.html#upgrading">Upgrading</a><span>Check your host if you ran an early version.</span></li>
+      <li><a href="docs.html#testing">Testing</a><span>Unit, integration and soak tests.</span></li>
+    </ul>
   </div>
 </section>
-
-<!-- QUICK START -->
-<section id="quickstart">
-  <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">Quick Start</div>
-      <h2>From clone to running VM</h2>
-      <p>Build the host CLI and a statically-linked guest init, then boot your first microVM.</p>
-    </div>
-    <div class="flow">
-      <div class="step"><h3>Clone &amp; build</h3><p><code>make build</code> compiles the CLI and a musl-static guest <code>init</code>.</p></div>
-      <div class="step"><h3>Check the host</h3><p><code>chvm doctor</code> verifies KVM, Cloud Hypervisor, virtiofsd and networking.</p></div>
-      <div class="step"><h3>Set up</h3><p><code>sudo chvm setup</code> extracts a kernel for the guests.</p></div>
-      <div class="step"><h3>Run</h3><p><code>sudo chvm run nginx</code> pulls the image and boots the VM.</p></div>
-    </div>
-
-    <div class="term" style="margin-top:36px">
-      <div class="term-bar">
-        <span class="d r"></span><span class="d y"></span><span class="d g"></span>
-        <span class="t">install.sh</span>
-      </div>
-<pre><span class="m"># Clone the repo</span>
-<span class="p">$</span> <span class="c">git clone https://github.com/xmonader/chvm.git && cd chvm</span>
-
-<span class="m"># Build host CLI + guest init, then install</span>
-<span class="p">$</span> <span class="c">make build && make install</span>
-
-<span class="m"># Prepare the host (guest kernel), then check it</span>
-<span class="p">$</span> <span class="c">sudo chvm setup && chvm doctor</span>
-
-<span class="m"># Boot your first microVM</span>
-<span class="p">$</span> <span class="c">sudo chvm run --rm alpine:latest uname -a</span></pre>
-    </div>
-  </div>
-</section>
-
-<!-- HOW IT WORKS -->
-<section id="how" class="alt">
-  <div class="wrap">
-    <div class="split">
-      <div>
-        <div class="sec-head" style="margin-bottom:20px">
-          <div class="kicker">How it works</div>
-          <h2>A thin, honest stack</h2>
-        </div>
-        <ul>
-          <li><b>OCI pull</b> fetches image layers and verifies their digests, then flattens them into a rootfs (honoring whiteouts).</li>
-          <li><b>Guest init</b> — a static PID 1 written in Rust — mounts the rootfs, brings up networking, runs the workload, and reaps children.</li>
-          <li><b>Cloud Hypervisor</b> boots a real kernel with the rootfs over virtiofs or an ext4 block device.</li>
-          <li><b>vsock channel</b> carries <code>exec</code> and <code>attach</code> traffic between host and guest with binary-safe framing.</li>
-          <li><b>mycelium</b> optionally adds a peer-to-peer IPv6 overlay that gives VMs globally unique addresses.</li>
-        </ul>
-      </div>
-      <div class="reqs">
-        <h3>Requirements</h3>
-        <div class="row"><span>OS</span><span>Linux + KVM</span></div>
-        <div class="row"><span>Hypervisor</span><span>cloud-hypervisor v52+</span></div>
-        <div class="row"><span>Shares</span><span>virtiofsd</span></div>
-        <div class="row"><span>Privileges</span><span>root / doas / sudo</span></div>
-        <div class="row"><span>Tooling</span><span>iptables · iproute2 · mkfs.ext4</span></div>
-        <div class="row"><span>Language</span><span>Rust (musl guest)</span></div>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- DOCS -->
-<section id="docs">
-  <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">Documentation</div>
-      <h2>Go deeper</h2>
-      <p>Hand-written guides covering concepts, architecture, and day-to-day usage — browse them right here.</p>
-    </div>
-    <div class="doclist">
-      <a class="doc" href="docs.html#tutorial"><span class="di">🚀</span><div><h4>Tutorial</h4><p>Boot your first VM step by step.</p></div></a>
-      <a class="doc" href="docs.html#user-guide"><span class="di">📖</span><div><h4>User Guide</h4><p>Every command, flag, and workflow.</p></div></a>
-      <a class="doc" href="docs.html#concepts"><span class="di">💡</span><div><h4>Concepts</h4><p>Images, rootfs, networking, storage.</p></div></a>
-      <a class="doc" href="docs.html#architecture"><span class="di">🏗️</span><div><h4>Architecture</h4><p>How the crates fit together.</p></div></a>
-      <a class="doc" href="docs.html#components"><span class="di">🧩</span><div><h4>Components</h4><p>lib, cli, and guest init internals.</p></div></a>
-      <a class="doc" href="docs.html#security"><span class="di">🔒</span><div><h4>Security</h4><p>Privileges, isolation, and known limits.</p></div></a>
-      <a class="doc" href="docs.html#upgrading"><span class="di">⬆️</span><div><h4>Upgrading</h4><p>Checking the host after using an early version.</p></div></a>
-      <a class="doc" href="docs.html#testing"><span class="di">🧪</span><div><h4>Testing</h4><p>Unit and integration test suites.</p></div></a>
-    </div>
-  </div>
-</section>
-
-<!-- CTA -->
-<section class="strip">
-  <div class="wrap">
-    <h2>Run a container. Get a VM.</h2>
-    <p>Free and open source. Clone it, build it, boot a microVM in minutes.</p>
-    <div class="copy"><span class="pfx">$</span> git clone https://github.com/xmonader/chvm.git</div>
-    <div style="margin-top:26px">
-      <a class="btn btn-primary" href="https://github.com/xmonader/chvm">Star on GitHub ★</a>
-    </div>
-  </div>
-</section>
+</main>
 
 <footer>
   <div class="wrap">
-    <a class="brand" href="index.html"><span class="spark">⚡</span>chvm</a>
-    <div class="fl">
-      <a href="https://github.com/xmonader/chvm">GitHub</a>
-      <a href="docs.html">Docs</a>
-      <a href="https://www.cloudhypervisor.org/">Cloud Hypervisor</a>
-      <a href="https://github.com/xmonader/chvm/issues">Issues</a>
-    </div>
-    <span>MIT licensed · built with Rust</span>
+    <span>chvm is MIT licensed and written in Rust.</span>
+    <span><a href="https://github.com/xmonader/chvm">Source</a> &nbsp; <a href="https://github.com/xmonader/chvm/releases">Releases</a> &nbsp; <a href="https://github.com/xmonader/chvm/issues">Issues</a></span>
   </div>
 </footer>
-
 </body>
 </html>

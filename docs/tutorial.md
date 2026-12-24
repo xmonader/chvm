@@ -7,10 +7,12 @@ This tutorial walks you through setting up chvm and running your first microVMs.
 You need a Linux system with:
 
 - KVM support (check with `ls /dev/kvm`)
-- Rust toolchain and a C compiler for musl, such as `musl-tools` on Debian/Ubuntu (for building from source)
+- Rust toolchain and a C compiler for musl, such as `musl-tools` on Debian/Ubuntu (only for building from source)
 - Root access (via `sudo` or `doas`)
 
 ## Step 1: Build chvm
+
+To use a release instead, follow [From a release](#from-a-release) and go on with Step 2.
 
 Clone and build the project:
 
@@ -38,28 +40,53 @@ source <(COMPLETE=bash chvm)
 
 You can now tab-complete commands, flags, and VM names/IDs.
 
+### From a release
+
+On x86_64 Linux, this downloads the release, verifies its checksum and installs it:
+
+```bash
+V=chvm-0.1.1-x86_64-linux-musl
+U=https://github.com/xmonader/chvm/releases/download/v0.1.1
+curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &&
+sha256sum -c SHA256SUMS && tar xzf $V.tar.gz &&
+sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
+```
+
+Both binaries must belong to root, which `sudo install` sees to. The tarball also has bash, zsh and fish completions in `completions/`; for bash:
+
+```bash
+sudo install -D -m 0644 $V/completions/chvm.bash /usr/local/share/bash-completion/completions/chvm
+```
+
 ## Step 2: Check System Requirements
 
 Run the doctor command to verify everything is in place:
 
 ```bash
-chvm doctor
+sudo chvm doctor
 ```
 
-You should see output like:
+Once the next step is done, the output looks like this, here on a Docker host:
 
 ```
 CHVM Doctor - System Check
 
-Cloud Hypervisor: OK (cloud-hypervisor) - cloud-hypervisor v52.0.0
-virtiofsd: OK
+Configuration: OK (defaults)
+Cloud Hypervisor: OK (/usr/local/bin/cloud-hypervisor) - cloud-hypervisor v54.0
+chvm-init: OK (/usr/local/bin/chvm-init)
+virtiofsd: OK (/usr/local/bin/virtiofsd)
 Kernel: OK (/var/lib/chvm/kernels/vmlinux) - 63MB
+    It cannot boot from virtiofs, so VMs get block storage by default.
 mkfs.ext4: OK
+qemu-img: OK (/usr/bin/qemu-img)
+ip command: OK
 iptables: OK
 ebtables: OK
-ip command: OK
+/dev/net/tun: OK
 /dev/kvm: OK
 Data directory: OK (/var/lib/chvm)
+bridge-nf-call-iptables: NOTE - enabled (usually by Docker)
+  VMs cannot reach each other's published ports through the host.
 
 All checks passed! CHVM is ready to use.
 ```
