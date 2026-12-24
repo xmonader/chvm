@@ -363,9 +363,11 @@ pub(crate) fn try_inject_binary(
     )
 }
 
-/// The chvm-init that guests would get now, for checking the installation.
+/// The chvm-init that guests would get now, for checking the installation. A
+/// normal user learns what root would accept when they run chvm with sudo.
 pub fn find_chvm_init() -> anyhow::Result<PathBuf> {
-    Ok(find_helper(&CHVM_INIT, &[])?.path)
+    let uids = helper_owners().unwrap_or_else(|| vec![0, nix::unistd::getuid().as_raw()]);
+    Ok(find_helper_owned_by(&CHVM_INIT, &[], Some(&uids))?.path)
 }
 
 /// A host binary that gets copied into guests.
@@ -410,20 +412,27 @@ fn open_rootfs(rootfs_path: &Path) -> anyhow::Result<RootDir> {
 }
 
 fn find_helper(spec: &HelperSpec, extra: &[PathBuf]) -> anyhow::Result<Helper> {
-    let trusted_uids = helper_owners();
+    find_helper_owned_by(spec, extra, helper_owners().as_deref())
+}
+
+fn find_helper_owned_by(
+    spec: &HelperSpec,
+    extra: &[PathBuf],
+    trusted_uids: Option<&[u32]>,
+) -> anyhow::Result<Helper> {
     if let Some((var, path)) = spec
         .env
         .and_then(|var| std::env::var_os(var).map(|path| (var, PathBuf::from(path))))
     {
         anyhow::ensure!(path.is_absolute(), "{var} must be an absolute path");
-        return open_helper(&path, trusted_uids.as_deref())
+        return open_helper(&path, trusted_uids)
             .with_context(|| format!("cannot use {} from {var}", spec.name));
     }
 
     let exe = std::env::current_exe().ok();
     let mut candidates = helper_candidates(spec, exe.as_deref(), &Paths::resolve().base);
     candidates.extend_from_slice(extra);
-    find_helper_in(spec.name, &candidates, trusted_uids.as_deref())
+    find_helper_in(spec.name, &candidates, trusted_uids)
 }
 
 /// Fixed locations of a helper, most specific first. Never the current
