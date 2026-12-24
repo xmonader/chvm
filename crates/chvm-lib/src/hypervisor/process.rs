@@ -1,12 +1,15 @@
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::unistd::Pid;
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
 use crate::error::{ChvmError, Result};
+use crate::network::HeldPorts;
 use crate::utils::{process_matches, processes_where};
 use crate::vm::state::{RootfsType, VmConfig};
 
@@ -146,8 +149,8 @@ pub struct Vmm {
 }
 
 /// Launch cloud-hypervisor in a session of its own, so that neither Ctrl-C nor
-/// a closing terminal reaches it.
-pub fn spawn(config: &VmConfig, vm_dir: &Path, ch_bin: &str) -> Result<Vmm> {
+/// a closing terminal reaches it. It keeps `ports` until it exits.
+pub fn spawn(config: &VmConfig, vm_dir: &Path, ch_bin: &str, ports: HeldPorts) -> Result<Vmm> {
     let console_log = console_log_path(config, vm_dir);
     let stderr_log = vm_dir.join(STDERR_LOG);
     for log in [&console_log, &vm_dir.join(VMM_LOG), &stderr_log] {
@@ -173,10 +176,14 @@ pub fn spawn(config: &VmConfig, vm_dir: &Path, ch_bin: &str) -> Result<Vmm> {
         .stdout(output.try_clone()?)
         .stderr(output)
         .kill_on_drop(false);
-    // SAFETY: setsid(2) and umask(2) are async-signal-safe and touch no
-    // shared state.
+    // SAFETY: setsid(2), umask(2) and fcntl(2) are async-signal-safe and touch
+    // no shared state.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
+            // Only here, so that no other child of ours inherits them.
+            for port in &ports.0 {
+                fcntl(port.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::empty()))?;
+            }
             nix::unistd::setsid()?;
             // Whoever can connect to its sockets controls the VM.
             nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
@@ -515,7 +522,7 @@ mod tests {
 
         fn spawn(&self, script: &str) -> Vmm {
             let bin = crate::utils::test_script(&self.dir.path().join("my-vmm"), script);
-            spawn(&self.config, self.dir.path(), &bin).unwrap()
+            spawn(&self.config, self.dir.path(), &bin, HeldPorts::default()).unwrap()
         }
 
         fn path(&self, name: &str) -> PathBuf {

@@ -224,7 +224,7 @@ Verify it stopped:
 sudo chvm list --all
 ```
 
-The VM should show status `stopped`. Remove it:
+The VM should show status `stopped`, with the exit code of its command. Remove it:
 
 ```bash
 sudo chvm rm tutorial-vm
@@ -294,7 +294,7 @@ sudo chvm exec vm1 hostname
 sudo chvm exec vm2 hostname
 
 # Clean up all at once
-sudo chvm stop vm1 && sudo chvm stop vm2 && sudo chvm stop vm3
+sudo chvm stop vm1 vm2 vm3
 sudo chvm prune    # removes all stopped and failed VMs, after asking
 ```
 

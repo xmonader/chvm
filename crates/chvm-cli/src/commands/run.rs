@@ -25,6 +25,8 @@ use chvm_lib::vsock::proxy::{provide_input, InputEnd};
 pub const EXIT_CHVM_FAILED: i32 = 125;
 /// The workload was killed before it could report a code (128 + SIGKILL).
 const EXIT_KILLED: i32 = 137;
+/// The command does not exist, as in a shell and as reported by the guest.
+const EXIT_NOT_FOUND: i32 = 127;
 /// Nobody reads our output any more (128 + SIGPIPE).
 const EXIT_OUTPUT_CLOSED: i32 = 141;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -33,7 +35,8 @@ const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Most of the boot log to show when a VM fails.
 const MAX_BOOT_TAIL: usize = 16 * 1024;
 
-/// Returns the exit code of the workload, or 0 with `--detach`.
+/// Returns the exit code of the workload. With `--detach`, it is only known if
+/// the command does not exist, and 0 otherwise.
 pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<i32> {
     if args.vm.tty && !args.detach {
         require_terminal("-t")?;
@@ -44,8 +47,11 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
     // Create VM
     announce_pull(manager, &args.vm);
     let state = manager.create(opts).await?;
-    if args.detach {
-        show(format!("{}\n", state.id).as_bytes());
+    // In the foreground, the guest reports this.
+    if let Some(program) = manager.missing_program(&state).filter(|_| args.detach) {
+        eprintln!("Error: {program:?}: command not found in the image");
+        manager.remove(&state.id, true).await?;
+        return Ok(EXIT_NOT_FOUND);
     }
 
     // From here on Ctrl-C must not end chvm before the VM. During the start it
@@ -78,7 +84,8 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
     }
 
     if args.detach {
-        show(format!("Container {} started in background\n", state.name).as_bytes());
+        // Nothing else, for scripts, and only for a VM that exists.
+        show(format!("{}\n", state.id).as_bytes());
         return Ok(0);
     }
 

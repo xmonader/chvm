@@ -12,6 +12,7 @@ use crate::console::exit_code;
 use crate::error::{ChvmError, Result};
 use crate::hypervisor;
 use crate::hypervisor::process::{find_vmms, is_vmm};
+use crate::hypervisor::usage::Usage;
 use crate::network::mycelium::resolve_default_peers;
 use crate::network::{self, NetworkBackend, SetupConfig, SetupOptions};
 use crate::oci;
@@ -19,6 +20,7 @@ use crate::paths::Paths;
 use crate::storage::{self, PrepareConfig, StorageBackend, StorageResult};
 use crate::vm::builder::{generate_vsock_cid, VmBuilder};
 use crate::vm::cleanup;
+use crate::vm::command;
 use crate::vm::fsm;
 use crate::vm::state::*;
 pub use crate::vm::store::StateStore;
@@ -59,6 +61,8 @@ pub struct CreateOptions {
     pub cmd: Vec<String>,
     /// `user[:group]` to run the command as instead of the image's user.
     pub user: Option<String>,
+    /// Directory to run the command in instead of the image's.
+    pub working_dir: Option<String>,
     pub stdio: StdioOptions,
     pub mounts: Vec<MountConfig>,
     pub kernel_path: Option<String>,
@@ -371,6 +375,17 @@ impl VmManager {
         Ok(state)
     }
 
+    /// The program that a VM which has never been started is to run, if it does
+    /// not exist in its image. With volumes this is unknown: it may be in one.
+    pub fn missing_program<'a>(&self, state: &'a RuntimeState) -> Option<&'a str> {
+        let config = &state.vm_config;
+        let known = state.status == VmState::Created && config.mounts.is_empty();
+        let program = config.init.cmd.first().filter(|_| known)?;
+        // Until the first start, this is the root filesystem of the image.
+        command::is_missing(Path::new(&config.rootfs.source), &config.init)
+            .then_some(program.as_str())
+    }
+
     /// An ID that `ensure_distinct` accepts, unless names leave hardly any.
     fn unused_vm_id(&self) -> String {
         let random = || uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
@@ -423,6 +438,8 @@ impl VmManager {
         client: Option<Client>,
     ) -> Result<()> {
         check_volumes(&state.vm_config.mounts)?;
+        // The default kernel may be another one by now.
+        check_memory(&state.vm_config)?;
         self.release_leftovers(state).await?;
         let ch_bin =
             hypervisor::process::resolve_ch_binary(self.config.cloud_hypervisor_bin.as_deref())?;
@@ -469,13 +486,22 @@ impl VmManager {
 
     /// Launch the hypervisor for a fully prepared VM and see it running.
     async fn boot(&mut self, state: &mut RuntimeState, vm_dir: &Path, ch_bin: &str) -> Result<()> {
-        let mut vmm = hypervisor::process::spawn(&state.vm_config, vm_dir, ch_bin)?;
+        let mut vmm = {
+            let network = &state.vm_config.network;
+            let ports = match network.mode {
+                NetworkMode::None => Default::default(),
+                _ => network::hold_ports(&network.port_forwards),
+            };
+            hypervisor::process::spawn(&state.vm_config, vm_dir, ch_bin, ports)?
+        };
         state.vmm_pid = vmm.pid();
         if let Err(e) = self.state_store.save(state) {
             vmm.kill().await;
             return Err(e);
         }
-        vmm.wait_until_running(START_TIMEOUT).await?;
+        vmm.wait_until_running(START_TIMEOUT)
+            .await
+            .map_err(|e| hint_at_memory(e, state.vm_config.memory_mb))?;
 
         state.start_in_progress = false;
         // A completed start cancels any stop request recorded by an earlier
@@ -677,8 +703,11 @@ impl VmManager {
             if state.start_in_progress || (state.status == VmState::Running && vmm_alive(&state)))
     }
 
-    /// Retrieve runtime counters (network, block, etc.) for a running VM.
-    pub async fn stats(&mut self, id_or_name: &str) -> Result<(RuntimeState, serde_json::Value)> {
+    /// What a running VM uses, and its runtime counters (network, block, etc.).
+    pub async fn stats(
+        &mut self,
+        id_or_name: &str,
+    ) -> Result<(RuntimeState, Usage, serde_json::Value)> {
         self.refresh_status().await?;
 
         let state = self.state_store.resolve_clone(id_or_name)?;
@@ -699,7 +728,14 @@ impl VmManager {
             }
             Err(err) => return Err(err),
         };
-        Ok((state.clone(), counters))
+        // The VM may end while it is measured.
+        let usage = hypervisor::usage::measure(state.vmm_pid)
+            .await
+            .map_err(|e| match is_vmm(state.vmm_pid, &socket_path) {
+                true => e,
+                false => ChvmError::VmNotRunning,
+            })?;
+        Ok((state, usage, counters))
     }
 
     /// Refresh VM statuses by checking process liveness.
@@ -958,12 +994,22 @@ impl VmManager {
         if let Some(user) = &opts.user {
             builder = builder.user(user.clone());
         }
+        if let Some(dir) = &opts.working_dir {
+            if !dir.starts_with('/') {
+                return Err(ChvmError::ConfigError(format!(
+                    "invalid working directory {dir:?}: must be an absolute path"
+                )));
+            }
+            builder = builder.working_dir(dir.clone());
+        }
         builder = builder.storage_backend(storage_backend);
 
         let vm_config = builder.build(&self.config);
         if let Some(user) = &vm_config.init.user {
             validate_user(user)?;
         }
+        check_vcpus(vm_config.vcpu, online_cpus())?;
+        check_memory(&vm_config)?;
         hypervisor::cmdline::check_length(&expected_cmdline(&vm_config))?;
         Ok(vm_config)
     }
@@ -1341,7 +1387,7 @@ impl VmManager {
             .collect()
     }
 
-    /// Refuse host ports another VM publishes. The caller holds the network
+    /// Refuse host ports another VM publishes or another program listens on. The caller holds the network
     /// allocation lock and has reloaded all states.
     fn check_port_conflicts(&self, state: &RuntimeState) -> Result<()> {
         let others = self
@@ -1353,10 +1399,15 @@ impl VmManager {
             .map(|s| (s.name.as_str(), &s.vm_config.network.port_forwards[..]));
         let conflicts =
             network::find_port_conflicts(&state.vm_config.network.port_forwards, others);
-        if conflicts.is_empty() {
+        let mut list: Vec<String> = conflicts.iter().map(ToString::to_string).collect();
+        // A running VM holds its ports itself.
+        if list.is_empty() {
+            let in_use = network::find_ports_in_use(&state.vm_config.network.port_forwards)?;
+            list.extend(in_use.iter().map(ToString::to_string));
+        }
+        if list.is_empty() {
             return Ok(());
         }
-        let list: Vec<String> = conflicts.iter().map(ToString::to_string).collect();
         Err(ChvmError::NetworkError(list.join("; ")))
     }
 }
@@ -1476,6 +1527,59 @@ fn validate_storage_options(storage_backend: &str, opts: &CreateOptions) -> Resu
         other => Err(ChvmError::ConfigError(format!(
             "invalid storage backend: {other}"
         ))),
+    }
+}
+
+/// More vCPUs than CPUs can never run at the same time. The guest would only
+/// get slower, with vCPUs that wait for others which are not running.
+fn check_vcpus(vcpu: u32, host_cpus: u32) -> Result<()> {
+    if vcpu > host_cpus {
+        return Err(ChvmError::ConfigError(format!(
+            "{vcpu} vCPUs are more than this host has CPUs ({host_cpus})"
+        )));
+    }
+    Ok(())
+}
+
+/// The CPUs of the host, whether this process may use them or not.
+fn online_cpus() -> u32 {
+    // SAFETY: sysconf(3) has no preconditions.
+    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    u32::try_from(cpus)
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(u32::MAX)
+}
+
+/// Refuse less memory than the kernel needs to be loaded.
+fn check_memory(config: &VmConfig) -> Result<()> {
+    let kernel = Path::new(&config.kernel.path);
+    match crate::kernel::required_memory_mb(kernel) {
+        Some(required) if u64::from(config.memory_mb) < required => {
+            Err(ChvmError::ConfigError(format!(
+                "{} MB of memory is not enough: the kernel {} needs at least {required} MB, \
+                 and the workload more",
+                config.memory_mb,
+                kernel.display()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The hypervisor calls a kernel that does not fit into memory invalid.
+fn hint_at_memory(error: ChvmError, memory_mb: u32) -> ChvmError {
+    const PLENTY_MB: u32 = 256;
+    match error {
+        ChvmError::ProcessError(message)
+            if memory_mb < PLENTY_MB && message.contains("Kernel Loader") =>
+        {
+            ChvmError::ProcessError(format!(
+                "{message}\nThe VM may have too little memory for its kernel: \
+                 it has {memory_mb} MB, try --memory {PLENTY_MB}"
+            ))
+        }
+        error => error,
     }
 }
 
@@ -2118,6 +2222,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
@@ -2183,6 +2288,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
@@ -2232,6 +2338,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
@@ -2772,6 +2879,7 @@ mod tests {
             env: vec![],
             cmd: vec![],
             user: None,
+            working_dir: None,
             stdio: StdioOptions::default(),
             mounts: vec![],
             kernel_path: Some(kernel.to_string_lossy().into()),
@@ -2895,14 +3003,20 @@ mod tests {
     }
 
     #[test]
-    fn a_published_port_of_an_active_vm_is_refused() {
+    fn a_published_port_that_is_taken_is_refused() {
+        // A port that nothing on this host uses.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
         let (_tmp, mut manager, _) = creatable();
         let mut web = make_state("vm-a", "web");
-        web.vm_config.network.port_forwards = vec!["8080:80".parse().unwrap()];
+        web.vm_config.network.port_forwards = vec![format!("{port}:80").parse().unwrap()];
         manager.state_store.create(&web).unwrap();
         let mut other = make_state("vm-b", "other");
-        other.vm_config.network.port_forwards = vec!["8080:8000".parse().unwrap()];
+        other.vm_config.network.port_forwards = vec![format!("{port}:8000").parse().unwrap()];
 
+        let err = manager.check_port_conflicts(&other).unwrap_err();
+        assert!(err.to_string().contains("by a program"), "{err}");
+        drop(listener);
         manager.check_port_conflicts(&other).unwrap();
         web.status = VmState::Running;
         manager.state_store.save(&web).unwrap();
@@ -3267,6 +3381,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_working_directory_must_be_absolute() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.working_dir = Some("etc".into());
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("absolute path"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_vm_has_at_most_the_cpus_of_the_host() {
+        check_vcpus(4, 4).unwrap();
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.vcpu = Some(online_cpus() + 1);
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("more than this host has"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn memory_that_does_not_fit_the_kernel_is_refused() {
+        let (tmp, mut manager, mut opts) = creatable();
+        let kernel = tmp.path().join("vmlinux");
+        let segment = (1, 16 << 20, 20 << 20);
+        std::fs::write(&kernel, crate::kernel::tests::vmlinux(&[segment])).unwrap();
+        opts.memory_mb = Some(43);
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(
+            err.contains("43 MB") && err.contains("at least 44 MB"),
+            "{err}"
+        );
+
+        let mut opts = create_options(&kernel, &tmp.path().join("rootfs"));
+        opts.memory_mb = Some(44);
+        let state = manager.create(opts).await.unwrap();
+        // The kernel is replaced by a bigger one.
+        let segment = (1, 16 << 20, 60 << 20);
+        std::fs::write(&kernel, crate::kernel::tests::vmlinux(&[segment])).unwrap();
+        let err = manager.start(&state.id).await.unwrap_err().to_string();
+        assert!(err.contains("at least 84 MB"), "{err}");
+    }
+
+    #[test]
+    fn an_invalid_kernel_with_little_memory_gets_a_hint() {
+        let error = |text: &str| ChvmError::ProcessError(text.into());
+        let invalid = "Kernel Loader: Invalid bzImage";
+        let hint = |e, mb| hint_at_memory(e, mb).to_string().contains("--memory");
+        assert!(hint(error(invalid), 64));
+        assert!(!hint(error(invalid), 512));
+        assert!(!hint(error("no KVM"), 64));
+    }
+
     #[test]
     fn names_are_restricted() {
         for name in ["web", "0", "Web_1.a-b", &"a".repeat(63)] {
@@ -3282,13 +3446,14 @@ mod tests {
         let (tmp, mut manager, mut opts) = creatable();
         let kernel = opts.kernel_path.take();
         manager.config.kernel_path = kernel.clone();
-        manager.config.default_vcpu = 3;
+        let vcpu = online_cpus().min(3);
+        manager.config.default_vcpu = vcpu;
         manager.config.default_memory_mb = 1024;
         manager.config.default_network_mode = "none".into();
         opts.network_mode = None;
         let vm = manager.create(opts).await.unwrap().vm_config;
         assert_eq!(Some(vm.kernel.path), kernel);
-        assert_eq!((vm.vcpu, vm.memory_mb), (3, 1024));
+        assert_eq!((vm.vcpu, vm.memory_mb), (vcpu, 1024));
         assert_eq!(vm.network.mode, NetworkMode::None);
 
         let mut opts = create_options(&tmp.path().join("vmlinux"), &tmp.path().join("rootfs"));

@@ -70,7 +70,7 @@ The rules for the default bridge, in the order a packet meets them. The full tab
 
 So a guest can reach the internet, the host, and what the host can reach, including your local network. Another machine can reach a guest only through published ports, even if it routes the guest subnet through this host. A guest can reach another one only through its published ports, at the host's address.
 
-A published port listens on all addresses of the host. Each rule is tagged with its VM, and stopping a VM removes exactly its rules.
+A published port listens on all addresses of the host. A port that a program of the host listens on is refused. Each rule is tagged with its VM, and stopping a VM removes exactly its rules.
 
 What chvm does **not** provide (and you should not expect):
 

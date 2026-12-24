@@ -17,6 +17,7 @@ pub struct VmBuilder {
     cmd: Vec<String>,
     env: Vec<String>,
     user: Option<String>,
+    working_dir: Option<String>,
     stdio: StdioOptions,
     port_forwards: Vec<PortForward>,
     mounts: Vec<MountConfig>,
@@ -44,6 +45,7 @@ impl VmBuilder {
             cmd: Vec::new(),
             env: Vec::new(),
             user: None,
+            working_dir: None,
             stdio: StdioOptions::default(),
             port_forwards: Vec::new(),
             mounts: Vec::new(),
@@ -109,6 +111,12 @@ impl VmBuilder {
     /// Run the command as `user[:group]` instead of the image's user.
     pub fn user(mut self, user: String) -> Self {
         self.user = Some(user);
+        self
+    }
+
+    /// Run the command in `dir` instead of the image's working directory.
+    pub fn working_dir(mut self, dir: String) -> Self {
+        self.working_dir = Some(dir);
         self
     }
 
@@ -189,15 +197,9 @@ impl VmBuilder {
 
         // Working directory
         let working_dir = self
-            .image_config
-            .as_ref()
-            .and_then(|ic| {
-                if ic.working_dir.is_empty() {
-                    None
-                } else {
-                    Some(ic.working_dir.clone())
-                }
-            })
+            .working_dir
+            .or_else(|| (self.image_config.as_ref()).map(|ic| ic.working_dir.clone()))
+            .filter(|dir| !dir.is_empty())
             .unwrap_or_else(|| "/".into());
 
         let user = self
@@ -545,6 +547,24 @@ mod tests {
 
         let vm_config = builder.build(&config);
         assert_eq!(vm_config.init.working_dir, Some("/app".to_string()));
+    }
+
+    #[test]
+    fn a_given_working_dir_replaces_that_of_the_image() {
+        let image_config = ImageConfig {
+            cmd: vec![],
+            entrypoint: vec![],
+            env: vec![],
+            working_dir: "/app".to_string(),
+            user: String::new(),
+            labels: HashMap::new(),
+        };
+        let init = VmBuilder::new("id".to_string(), "vm".to_string())
+            .image_config(image_config)
+            .working_dir("/srv".to_string())
+            .build(&Config::default())
+            .init;
+        assert_eq!(init.working_dir, Some("/srv".to_string()));
     }
 
     #[test]

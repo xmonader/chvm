@@ -157,7 +157,7 @@ sudo chvm start worker
 sudo chvm stop web
 sudo chvm rm web
 
-# Force remove a running VM
+# Force remove a running VM; start, stop and rm accept several VMs
 sudo chvm rm -f worker
 
 # Remove all stopped and failed VMs (--yes skips the prompt)
@@ -170,8 +170,11 @@ sudo chvm prune
 # List running VMs
 sudo chvm list
 
-# List all VMs (including stopped)
+# List all VMs (including stopped, with their exit codes)
 sudo chvm list --all
+
+# Only the IDs, for scripts
+sudo chvm list -q
 
 # Show detailed VM info as JSON
 sudo chvm inspect myvm
@@ -192,7 +195,7 @@ sudo chvm stats myvm
 sudo chvm stats myvm --json
 ```
 
-The `stats` command shows CPU allocation, memory, network info (mode, IP address, gateway, mycelium IP, RX/TX traffic), and block I/O counters for a running VM.
+The `stats` command shows the CPU and memory that the VM uses on the host, next to what it was given, network info (mode, IP address, gateway, mycelium IP, RX/TX traffic), and block I/O counters for a running VM.
 
 ### Executing Commands
 
@@ -243,13 +246,19 @@ sudo chvm run -d --network none alpine:latest sleep 3600
 
 ```bash
 # Custom CPU and memory
-sudo chvm run --rm --cpus 2 --memory 1024 alpine:latest free -m
+sudo chvm run --rm --cpus 2 --memory 1g alpine:latest free -m
 
 # Environment variables
 sudo chvm run --rm -e DB_HOST=localhost -e DB_PORT=5432 alpine:latest env
 
+# The value DB_HOST has in the environment of chvm, which sudo filters
+sudo --preserve-env=DB_HOST chvm run --rm -e DB_HOST alpine:latest env
+
 # Another user than the image's
 sudo chvm run --rm --user nobody alpine:latest id
+
+# In another directory than the image's
+sudo chvm run --rm -w /etc alpine:latest ls
 ```
 
 ### Storage

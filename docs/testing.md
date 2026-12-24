@@ -72,7 +72,7 @@ tests/
   07_attach.expect         # Interactive attach (expect)
   08_networking.sh         # TAP networking, NAT, DNS
   09_port_forwarding.sh    # Port forward configuration
-  10_resources.sh          # CPU, memory, env
+  10_resources.sh          # CPU, memory, env, working directory
   11_storage.sh            # Reading host directories through volumes
   12_kernel.sh             # Kernel management
   13_mycelium.sh           # Mycelium networking (mycelium binary)
@@ -86,7 +86,7 @@ tests/
   21_volumes.sh            # Volume writes, :ro, volumes after a restart
   22_graceful_stop.sh      # The workload gets SIGTERM on stop
   23_disk_size.sh          # --disk-size
-  24_published_ports.sh    # Traffic through ports, port conflicts
+  24_published_ports.sh    # Traffic through ports, conflicts with VMs and programs
   25_restart_resources.sh  # Restarts leak no TAPs, rules or processes
   26_storage_quota.sh      # --storage-quota keeps its data
   27_group_access.sh       # permissions, and what the chvm group and others can see

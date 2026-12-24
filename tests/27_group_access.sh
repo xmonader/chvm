@@ -7,7 +7,7 @@ test_start "27 — Group Access"
 
 VM="${TEST_PREFIX}-group"
 SECRET="s3cret-$$"
-require_vm "$VM" -e "TOKEN=$SECRET" alpine:latest \
+require_vm "$VM" -p 18027:80 -e "TOKEN=$SECRET" alpine:latest \
     sh -c 'echo log-marker; sleep 3600' "$SECRET"
 id=$(vm_field "$VM" .id)
 vm_dir="$CHVM_HOME/vms/$id"
@@ -53,6 +53,8 @@ as_member() { setpriv --reuid=65534 --regid=65534 --groups="$(getent group chvm 
 as_stranger() { setpriv --reuid=65534 --regid=65534 --clear-groups "$@"; }
 
 assert_output "A member can list VMs" "$VM" as_member "$bindir/chvm" list
+assert_output "A member can list IDs" "$id" as_member "$bindir/chvm" list -q
+assert_output "A member sees published ports" "18027->80/tcp" as_member "$bindir/chvm" list
 assert_output "A member can list images" "alpine" as_member "$bindir/chvm" images
 assert_output "A member can see events" "running" as_member "$bindir/chvm" events "$VM"
 assert_output "A member can read logs" "log-marker" as_member "$bindir/chvm" logs "$VM"

@@ -102,15 +102,16 @@ All options of chvm must come **before** the image. Everything after the image i
 | Option                               | Default        | Description                                          |
 | ------------------------------------ | -------------- | ---------------------------------------------------- |
 | `--name <NAME>`                      | auto-generated | VM name                                              |
-| `--cpus <N>`                         | 1              | Number of vCPUs                                      |
-| `--memory <N>`                       | 512            | Memory in MB                                         |
+| `--cpus <N>`                         | 1              | Number of vCPUs, at most the CPUs of the host        |
+| `--memory <SIZE>`                    | 512            | Memory in MB, or with a suffix: `512m`, `1g`         |
 | `--storage <TYPE>`                   | virtiofs       | Storage backend: `block` or `virtiofs`               |
 | `--disk-size <SIZE>`                 |                | Root disk size, `block` only (`2G`, `1536M`)         |
 | `--storage-quota <SIZE>`             |                | Limit on what the guest can write to its root filesystem, `virtiofs` only |
 | `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, or `none`           |
 | `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable) |
-| `-e, --env <KEY=VALUE>`              |                | Environment variable (repeatable)                    |
+| `-e, --env <NAME[=VALUE]>`           |                | Environment variable (repeatable), see [below](#environment-of-the-command) |
 | `-u, --user <USER[:GROUP]>`          | image's user   | User to run the command as, by name or ID            |
+| `-w, --workdir <DIR>`                | image's        | Directory to run the command in; must exist in the guest |
 | `-v, --volume <HOST:GUEST[:ro]>`     |                | Volume mount (repeatable)                            |
 | `--kernel <PATH>`                    |                | Custom kernel path                                   |
 | `-d, --detach`                       | false          | Run in background                                    |
@@ -120,6 +121,10 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--rm`                               | false          | Remove VM when it exits                              |
 | `--rootfs <DIR>`                     |                | Use local rootfs directory; `<IMAGE>` is still required, but ignored |
 | `--mycelium-peers <ADDR>`            | from config    | Mycelium peer addresses (repeatable), only with `--network mycelium` |
+
+`--memory` must have room for the guest's kernel: at least 45 MB for the custom kernel, and about 82 MB for one extracted from an Ubuntu host. Less is refused with the exact minimum. The workload needs memory on top of that.
+
+Suffixes of sizes are `k`, `m`, `g` and `t`, in upper or lower case, for powers of 1024. Without one, `--memory` is in MB, and `--disk-size` and `--storage-quota` are in bytes.
 
 Defaults for `--cpus`, `--memory`, `--storage`, `--disk-size`, `--storage-quota`, `--network` and `--kernel` can be set in [config.json](#configjson). The command, environment and settings are passed on the kernel command line, which is limited to 2047 bytes; a VM that exceeds it is refused.
 
@@ -146,6 +151,21 @@ chvm run -d \
   -v /data/app:/app \
   alpine:latest /app/server
 ```
+
+With `-d`, `chvm run` prints only the VM ID, once the VM runs.
+
+#### Environment of the Command
+
+`-e NAME=VALUE` sets a variable. `-e NAME` passes on the value it has in chvm's own environment, and does nothing if it is not set there. Values set with `-e` override those of the image.
+
+`sudo` and `doas` remove most variables before chvm sees them, so with `-e NAME` keep the variable explicitly:
+
+```bash
+export API_URL=http://192.168.200.1:9000
+sudo --preserve-env=API_URL chvm run --rm -e API_URL alpine:latest env
+```
+
+This does not make a value secret, see [Known limitations](security.md#known-limitations).
 
 #### Input and Output
 
@@ -177,6 +197,8 @@ A foreground `chvm run` exits with the code of the guest's command. Other codes:
 | 128+n | The command was killed by signal n |
 | 137  | The VM was killed before the command reported a code |
 
+With `-d`, `chvm run` exits with 0 as soon as the VM runs. How the command ends is shown by `chvm list --all`. The exception is a command that does not exist in the image: `chvm run -d` then exits with 127 and leaves no VM. This is not checked if the VM has volumes, which may contain the command.
+
 A VM that fails to start is removed, with or without `--rm`, and the end of its logs is printed. If the command cannot be started, the reason is on stderr.
 
 ---
@@ -189,7 +211,7 @@ Create a VM without starting it.
 chvm create [OPTIONS] <IMAGE> [CMD...]
 ```
 
-Takes the same options as `chvm run` except `-d`, `--rm` and `--show-boot`. The VM is created in `Created` state and can be started later with `chvm start`.
+Takes the same options as `chvm run` except `-d`, `--rm` and `--show-boot`. Prints only the ID of the VM, which is created in `Created` state and can be started later with `chvm start`.
 
 ```bash
 chvm create --name worker alpine:latest /usr/bin/worker
@@ -200,38 +222,40 @@ chvm start worker
 
 ### chvm start
 
-Start a created, stopped or failed VM.
+Start created, stopped or failed VMs.
 
 ```
-chvm start <CONTAINER>
+chvm start <CONTAINER>...
 ```
 
 `<CONTAINER>` can be the VM name, full ID, or a unique ID prefix.
+
+`start`, `stop` and `rm` accept several VMs and handle them one after the other. They print each one that is done, go on after a failure, and exit with 1 if there was any.
 
 ---
 
 ### chvm stop
 
-Stop a running VM.
+Stop running VMs.
 
 ```
-chvm stop [-t SECONDS] <CONTAINER>
+chvm stop [-t SECONDS] <CONTAINER>...
 ```
 
 | Option                 | Default | Description                                                   |
 | ---------------------- | ------- | ------------------------------------------------------------- |
-| `-t, --time <SECONDS>` | 20      | How long the guest may take to shut down; `0` forces it at once |
+| `-t, --time <SECONDS>` | 20      | How long each guest may take to shut down; `0` forces it at once |
 
-The guest is asked to shut down: the command gets SIGTERM, and SIGKILL if it is still running after three quarters of `--time` (or 5 seconds before its end, if that is later). The rest of the time is for ending other processes, syncing the filesystems and powering off. If the VM is still running 2 seconds after `--time`, or the guest does not answer, the hypervisor is shut down, which is like cutting the power.
+The guest is asked to shut down: the command gets SIGTERM (also SIGHUP if it has a terminal and ignores SIGTERM, as an interactive shell does), and SIGKILL if it is still running after three quarters of `--time` (or 5 seconds before its end, if that is later). The rest of the time is for ending other processes, syncing the filesystems and powering off. If the VM is still running 2 seconds after `--time`, or the guest does not answer, the hypervisor is shut down, which is like cutting the power.
 
 ---
 
 ### chvm rm
 
-Remove a VM.
+Remove VMs.
 
 ```
-chvm rm [-f] <CONTAINER>
+chvm rm [-f] <CONTAINER>...
 ```
 
 | Option        | Description                          |
@@ -241,6 +265,7 @@ chvm rm [-f] <CONTAINER>
 ```bash
 chvm rm myvm           # Remove stopped VM
 chvm rm -f myvm        # Force remove running VM
+chvm rm web db         # Remove several
 ```
 
 ---
@@ -255,7 +280,7 @@ chvm exec [OPTIONS] <CONTAINER> <CMD...>
 
 | Option                  | Description                           |
 | ----------------------- | ------------------------------------- |
-| `-e, --env <KEY=VALUE>` | Set environment variable (repeatable) |
+| `-e, --env <NAME[=VALUE]>` | Set environment variable (repeatable). Without a value, pass on [that of chvm](#environment-of-the-command) |
 | `-w, --workdir <DIR>`   | Set working directory                 |
 | `-i, --interactive`     | Pass stdin to the command             |
 | `-t, --tty`             | Run the command in a terminal         |
@@ -324,22 +349,24 @@ Use this as the first diagnostic step when a VM won't boot, when `chvm attach` c
 List VMs.
 
 ```
-chvm list [-a]
+chvm list [-a] [-q]
 ```
 
 Aliases: `chvm ps`, `chvm ls`
 
-| Option      | Description                          |
-| ----------- | ------------------------------------ |
-| `-a, --all` | Show all VMs (default: running only) |
+| Option        | Description                          |
+| ------------- | ------------------------------------ |
+| `-a, --all`   | Show all VMs (default: running only) |
+| `-q, --quiet` | Print only the IDs                   |
 
-A VM that ended by itself or was stopped is `stopped`, whatever its exit code. A VM that crashed or could not start is `failed`.
+A VM that ended by itself or was stopped is `stopped`, followed by the exit code of its command, if it reported one: `stopped (3)`. A VM that crashed or could not start is `failed`. `PORTS` shows the published ports of running VMs, as `HOST->GUEST/PROTOCOL`.
 
 ```bash
 chvm list              # Running VMs only
 chvm list --all        # All VMs including stopped
 chvm ps                # Alias
 chvm ls -a             # Alias with --all
+chvm rm -f $(chvm list -aq)   # Remove all VMs
 ```
 
 ---
@@ -398,13 +425,17 @@ Show resource usage of a running VM: CPU, memory, network and block I/O.
 chvm stats [--json] <CONTAINER>
 ```
 
+CPU and memory are those of the VM's hypervisor process, measured over half a second. 100% CPU is one CPU of the host, so a VM with 2 vCPUs can use 200%. The memory is what the VM really takes on the host, including the page cache of the guest, which rarely gives back what it has used once. For the view from inside, run `chvm exec <CONTAINER> free -m`. The `virtiofsd` processes of the VM are not included.
+
+`--json` prints the same as `cpu_percent`, `cpu_seconds`, `memory_used_bytes` and `counters`.
+
 Needs root, because it asks the hypervisor.
 
 ---
 
 ### chvm events
 
-Show the state transitions of a VM with their times and reasons. The last 32 are kept.
+Show the state transitions of a VM with their times (UTC) and reasons. The last 32 are kept.
 
 ```
 chvm events <CONTAINER>
@@ -589,7 +620,11 @@ chvm run -d --name web -p 8080:80 -p 8443:443 alpine:latest sleep 3600
 chvm run -d --name dns -p 5353:53/udp alpine:latest sleep 3600
 ```
 
-This creates iptables DNAT rules that forward traffic from the host port to the VM's assigned IP and guest port. The port is reachable from other machines, from the host (including `127.0.0.1`, but not IPv6 `::1`), and from other VMs through the host's address. Rules are automatically cleaned up when the VM is stopped or removed. A VM does not start if another active VM publishes the same port.
+This creates iptables DNAT rules that forward traffic from the host port to the VM's assigned IP and guest port. The port is reachable from other machines, from the host (including `127.0.0.1`, but not IPv6 `::1`), and from other VMs through the host's address. Rules are automatically cleaned up when the VM is stopped or removed.
+
+A VM does not start if a host port is taken, by another active VM or by any program that listens on it, because the rules would take over its traffic. It does not matter which IPv4 address the program listens on, except that addresses in `127.0.0.0/8` other than `127.0.0.1` are left alone: the resolver on `127.0.0.53:53` does not get in the way of `-p 53:53/udp`. A program that listens only on IPv6 does not either.
+
+While the VM runs, its `cloud-hypervisor` process holds the port, so a program that wants to listen on it later fails with "Address already in use". This is not possible if something like that resolver or an outgoing connection uses the same port number; then a program started later gets no traffic on the published port.
 
 > **Docker hosts:** if `net.bridge.bridge-nf-call-iptables` is 1, as Docker usually sets it, VMs cannot reach each other's published ports. Access from the host and from other machines is not affected. `chvm doctor` reports this.
 
@@ -898,7 +933,7 @@ The bridge and the rules shared by all VMs are checked and repaired whenever a V
 
 ### Kernel
 
-**Kernel module injection uses the host kernel version.** chvm injects vsock/virtiofs modules from `/lib/modules/$(uname -r)/`. If you boot the VM with a different kernel version (e.g., a custom-built kernel), these modules will fail to load due to version mismatch. This does not affect custom kernels, which have all drivers built in.
+**Kernel module injection uses the host kernel version.** chvm injects vsock/virtiofs modules from `/lib/modules/$(uname -r)/`. If you boot the VM with a different kernel version (e.g., a custom-built kernel), these modules will fail to load due to version mismatch, and the guest init warns about those whose driver is missing. This does not affect custom kernels, which have all drivers built in.
 
 **`chvm kernel check` needs the kernel's config.** It is read from the kernel itself (`CONFIG_IKCONFIG=y`), or from `/proc/config.gz` or `/boot/config-<release>` if they belong to the same release. Otherwise the capabilities are unknown, even if the kernel is functional.
 

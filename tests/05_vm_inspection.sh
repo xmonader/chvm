@@ -10,6 +10,7 @@ require_vm "$VM" alpine:latest sh -c 'echo log-marker; sleep 3600'
 
 assert_success "chvm list shows the running VM" vm_listed "$VM"
 assert_success "chvm list --all shows the running VM" vm_listed "$VM" --all
+assert_eq "chvm list -q prints only the ID" "$(vm_field "$VM" .id)" "$("$CHVM" list -q)"
 
 assert_eq "inspect reports the name" "$VM" "$(vm_field "$VM" .name)"
 assert_eq "inspect reports the image" "alpine:latest" "$(vm_field "$VM" .image_ref)"
@@ -27,5 +28,10 @@ assert_success "chvm stop succeeds" "$CHVM" stop "$VM"
 assert_failure "A stopped VM is not in 'chvm list'" vm_listed "$VM"
 assert_success "A stopped VM is in 'chvm list --all'" vm_listed "$VM" --all
 assert_eq "A stopped VM is reported as stopped" "stopped" "$(vm_status "$VM")"
+
+VM="${TEST_PREFIX}-code"
+"$CHVM" run -d --network none --name "$VM" alpine:latest sh -c 'exit 3' >/dev/null 2>&1 || true
+assert_success "The VM ends by itself" wait_vm_stopped "$VM"
+assert_output "list --all shows the exit code" "stopped (3)" "$CHVM" list --all
 
 test_end

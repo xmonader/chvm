@@ -36,18 +36,24 @@ pub fn execute(command: &Commands) -> anyhow::Result<()> {
 }
 
 fn list_vms(published: &Published, args: &ListArgs) -> anyhow::Result<()> {
-    list::print_header();
+    list::print_header(args);
     for vm in published.vms()? {
         if args.all || vm.status == VmState::Running {
-            list::print_vm(&list::Row {
-                id: &vm.id,
-                name: &vm.name,
-                image: &vm.image_ref,
-                status: vm.status,
-                created_at: vm.created_at,
-                vcpu: vm.vm_config.vcpu,
-                memory_mb: vm.vm_config.memory_mb,
-            });
+            list::print_vm(
+                args,
+                &list::Row {
+                    id: &vm.id,
+                    name: &vm.name,
+                    image: &vm.image_ref,
+                    status: vm.status,
+                    exit_code: vm.exit_code,
+                    created_at: vm.created_at,
+                    vcpu: vm.vm_config.vcpu,
+                    memory_mb: vm.vm_config.memory_mb,
+                    network: vm.vm_config.network.mode,
+                    ports: &vm.vm_config.network.port_forwards,
+                },
+            );
         }
     }
     Ok(())

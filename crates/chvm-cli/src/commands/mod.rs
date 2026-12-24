@@ -23,7 +23,10 @@ pub mod stats;
 pub mod stop;
 pub mod version;
 
+use std::ffi::OsString;
+
 use crate::cli::VmArgs;
+use chvm_lib::error::ChvmError;
 use chvm_lib::oci::{registry_from_image_ref, resolve_credentials};
 use chvm_lib::vm::manager::CreateOptions;
 use chvm_lib::vm::state::{MountConfig, PortForward, StdioOptions};
@@ -48,6 +51,33 @@ pub fn truncate(s: &str, max: usize) -> String {
     format!("{}...", &s[..end])
 }
 
+/// Reports on a command with several VMs, which goes on after a failure.
+#[derive(Default)]
+pub struct Outcomes {
+    failed: bool,
+}
+
+impl Outcomes {
+    /// Print `vm` if all went well with it, or else why not.
+    pub fn add(&mut self, vm: &str, result: Result<(), ChvmError>) {
+        match result {
+            Ok(()) => println!("{vm}"),
+            Err(e) => {
+                eprintln!("Error: {vm}: {e}");
+                self.failed = true;
+            }
+        }
+    }
+
+    /// Exits with 1 if anything failed, which has been reported already.
+    pub fn finish(self) -> anyhow::Result<()> {
+        if self.failed {
+            std::process::exit(1);
+        }
+        Ok(())
+    }
+}
+
 /// Fail if stdin is not a terminal, which `what` needs.
 pub fn require_terminal(what: &str) -> anyhow::Result<()> {
     if chvm_lib::terminal::on_stdin() {
@@ -60,9 +90,37 @@ pub fn require_terminal(what: &str) -> anyhow::Result<()> {
 
 /// Announce a download before `run` or `create`, which else seem to hang.
 pub fn announce_pull(manager: &VmManager, args: &VmArgs) {
-    if args.rootfs.is_none() && manager.image_cache.get(&args.image).is_err() {
-        eprintln!("Image {} is not cached, pulling it", args.image);
+    if args.rootfs.is_none() && manager.image_cache.get(args.image()).is_err() {
+        eprintln!("Image {} is not cached, pulling it", args.image());
     }
+}
+
+/// The variables of `-e` options as `NAME=VALUE`. Like docker, take the value of
+/// a mere `NAME` from our own environment, and leave it out if it has none.
+pub fn resolve_env(vars: &[String]) -> anyhow::Result<Vec<String>> {
+    resolve_env_from(vars, |name| std::env::var_os(name))
+}
+
+fn resolve_env_from(
+    vars: &[String],
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> anyhow::Result<Vec<String>> {
+    let mut resolved = Vec::new();
+    for var in vars {
+        let name = var.split_once('=').map_or(var.as_str(), |(name, _)| name);
+        if name.is_empty() {
+            anyhow::bail!("invalid environment variable {var:?}: it has no name");
+        }
+        if name.len() < var.len() {
+            resolved.push(var.clone());
+        } else if let Some(value) = lookup(name) {
+            let value = value.into_string().map_err(|_| {
+                anyhow::anyhow!("the value of the environment variable {name} is not valid UTF-8")
+            })?;
+            resolved.push(format!("{name}={value}"));
+        }
+    }
+    Ok(resolved)
 }
 
 /// Build CreateOptions from the arguments of `run` or `create`.
@@ -85,7 +143,7 @@ pub fn build_create_options(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e: String| anyhow::anyhow!(e))?;
 
-    let registry = registry_from_image_ref(&args.image);
+    let registry = registry_from_image_ref(args.image());
     let credentials = resolve_credentials(&registry);
 
     Ok(CreateOptions {
@@ -93,7 +151,7 @@ pub fn build_create_options(
         image_ref: if args.rootfs.is_some() {
             None
         } else {
-            Some(args.image.clone())
+            Some(args.image().to_string())
         },
         rootfs_path: args.rootfs.clone(),
         vcpu: args.cpus,
@@ -103,9 +161,10 @@ pub fn build_create_options(
         writable_quota_bytes: args.storage_quota,
         network_mode: args.network,
         port_forwards,
-        env: args.env.clone(),
-        cmd: args.cmd.clone(),
+        env: resolve_env(&args.env)?,
+        cmd: args.cmd().to_vec(),
         user: args.user.clone(),
+        working_dir: args.workdir.clone(),
         stdio: StdioOptions {
             stdin: args.interactive,
             tty: args.tty,
@@ -132,6 +191,27 @@ mod tests {
             Ok(_) => unreachable!(),
             Err(e) => panic!("{e}"),
         }
+    }
+
+    #[test]
+    fn variables_without_a_value_come_from_our_environment() {
+        let resolve = |vars: &[&str]| {
+            let vars: Vec<String> = vars.iter().map(ToString::to_string).collect();
+            resolve_env_from(&vars, |name| match name {
+                "SET" => Some("a=b c".into()),
+                "EMPTY" => Some("".into()),
+                "BINARY" => Some(std::os::unix::ffi::OsStringExt::from_vec(vec![0xff])),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            resolve(&["SET", "UNSET", "EMPTY", "X=", "SET=own=1"]).unwrap(),
+            ["SET=a=b c", "EMPTY=", "X=", "SET=own=1"]
+        );
+        for bad in ["", "=", "=x"] {
+            assert!(resolve(&[bad]).unwrap_err().to_string().contains("no name"));
+        }
+        assert!(resolve(&["BINARY"]).is_err());
     }
 
     #[test]

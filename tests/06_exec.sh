@@ -21,6 +21,8 @@ assert_output "exec -e sets an environment variable" "FOO=bar" \
     "$CHVM" exec -e FOO=bar "$VM" -- env
 assert_eq "exec -w sets the working directory" "/tmp" \
     "$("$CHVM" exec -w /tmp "$VM" -- pwd 2>/dev/null | clean_output)"
+# There is no command -w in the guest.
+assert_exit "Options after the VM name belong to the command" 127 "$CHVM" exec "$VM" -w /tmp pwd
 assert_exit "exec returns the exit code of the command" 7 exec_in "$VM" sh -c 'exit 7'
 assert_exit "exec false exits with 1" 1 exec_in "$VM" false
 

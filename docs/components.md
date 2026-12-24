@@ -58,8 +58,8 @@ CLI arguments > OCI image config > Global defaults
 | ----------- | ------------ | ----------------- | ---------------------------------------- |
 | Command     | `cmd` args (replace both) | Entrypoint + Cmd | `/bin/sh`                    |
 | User        | `--user`     | Config.User       | root                                     |
-| Env vars    | `-e KEY=VAL` (per variable) | Config.Env | PATH, HOME, TERM                 |
-| Working dir | (from image) | Config.WorkingDir | `/`                                      |
+| Env vars    | `-e NAME[=VAL]` (per variable) | Config.Env | PATH, HOME, TERM                 |
+| Working dir | `--workdir`  | Config.WorkingDir | `/`                                      |
 | vCPUs       | `--cpus`     |                   | `config.default_vcpu` (1)                |
 | Memory      | `--memory`   |                   | `config.default_memory_mb` (512)         |
 | Network     | `--network`  |                   | `config.default_network_mode` (tap)      |
@@ -279,6 +279,8 @@ For each `-p HOST:GUEST` mapping:
 2. **OUTPUT DNAT**: The same for connections from the host itself, including to `127.0.0.1`
 3. **POSTROUTING MASQUERADE**: For connections from `127.0.0.1` and from other guests, so that replies come back through the host
 4. **CHVM-PUB-chvm0 ACCEPT**: Lets the forwarded connection through to the guest
+
+A start is refused if a program of the host listens on the port. While the VM runs, its hypervisor process holds a socket on it, so that no program takes it later.
 
 Connections to `127.0.0.1` need `route_localnet` on the bridge. It is set when the first port is published, together with rules that drop packets with loopback addresses arriving from any other interface.
 

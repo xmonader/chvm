@@ -51,7 +51,7 @@ fn main() {
             init_failed(&format!("cannot mount the root filesystem: {e}"));
         }
     } else {
-        println!("[init] Rootfs already mounted (block device boot)");
+        println!("[init] Rootfs already mounted by the kernel");
     }
 
     let config = cmdline_parser::load_config().unwrap_or_else(|e| init_failed(&e));
@@ -187,8 +187,11 @@ fn load_kernel_modules() {
                 println!("[init] Loaded module: {module_file}");
             } else {
                 let errno = std::io::Error::last_os_error();
-                // EEXIST means already loaded — not an error
-                if errno.raw_os_error() != Some(libc::EEXIST) {
+                // EEXIST means already loaded — not an error. Neither is a
+                // module that the kernel has built in.
+                if errno.raw_os_error() != Some(libc::EEXIST)
+                    && !helpers::has_module_driver(module_file)
+                {
                     eprintln!("[init] Warning: Failed to load {module_file}: {errno}");
                 }
             }

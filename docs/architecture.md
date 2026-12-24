@@ -110,14 +110,17 @@ chvm-lib/src/
     store.rs        # State files on disk and their locks
     builder.rs      # VmBuilder: merges CLI args + image config + defaults
     manager.rs      # VmManager: create, start, stop, rm, list, exec, attach
+    command.rs      # Whether the command of a new VM exists in its image
     cleanup.rs      # Release virtiofsd processes and mounts of a VM
   hypervisor/
     api.rs          # Cloud Hypervisor REST API client (Unix socket)
     cmdline.rs      # Kernel command line builder with base64 encoding
     process.rs      # CH process launch, discovery, lifecycle
+    usage.rs        # CPU and memory use of the CH process
   kernel/
     manager.rs      # Kernel selection, capability detection
     extract.rs      # Extraction of vmlinux from the host's kernel image
+    memory.rs       # How much memory a kernel needs
   network/
     mod.rs          # Documentation of the complete firewall rule set
     traits.rs       # NetworkBackend trait
@@ -125,7 +128,8 @@ chvm-lib/src/
     tap.rs          # TAP device backend
     mycelium.rs     # Mycelium overlay network backend
     rules.rs        # iptables and ebtables rules
-    ports.rs        # Port forward validation and conflicts
+    ports.rs        # Port forward validation and conflicts between VMs
+    host_ports.rs   # Ports used by other programs, and holding published ones
     ownership.rs    # Record of what a VM owns, and its removal
     gc.rs           # Garbage collection for `doctor --gc`
     exec.rs         # Running ip, iptables and ebtables
@@ -274,7 +278,7 @@ command <--pipe or PTY--- chvm-init <--vsock port 1024--- chvm run -i
 
 `chvm stop` gets less gentle step by step, and moves on as soon as the hypervisor has exited:
 
-1. Ask the guest over vsock port 1024 to shut down (up to 3 seconds for the acknowledgement). `chvm-init` sends SIGTERM to the command, and SIGKILL when most of the `--time` is used up, then powers off as usual.
+1. Ask the guest over vsock port 1024 to shut down (up to 3 seconds for the acknowledgement). `chvm-init` sends SIGTERM to the command (also SIGHUP if it has a terminal and ignores SIGTERM, as an interactive shell does), and SIGKILL when most of the `--time` is used up, then powers off as usual.
 2. Wait for the hypervisor to exit, for `--time` seconds (default 20).
 3. `vmm.shutdown` through the API (5 seconds). The guest gets no more notice, but the hypervisor closes its disk images.
 4. SIGTERM to the hypervisor (3 seconds), then SIGKILL (5 seconds).

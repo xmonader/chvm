@@ -44,6 +44,21 @@ fn parse_size_bytes(raw: &str) -> std::result::Result<u64, String> {
     }
 }
 
+/// A plain number is in MB, as in the config.
+fn parse_memory_mb(raw: &str) -> std::result::Result<u32, String> {
+    const MB: u64 = 1024 * 1024;
+    let mb = if raw.bytes().all(|b| b.is_ascii_digit()) {
+        parse_size_bytes(raw)?
+    } else {
+        match parse_size_bytes(raw)? {
+            bytes if bytes % MB == 0 => bytes / MB,
+            _ => return Err(format!("not a whole number of MB: {raw}")),
+        }
+    };
+    mb.try_into()
+        .map_err(|_| format!("size is too large: {raw}"))
+}
+
 fn complete_vm(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return vec![];
@@ -92,13 +107,13 @@ pub enum Commands {
     /// Create a container without starting it
     Create(CreateArgs),
 
-    /// Start a stopped container
+    /// Start stopped containers
     Start(StartArgs),
 
-    /// Stop a running container
+    /// Stop running containers
     Stop(StopArgs),
 
-    /// Remove a container
+    /// Remove containers
     Rm(RmArgs),
 
     /// Execute a command in a running container
@@ -195,8 +210,8 @@ pub struct VmArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub cpus: Option<u32>,
 
-    /// Memory in MB [default: default_memory_mb of the config, or 512]
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    /// Memory in MB, or with a suffix (for example: 512m, 1g) [default: default_memory_mb of the config, or 512]
+    #[arg(long, value_name = "SIZE", value_parser = parse_memory_mb)]
     pub memory: Option<u32>,
 
     /// Storage backend [default: default_storage_backend of the config, or virtiofs]
@@ -219,8 +234,8 @@ pub struct VmArgs {
     #[arg(short, long)]
     pub publish: Vec<String>,
 
-    /// Environment variables (KEY=VALUE)
-    #[arg(short, long)]
+    /// Environment variable; without =VALUE, the one that chvm itself has
+    #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
 
     /// Keep the command's stdin open and connect it to ours
@@ -234,6 +249,10 @@ pub struct VmArgs {
     /// User to run the command as (USER[:GROUP], default: the image's user)
     #[arg(short, long)]
     pub user: Option<String>,
+
+    /// Working directory of the command (default: the image's)
+    #[arg(short, long, value_name = "DIR")]
+    pub workdir: Option<String>,
 
     /// Volume mounts (HOST:GUEST[:ro])
     #[arg(short = 'v', long)]
@@ -251,26 +270,48 @@ pub struct VmArgs {
     #[arg(long)]
     pub mycelium_peers: Vec<String>,
 
-    /// Image reference
-    pub image: String,
+    /// Image reference, and the command to run with its arguments. Options of
+    /// chvm go before the image
+    #[arg(required = true, trailing_var_arg = true, value_names = ["IMAGE", "CMD"])]
+    image_and_cmd: Vec<String>,
+}
 
-    /// Command to run, with its arguments; options of chvm go before the image
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub cmd: Vec<String>,
+impl VmArgs {
+    pub fn image(&self) -> &str {
+        split_command(&self.image_and_cmd).0
+    }
+
+    pub fn cmd(&self) -> &[String] {
+        split_command(&self.image_and_cmd).1
+    }
+}
+
+/// Split what is run from the command that follows, with or without a `--`
+/// between them.
+///
+/// clap has them as one argument. It would take an option between two
+/// arguments for one of chvm.
+fn split_command(args: &[String]) -> (&str, &[String]) {
+    let (target, cmd) = args.split_first().expect("required by clap");
+    let cmd = match cmd {
+        [separator, cmd @ ..] if separator == "--" => cmd,
+        cmd => cmd,
+    };
+    (target, cmd)
 }
 
 #[derive(clap::Args)]
 pub struct StartArgs {
-    /// Container ID or name
-    #[arg(add = ArgValueCompleter::new(complete_vm))]
-    pub container: String,
+    /// Container IDs or names
+    #[arg(required = true, value_name = "CONTAINER", add = ArgValueCompleter::new(complete_vm))]
+    pub containers: Vec<String>,
 }
 
 #[derive(clap::Args)]
 pub struct StopArgs {
-    /// Container ID or name
-    #[arg(add = ArgValueCompleter::new(complete_vm))]
-    pub container: String,
+    /// Container IDs or names
+    #[arg(required = true, value_name = "CONTAINER", add = ArgValueCompleter::new(complete_vm))]
+    pub containers: Vec<String>,
 
     /// Seconds to let the guest shut down before forcing it; 0 forces it at once
     #[arg(short, long, value_name = "SECONDS", default_value_t = DEFAULT_STOP_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(..=86400))]
@@ -279,9 +320,9 @@ pub struct StopArgs {
 
 #[derive(clap::Args)]
 pub struct RmArgs {
-    /// Container ID or name
-    #[arg(add = ArgValueCompleter::new(complete_vm))]
-    pub container: String,
+    /// Container IDs or names
+    #[arg(required = true, value_name = "CONTAINER", add = ArgValueCompleter::new(complete_vm))]
+    pub containers: Vec<String>,
 
     /// Force removal of running container
     #[arg(short, long)]
@@ -289,11 +330,16 @@ pub struct RmArgs {
 }
 
 #[derive(clap::Args)]
-#[command(trailing_var_arg = true)]
 pub struct ExecArgs {
-    /// Container ID or name
-    #[arg(add = ArgValueCompleter::new(complete_vm))]
-    pub container: String,
+    /// Container ID or name, and the command to execute with its arguments.
+    /// Options of chvm go before the container
+    #[arg(
+        required = true,
+        trailing_var_arg = true,
+        value_names = ["CONTAINER", "CMD"],
+        add = ArgValueCompleter::new(complete_vm)
+    )]
+    container_and_cmd: Vec<String>,
 
     /// Pass our stdin on to the command
     #[arg(short, long)]
@@ -303,17 +349,23 @@ pub struct ExecArgs {
     #[arg(short, long)]
     pub tty: bool,
 
-    /// Command to execute
-    #[arg(allow_hyphen_values = true)]
-    pub cmd: Vec<String>,
-
-    /// Environment variables
-    #[arg(short, long)]
+    /// Environment variable; without =VALUE, the one that chvm itself has
+    #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
 
     /// Working directory
     #[arg(short, long)]
     pub workdir: Option<String>,
+}
+
+impl ExecArgs {
+    pub fn container(&self) -> &str {
+        split_command(&self.container_and_cmd).0
+    }
+
+    pub fn cmd(&self) -> &[String] {
+        split_command(&self.container_and_cmd).1
+    }
 }
 
 #[derive(clap::Args)]
@@ -335,6 +387,10 @@ pub struct ListArgs {
     /// Show all containers (default shows only running)
     #[arg(short, long)]
     pub all: bool,
+
+    /// Print only the IDs
+    #[arg(short, long)]
+    pub quiet: bool,
 }
 
 #[derive(clap::Args)]
@@ -488,6 +544,10 @@ pub struct LogoutArgs {
 mod tests {
     use super::*;
 
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(ToString::to_string).collect()
+    }
+
     fn create(args: &[&str]) -> Result<VmArgs, clap::Error> {
         let line = ["chvm", "create"].iter().chain(args);
         Cli::try_parse_from(line).map(|cli| match cli.command {
@@ -502,6 +562,10 @@ mod tests {
             ("--cpus", "0"),
             ("--memory", "0"),
             ("--memory", "4294967296"),
+            ("--memory", "4194304g"),
+            ("--memory", "1500k"),
+            ("--memory", "-1"),
+            ("--memory", ""),
             ("--storage", "zfs"),
             ("--disk-size", "0"),
             ("--network", "bridge"),
@@ -511,6 +575,13 @@ mod tests {
         let args = create(&["--cpus", "2", "--network", "tap", "alpine"]).unwrap();
         assert_eq!(args.cpus, Some(2));
         assert_eq!(args.network, Some(NetworkMode::Tap));
+    }
+
+    #[test]
+    fn memory_is_in_mb_unless_it_has_a_suffix() {
+        for (raw, mb) in [("512", 512), ("512m", 512), ("1g", 1024), ("2048K", 2)] {
+            assert_eq!(parse_memory_mb(raw), Ok(mb), "{raw}");
+        }
     }
 
     #[test]
@@ -528,34 +599,81 @@ mod tests {
         assert!(parse_size_bytes("18446744073709551615K").is_err());
     }
 
+    fn exec(args: &[&str]) -> Result<ExecArgs, clap::Error> {
+        let line = ["chvm", "exec"].iter().chain(args);
+        Cli::try_parse_from(line).map(|cli| match cli.command {
+            Commands::Exec(args) => args,
+            _ => unreachable!(),
+        })
+    }
+
     #[test]
     fn the_command_keeps_its_own_options() {
-        let args = create(&[
-            "-e", "A=1", "alpine", "ls", "-la", "--name", "x", "--", "-e",
-        ]);
-        let args = args.unwrap();
-        assert_eq!(args.cmd, ["ls", "-la", "--name", "x", "--", "-e"]);
-        assert_eq!((args.name, args.env), (None, vec!["A=1".to_string()]));
+        for cmd in [
+            &["ls", "-la", "--name", "x", "--", "-e"][..],
+            // Options that chvm has too, right at the start.
+            &["-w", "/etc", "pwd"],
+            &["-e", "B=2"],
+            &["--name", "x"],
+            &["--env=B=2", "--verbose", "--help"],
+            &["-h"],
+            &["--unknown"],
+        ] {
+            let args = create(&[&["-eA=1", "alpine"], cmd].concat()).unwrap();
+            assert_eq!((args.image(), args.cmd()), ("alpine", &strings(cmd)[..]));
+            assert_eq!((args.name, args.env), (None, strings(&["A=1"])));
+
+            let args = exec(&[&["-e", "A=1", "web"], cmd].concat()).unwrap();
+            assert_eq!((args.container(), args.cmd()), ("web", &strings(cmd)[..]));
+            assert_eq!((args.workdir, args.env), (None, strings(&["A=1"])));
+        }
 
         let run = Cli::try_parse_from(["chvm", "run", "--rm", "alpine", "sh", "-c", "exit 3"]);
         let Commands::Run(run) = run.unwrap().command else {
             unreachable!()
         };
         assert!(run.rm);
-        assert_eq!(run.vm.cmd, ["sh", "-c", "exit 3"]);
+        assert_eq!(run.vm.cmd(), ["sh", "-c", "exit 3"]);
+    }
 
-        let exec = Cli::try_parse_from(["chvm", "exec", "web", "ls", "-la"]);
-        let Commands::Exec(exec) = exec.unwrap().command else {
-            unreachable!()
-        };
-        assert_eq!(exec.cmd, ["ls", "-la"]);
+    #[test]
+    fn a_separator_before_the_command_is_optional() {
+        assert_eq!(
+            exec(&["web", "--", "ls", "--"]).unwrap().cmd(),
+            ["ls", "--"]
+        );
+        assert_eq!(exec(&["--", "web", "ls"]).unwrap().container(), "web");
+        assert_eq!(create(&["alpine", "--", "ls"]).unwrap().cmd(), ["ls"]);
+        assert!(create(&["alpine"]).unwrap().cmd().is_empty());
+    }
 
-        let exec = Cli::try_parse_from(["chvm", "exec", "-it", "web", "sh", "-i"]);
-        let Commands::Exec(exec) = exec.unwrap().command else {
-            unreachable!()
-        };
-        assert!(exec.interactive && exec.tty);
-        assert_eq!(exec.cmd, ["sh", "-i"]);
+    #[test]
+    fn several_vms_can_be_named_at_once() {
+        for line in ["start a b", "stop a -t 5 b", "rm a b -f"] {
+            let cli = Cli::try_parse_from(std::iter::once("chvm").chain(line.split(' ')));
+            let containers = match cli.unwrap().command {
+                Commands::Start(args) => args.containers,
+                Commands::Stop(args) => args.containers,
+                Commands::Rm(args) => args.containers,
+                _ => unreachable!(),
+            };
+            assert_eq!(containers, ["a", "b"], "{line}");
+        }
+        assert!(Cli::try_parse_from(["chvm", "rm", "-f"]).is_err());
+    }
+
+    #[test]
+    fn unknown_options_before_the_command_are_errors() {
+        assert!(create(&["--unknown", "alpine"]).is_err());
+        assert!(exec(&["-x", "web", "ls"]).is_err());
+        assert!(exec(&[]).is_err());
+    }
+
+    #[test]
+    fn exec_takes_input_and_terminal_options_before_the_container() {
+        let args = exec(&["-it", "web", "sh", "-i"]).unwrap();
+        assert!(args.interactive && args.tty);
+        assert_eq!(args.cmd(), ["sh", "-i"]);
     }
 
     #[test]

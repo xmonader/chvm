@@ -30,6 +30,16 @@ pub const GUEST_KERNEL_MODULES: &[&str] = &[
     "virtiofs.ko",
 ];
 
+/// Whether the kernel has the driver that `module_file` is for, loaded or built
+/// in. The vsock modules serve one driver together.
+pub fn has_module_driver(module_file: &str) -> bool {
+    let driver = match module_file {
+        "virtiofs.ko" => "virtiofs",
+        _ => "vmw_vsock_virtio_transport",
+    };
+    Path::new("/sys/bus/virtio/drivers").join(driver).exists()
+}
+
 /// Find a binary by name, searching the given directories.
 /// Returns the full path if found.
 pub fn find_binary(name: &str, extra_dirs: &[&str]) -> Option<String> {

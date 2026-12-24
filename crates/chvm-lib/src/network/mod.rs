@@ -65,10 +65,14 @@
 //!      path then only works if one of the two VMs is not isolated.
 //! * Unpublished port from outside the bridge: F4. From another guest: stopped
 //!   by port isolation if sent directly, by F4 if routed through `G`.
+//!
+//! A program of the host that listens on `H` would never see a connection, so
+//! [`host_ports`] refuses such ports, and has the VM's hypervisor hold them.
 
 pub mod bridge;
 pub mod exec;
 pub mod gc;
+pub mod host_ports;
 pub mod mycelium;
 #[cfg(test)]
 mod netns_tests;
@@ -78,6 +82,7 @@ pub mod rules;
 pub mod tap;
 pub mod traits;
 
+pub use host_ports::{find_ports_in_use, hold_ports, HeldPorts, PortInUse};
 pub use ownership::{
     remove_tagged_rules, teardown_owned, NetworkOwnership, RemovalFailure, TeardownOutcome,
 };
