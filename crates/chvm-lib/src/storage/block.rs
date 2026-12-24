@@ -565,6 +565,11 @@ mod tests {
         // `-F raw` — a qcow2 base here would mask format mismatches.
         let base_dir = base_image_dir(dir.path(), &rootfs).unwrap();
         std::fs::create_dir_all(&base_dir).unwrap();
+        let init = dir.path().join("chvm-init");
+        std::fs::write(&init, b"init").unwrap();
+        std::fs::set_permissions(&init, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = super::super::image::INIT_BIN_ENV.lock().await;
+        std::env::set_var("CHVM_INIT_BIN", &init);
         let base = base_image_path(&base_dir, &super::super::base_key::current(false).unwrap());
         let output = std::process::Command::new(super::super::overlay::qemu_img().unwrap())
             .args(["create", "-f", super::super::overlay::BASE_FORMAT_RAW])
@@ -607,6 +612,7 @@ mod tests {
 
         // Second prepare reuses the overlay instead of recreating it.
         BlockStorage.prepare(&config).await.unwrap();
+        std::env::remove_var("CHVM_INIT_BIN");
         assert_eq!(
             std::fs::metadata(&disk).unwrap().modified().unwrap(),
             created_mtime,
