@@ -94,7 +94,19 @@ pub(super) fn write_sysctl(key: &str, value: &str) -> anyhow::Result<()> {
 }
 
 /// Execute a delete command, distinguishing "already gone" from real failures.
+///
+/// Without ebtables, its rules count as gone, or a VM started before it was
+/// uninstalled could never be removed. They only match frames from the VM's
+/// TAP, which goes first and whose name no other VM gets.
 pub fn remove_rule(command: &RuleCommand) -> Result<Removal, String> {
+    remove_rule_with(command, resolve(command.program).is_some())
+}
+
+fn remove_rule_with(command: &RuleCommand, installed: bool) -> Result<Removal, String> {
+    if command.program == Program::Ebtables && !installed {
+        warn!(rule = %command, "ebtables is no longer installed, leaving a rule without effect");
+        return Ok(Removal::Absent);
+    }
     match run(command) {
         Ok(_) => Ok(Removal::Removed),
         Err(e) if means_absent(&e) => Ok(Removal::Absent),
@@ -170,6 +182,15 @@ mod tests {
         assert!(!means_absent(
             "Another app is currently holding the xtables lock"
         ));
+    }
+
+    #[test]
+    fn ebtables_rules_are_not_an_obstacle_once_ebtables_is_uninstalled() {
+        let rules = crate::network::rules::anti_spoof_rules("0123456789ab", "192.168.200.2", None);
+        for rule in rules {
+            let removal = remove_rule_with(&rule.delete_command(), false);
+            assert_eq!(removal, Ok(Removal::Absent));
+        }
     }
 
     #[test]
