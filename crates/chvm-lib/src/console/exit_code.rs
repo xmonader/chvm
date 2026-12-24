@@ -4,9 +4,9 @@
 //! that is random for each boot, and `CHVM_EXIT_CODE=<key>:<n>` (0..=255,
 //! 128+signal for a death by signal) as its last output before powering off.
 //!
-//! The workload writes to the same log. The key keeps chvm from taking a line
-//! that the workload happens to print, such as from the log of another VM, for
-//! the end of a VM that then crashes. A workload that wants to deceive can
+//! Processes in the guest can write to the console too. The key keeps chvm from
+//! taking a line that one of them happens to print, such as from the log of
+//! another VM, for the end of a VM that then crashes. A workload that wants to deceive can
 //! still find the key in init's memory, but it could as well exit with the code
 //! of its choice.
 //!
@@ -72,7 +72,7 @@ fn complete_lines(log: &[u8]) -> Option<impl DoubleEndedIterator<Item = &[u8]>> 
     Some(lines.map(|line| line.strip_suffix(b"\r").unwrap_or(line)))
 }
 
-fn parse_key(line: &[u8]) -> Option<&[u8]> {
+pub(super) fn parse_key(line: &[u8]) -> Option<&[u8]> {
     line.strip_prefix(KEY_PREFIX).filter(|key| is_key(key))
 }
 

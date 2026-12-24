@@ -75,7 +75,7 @@ chvm-cli/src/
     attach.rs       # Interactive shell in running VM
     pull.rs         # Pull OCI image
     list.rs         # List VMs (aliases: ps, ls)
-    logs.rs         # Show console logs
+    logs.rs         # Show the output of a VM
     console_log.rs  # Read a console log while it grows
     console.rs      # Serial rescue console
     stats.rs        # Resource usage
@@ -156,7 +156,10 @@ chvm-lib/src/
     protocol.rs     # Vsock protocol constants and message types
     proxy.rs        # Host-side vsock proxy for exec/attach/shutdown
   console/
-    mod.rs          # Serial console client, exit code marker
+    mod.rs          # Serial console client
+    exit_code.rs    # Exit code marker in the console log
+    records.rs      # Tell output of the command from boot messages
+  terminal.rs       # Raw mode and size of the local terminal
 ```
 
 ### chvm-init
@@ -168,19 +171,20 @@ chvm-init/src/
   main.rs            # Boot sequence orchestration
   cmdline_parser.rs  # Parse base64-encoded config from /proc/cmdline
   devices.rs         # Create /dev nodes (null, zero, random, etc.)
-  exec_handler.rs    # Handle exec and shutdown requests over vsock
+  exec_handler.rs    # Handle requests over vsock: exec, shell, input, shutdown
   helpers.rs         # Shared utilities (binary lookup, env setup, modules)
   mounts.rs          # Mount proc, sys, dev, tmpfs, virtiofs volumes
   mycelium.rs        # Start and restart mycelium daemon in guest
   network.rs         # Configure eth0, IP, gateway, DNS
   process.rs         # Spawn processes and collect their exit status
+  pty.rs             # Pseudo-terminals
   root_resize.rs     # Grow the ext4 root to the size of its disk
   rootfs.rs          # Mount virtiofs rootfs + switch root
   serial_console.rs  # Rescue shell on /dev/ttyS0
-  shell_handler.rs   # PTY-based interactive shell over vsock
   signal.rs          # Zombie reaping, poweroff
   user.rs            # Resolve the workload's user in the guest
-  vsock_server.rs    # AF_VSOCK listener on ports 1024/1025
+  vsock_server.rs    # AF_VSOCK listener on port 1024
+  workload.rs        # Standard streams of the command, its output in the console log
 ```
 
 ## Data Flow
@@ -223,11 +227,11 @@ chvm run -d --name myvm -e FOO=bar -p 8080:80 alpine:latest sleep 3600
 4. Parse the kernel cmdline, grow the ext4 root if its disk has grown
 5. Load kernel modules (vsock, virtiofs) via `init_module` syscall
 6. Start the zombie reaper
-7. Start vsock servers for exec (port 1024) and shell (port 1025), plus the serial rescue shell on /dev/ttyS0 -- before networking, so that they work even if it hangs or fails
+7. Start the vsock server (port 1024) and the serial rescue shell on /dev/ttyS0 -- before networking, so that they work even if it hangs or fails
 8. Configure network (bring up eth0, set IP/gateway, write resolv.conf)
 9. Mount any virtiofs volumes
 10. Start mycelium daemon if configured
-11. Execute the user's command as the requested user
+11. Execute the user's command as the requested user, on pipes or a PTY, and copy its output to the console log
 12. On exit, end all processes, unmount, report the exit code on the console and power off
 
 ### Exec Path
@@ -245,18 +249,30 @@ Sends "CONNECT 1024\n" to CH vsock proxy
 CH forwards to guest AF_VSOCK port 1024
   |
   v
-Guest exec_handler accepts only the host (CID 2), receives JSON ExecRequest
+Guest exec_handler accepts only the host (CID 2), receives a JSON request
   |
   v
 Spawns process, watches its output, its exit and the connection together
   |
   v
-Streams stdout and stderr back as binary frames, then a frame with the exit code
+Streams stdout and stderr back as binary frames, then a frame with the exit code.
+With -i, frames with stdin and changes of the window size come the other way
 ```
 
 ### Attach Path
 
-Similar to exec but uses port 1025. The guest `shell_handler` allocates a PTY, spawns a shell (ash/bash/sh), and bidirectionally proxies between the vsock socket and the PTY master fd. The host proxy bridges stdin/stdout with the vsock stream using raw mode terminal.
+The same as `chvm exec -it`, except that the guest chooses the shell (bash, ash or sh) and the host watches the input for `Ctrl+P, Ctrl+Q`.
+
+### Output and Input of the Command
+
+```
+command --pipes or PTY--> chvm-init --records--> hvc0 --> console.log --> chvm run, chvm logs
+command <--pipe or PTY--- chvm-init <--vsock port 1024--- chvm run -i
+```
+
+**Output** takes the way through the log, also for a foreground `chvm run`, which reads the file as it grows. The log is thus complete whether or not anyone reads, and a slow or killed client cannot hold up the command. `chvm-init` marks what the command writes as records, see [components](components.md#console-log), so that `run` and `logs` can tell stdout, stderr and boot messages apart. At the end it copies what is left in the pipes before it powers off. A background process that keeps them open does not delay that.
+
+**Input** needs a live connection. `chvm run -i` opens a vsock session for it, with flow control: if the command does not read, chvm stops reading its own stdin. When the client goes away the command sees the end of its input; with `-t` its terminal stays open.
 
 ### Stop Path
 
@@ -274,8 +290,8 @@ Similar to exec but uses port 1025. The guest `shell_handler` allocates a PTY, s
 The vsock paths above depend on guest init having booted far enough to accept vsock connections. For the case where it hasn't, every VM also gets a serial rescue console:
 
 1. chvm launches cloud-hypervisor with `--serial pty`. CH allocates a PTY and reports the slave path through its API socket (`vm.info` → `config.serial.file`).
-2. The kernel cmdline carries `console=ttyS0 console=hvc0`: kernel messages and panics go to both consoles, while `/dev/console` (guest init stdio, and therefore `chvm logs`) stays on the virtio console (hvc0), because the kernel opens the *last* `console=` parameter as `/dev/console`.
-3. chvm-init spawns a `/bin/sh` session leader with its stdio on `/dev/ttyS0`, right after the vsock servers and before networking. It is pure best-effort: if `/dev/ttyS0` is missing or the spawn fails, boot continues with a warning.
+2. The kernel cmdline carries `console=ttyS0 console=hvc0`: kernel messages and panics go to both consoles, while `/dev/console` (output of guest init and the command, and therefore `chvm logs`) stays on the virtio console (hvc0), because the kernel opens the *last* `console=` parameter as `/dev/console`.
+3. chvm-init spawns a `/bin/sh` session leader with its stdio on `/dev/ttyS0`, right after the vsock server and before networking. It is pure best-effort: if `/dev/ttyS0` is missing or the spawn fails, boot continues with a warning.
 4. `chvm console <vm>` resolves the VM's `api.sock`, asks the VMM for the PTY path, puts the local terminal in raw mode, and splices stdin ↔ PTY. A lock on the PTY allows one client per VM. `Ctrl+Q` detaches; a PTY read returning EIO (VM shut down) exits cleanly and restores the terminal.
 
 So even with broken guest init, broken networking, or a dead vsock server, `chvm console` yields kernel logs up to the failure point plus a root shell for repair.

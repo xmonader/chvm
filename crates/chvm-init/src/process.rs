@@ -275,7 +275,7 @@ fn reap_with(mut children: Option<Children>) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PumpEnd {
     Exited(i32),
-    /// The client hung up or could not be written to; the child still runs.
+    /// The sink failed; the child still runs.
     Disconnected,
 }
 
@@ -296,9 +296,44 @@ impl Stream {
         }
     }
 
-    fn fd(&self) -> RawFd {
-        // poll() ignores negative descriptors.
+    /// For poll(), which ignores the negative descriptor of a closed stream.
+    pub fn fd(&self) -> RawFd {
         self.file.as_ref().map_or(-1, |f| f.as_raw_fd())
+    }
+
+    pub fn tag(&self) -> u8 {
+        self.tag
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Read what is there once poll() has reported something. Returns 0 if
+    /// there was nothing after all, or if the stream has ended and is closed.
+    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        let Some(file) = &mut self.file else {
+            return 0;
+        };
+        match file.read(buf) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                0
+            }
+            // A PTY master reports EIO once every slave is closed.
+            Ok(0) | Err(_) => {
+                self.file = None;
+                0
+            }
+            Ok(n) => {
+                self.owed = self.owed.saturating_sub(n);
+                n
+            }
+        }
     }
 }
 
@@ -313,13 +348,9 @@ const DRAIN_MAX: Duration = Duration::from_secs(2);
 /// Waiting for end-of-file instead would hang when the command leaves a
 /// background process holding its stdout, so the child's exit ends the relay
 /// after a short drain. Everything the child itself wrote is delivered.
-///
-/// `client` is a socket watched for hangup, including while the child is
-/// silent. Unexpected input from it is discarded.
 pub fn pump(
     child: &Tracked,
     streams: &mut [Stream],
-    client: Option<RawFd>,
     mut sink: impl FnMut(u8, &[u8]) -> std::io::Result<()>,
 ) -> PumpEnd {
     let mut exited: Option<(i32, Instant)> = None;
@@ -342,20 +373,17 @@ pub fn pump(
             timeout_ms = quiet_left.as_millis() as i32 + 1;
         }
 
-        let pollfd = |fd, events| libc::pollfd {
+        let pollfd = |fd| libc::pollfd {
             fd,
-            events,
+            events: libc::POLLIN,
             revents: 0,
         };
         let exit_fd = match exited {
             None => child.exit_event.as_raw_fd(),
             Some(_) => -1,
         };
-        let mut fds = vec![
-            pollfd(client.unwrap_or(-1), libc::POLLIN | libc::POLLRDHUP),
-            pollfd(exit_fd, libc::POLLIN),
-        ];
-        fds.extend(streams.iter().map(|s| pollfd(s.fd(), libc::POLLIN)));
+        let mut fds = vec![pollfd(exit_fd)];
+        fds.extend(streams.iter().map(|s| pollfd(s.fd())));
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) } < 0 {
             // EINTR, or a transient ENOMEM.
             std::thread::sleep(Duration::from_millis(1));
@@ -363,24 +391,6 @@ pub fn pump(
         }
 
         if fds[0].revents != 0 {
-            let hung_up = libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL;
-            if fds[0].revents & hung_up != 0 {
-                return PumpEnd::Disconnected;
-            }
-            let n = unsafe {
-                libc::recv(
-                    fds[0].fd,
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            if n == 0 {
-                return PumpEnd::Disconnected;
-            }
-        }
-
-        if fds[1].revents != 0 {
             exited = Some((child.wait(), Instant::now()));
             for s in streams.iter_mut().filter(|s| s.file.is_some()) {
                 let mut pending: libc::c_int = 0;
@@ -389,21 +399,16 @@ pub fn pump(
             }
         }
 
-        for (stream, pfd) in streams.iter_mut().zip(&fds[2..]) {
-            let Some(file) = stream.file.as_mut().filter(|_| pfd.revents != 0) else {
+        for (stream, pfd) in streams.iter_mut().zip(&fds[1..]) {
+            if pfd.revents == 0 {
                 continue;
-            };
-            match file.read(&mut buf) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                // A PTY master reports EIO once every slave is closed.
-                Ok(0) | Err(_) => stream.file = None,
-                Ok(n) => {
-                    stream.owed = stream.owed.saturating_sub(n);
-                    if sink(stream.tag, &buf[..n]).is_err() {
-                        return PumpEnd::Disconnected;
-                    }
-                    last_output = Instant::now();
+            }
+            let n = stream.read(&mut buf);
+            if n > 0 {
+                if sink(stream.tag, &buf[..n]).is_err() {
+                    return PumpEnd::Disconnected;
                 }
+                last_output = Instant::now();
             }
         }
     }
@@ -424,7 +429,7 @@ pub fn run_captured(cmd: &mut Command) -> std::io::Result<(i32, String)> {
         .into_iter()
         .collect();
     let mut stderr = Vec::new();
-    let end = pump(&tracked, &mut streams, None, |_, data| {
+    let end = pump(&tracked, &mut streams, |_, data| {
         // Enough for a diagnostic, without letting a tool exhaust memory.
         let room = 64 * 1024usize - stderr.len().min(64 * 1024);
         stderr.extend_from_slice(&data[..data.len().min(room)]);
@@ -470,7 +475,7 @@ pub mod tests {
         let mut streams = [Stream::new(child.child.stdout.take().unwrap(), 1)];
         let mut out = Vec::new();
         let start = Instant::now();
-        let end = pump(&child, &mut streams, None, |_, d| {
+        let end = pump(&child, &mut streams, |_, d| {
             out.extend_from_slice(d);
             Ok(())
         });

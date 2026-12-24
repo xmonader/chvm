@@ -103,9 +103,7 @@ A VM gets the first address that no other active VM has. VMs are isolated: they 
 
 **Vsock** (virtio-socket) is the host-guest communication channel. It bypasses the network entirely -- it works even with `--network none`. Cloud Hypervisor acts as a proxy between a Unix socket on the host and `AF_VSOCK` inside the guest.
 
-Two ports are used:
-- **Port 1024** -- exec: send a JSON command, get framed output + exit code; also used to ask the guest to shut down
-- **Port 1025** -- shell: bidirectional PTY-based interactive session
+It is used to run commands and shells (`exec`, `attach`), to pass input to the VM's command (`run -i`), and to ask the guest to shut down. All of it goes to port 1024: a JSON request, then frames with input, output and the exit code. The output of the VM's own command goes to its log instead.
 
 ### chvm-init
 
@@ -115,7 +113,7 @@ Two ports are used:
 2. Create device nodes (`/dev/null`, `/dev/zero`, `/dev/random`, etc.)
 3. Parse the kernel cmdline, and grow the root filesystem if its disk has grown
 4. Load kernel modules if present (vsock, virtiofs) and start reaping zombies
-5. Start the vsock servers (exec on port 1024, shell on port 1025) and the serial rescue shell
+5. Start the vsock server (port 1024) and the serial rescue shell
 6. Configure network (static IP from kernel cmdline, or DHCP fallback)
 7. Mount virtiofs volumes
 8. Start mycelium daemon if configured
@@ -210,8 +208,7 @@ Here's every interaction when you run `chvm run -d --name myvm -e FOO=bar -p 808
    |                                                 | parse /proc/cmdline, decode base64
    |                                                 | load kernel modules (if needed)
    |                                                 |
-   |                                                 | start vsock exec server (port 1024)
-   |                                                 | start vsock shell server (port 1025)
+   |                                                 | start vsock server (port 1024)
    |                                                 |
    |                                                 | configure eth0 (IP/gateway/DNS)
    |                                                 | mount virtiofs volumes
@@ -260,27 +257,26 @@ Host                          Cloud Hypervisor              Guest VM
 
 chvm attach myvm
   |
-  | set terminal to raw mode (cfmakeraw)
-  |
   | connect to vsock.sock
-  | send "CONNECT 1025\n"
+  | send "CONNECT 1024\n"
   | recv "OK <port>\n"
+  | set terminal to raw mode (cfmakeraw)
   |                           proxy: Unix socket <--> AF_VSOCK
+  | send JSON: {"shell":true,"stdin":true,"tty":[24,80]}
   |                                                     |
   |                                                     v
-  |                                                shell_handler
+  |                                                exec_handler
   |                                                     |
   |                                                  allocate PTY
   |                                                  spawn bash, ash or sh
   |                                                     |
-  | stdin -----> vsock -----> PTY master -----> shell   |
-  | stdout <---- vsock <----- PTY master <----- shell   |
-  |                                                     |
-  | (bidirectional byte stream)                         |
+  | stdin ---> frames ---> PTY master ---> shell        |
+  | stdout <-- frames <--- PTY master <--- shell        |
   |                                                     |
   | user types "exit"                                   |
   |                                                     v
-  | restore terminal mode (on drop)               shell exits
+  | recv frame: exit code  <----------------------- shell exits
+  | restore terminal mode
   v
 done
 ```
@@ -355,11 +351,11 @@ state   Docker  TAP     Block    Cloud       Unix
                                         +-----+-----+
                                               |
                                     +---------+---------+
-                                    |         |         |
-                                    v         v         v
-                                  exec      shell     user
-                                  server    server    process
-                                 (1024)    (1025)
+                                    |                   |
+                                    v                   v
+                                  vsock               user
+                                  server              process
+                                  (1024)
 ```
 
 ### State Persistence
@@ -397,7 +393,7 @@ All VM state is on disk as JSON + files:
         virtiofsd.sock
       api.sock                   # Cloud Hypervisor REST API socket
       vsock.sock                 # Cloud Hypervisor vsock proxy socket
-      console.log                # Guest stdio output (hvc0)
+      console.log                # Output of the command, init and kernel (hvc0)
       cloud-hypervisor.log       # CH process log
       cloud-hypervisor.stderr.log
       *.log.1                    # Logs of the previous run

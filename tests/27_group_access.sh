@@ -58,6 +58,7 @@ assert_output "A member sees published ports" "18027->80/tcp" as_member "$bindir
 assert_output "A member can list images" "alpine" as_member "$bindir/chvm" images
 assert_output "A member can see events" "running" as_member "$bindir/chvm" events "$VM"
 assert_output "A member can read logs" "log-marker" as_member "$bindir/chvm" logs "$VM"
+assert_output "A member can read the boot log" "[init]" as_member "$bindir/chvm" logs --boot "$VM"
 assert_output "A member can inspect a VM" "$id" as_member "$bindir/chvm" inspect "$VM"
 assert_failure "A member cannot read the state" as_member cat "$vm_dir/state.json"
 assert_failure "A member cannot write a summary" as_member test -w "$summary"

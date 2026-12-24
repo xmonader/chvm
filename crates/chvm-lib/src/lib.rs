@@ -9,6 +9,7 @@ pub mod paths;
 pub mod permissions;
 pub mod public;
 pub mod storage;
+pub mod terminal;
 pub mod utils;
 pub mod vm;
 pub mod vsock;

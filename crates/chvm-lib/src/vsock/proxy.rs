@@ -1,15 +1,15 @@
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
-use tokio::sync::Mutex;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::Instant;
 
 use crate::error::{ChvmError, Result};
+use crate::terminal::{self, RawMode};
 use crate::vm::manager::ExecOptions;
+use crate::vm::state::StdioOptions;
 use crate::vsock::protocol::*;
 
 /// Bounds one connection attempt.
@@ -19,6 +19,9 @@ const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long to wait for the hypervisor's socket. It appears within moments of
 /// the launch, so its continued absence means there is no VM.
 const SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the client of a workload tries to connect, which nobody waits for.
+/// Guest init closes the workload's stdin after about as long.
+const INPUT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest accepted reply to CONNECT ("OK <port>").
 const MAX_HANDSHAKE_REPLY: usize = 64;
 /// Most output [`exec_capture`] will hold.
@@ -107,7 +110,7 @@ async fn connect_vsock(socket: &Path, port: u32, wait: Duration) -> Result<UnixS
             return Err(error);
         }
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_millis(500));
+        backoff = (backoff * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -117,7 +120,9 @@ fn not_ready_error(socket: &Path) -> ChvmError {
         .parent()
         .and_then(|dir| dir.file_name())
         .map_or("<vm>".into(), |id| id.to_string_lossy());
-    ChvmError::VsockError(format!("guest agent not ready; see `chvm logs {vm}`"))
+    ChvmError::VsockError(format!(
+        "guest agent not ready; see `chvm logs --boot {vm}`"
+    ))
 }
 
 async fn send_request(stream: &mut UnixStream, request: &impl serde::Serialize) -> Result<()> {
@@ -156,16 +161,22 @@ fn decode_exit(payload: &[u8]) -> i32 {
     payload.try_into().map_or(1, i32::from_be_bytes)
 }
 
-async fn start_exec(vsock_path: &str, opts: &ExecOptions) -> Result<BufReader<UnixStream>> {
+async fn open_session(vsock_path: &str, request: &SessionRequest) -> Result<UnixStream> {
     let mut stream =
         connect_vsock(Path::new(vsock_path), VSOCK_PORT_EXEC, GUEST_READY_TIMEOUT).await?;
-    let request = ExecRequest {
+    send_request(&mut stream, request).await?;
+    Ok(stream)
+}
+
+fn exec_request(opts: &ExecOptions) -> SessionRequest {
+    SessionRequest {
         cmd: opts.cmd.clone(),
         env: opts.env.clone(),
         working_dir: opts.working_dir.clone(),
-    };
-    send_request(&mut stream, &request).await?;
-    Ok(BufReader::new(stream))
+        stdin: opts.stdio.stdin,
+        tty: opts.stdio.tty.then(|| terminal::size().unwrap_or_default()),
+        ..Default::default()
+    }
 }
 
 /// Copy a command's output to `stdout` and `stderr` until it exits.
@@ -201,18 +212,228 @@ async fn write_flushed(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> s
     writer.flush().await
 }
 
-/// Execute a command in a running VM and print output.
+/// Execute a command in a running VM on our own standard streams.
 ///
-/// Returns the command's exit code, or 141 if our own output was closed.
+/// Returns the command's exit code, or 141 if our own output was closed. If
+/// this ends early, so does the command. Input may still be read in a runtime
+/// thread afterwards, so the caller should end the process with
+/// `std::process::exit`.
 pub async fn exec_command(vsock_path: &str, opts: &ExecOptions) -> Result<i32> {
-    let guest = start_exec(vsock_path, opts).await?;
-    relay_output(guest, &mut tokio::io::stdout(), &mut tokio::io::stderr()).await
+    run_session(vsock_path, &exec_request(opts), false).await
+}
+
+/// Open an interactive shell in a running VM. Ctrl-P Ctrl-Q ends the session,
+/// and with it the shell, whatever is running in it.
+pub async fn interactive_shell(vsock_path: &str) -> Result<i32> {
+    let request = SessionRequest {
+        shell: true,
+        stdin: true,
+        tty: Some(terminal::size().unwrap_or_default()),
+        ..Default::default()
+    };
+    run_session(vsock_path, &request, true).await
+}
+
+async fn run_session(vsock_path: &str, request: &SessionRequest, detachable: bool) -> Result<i32> {
+    let stream = open_session(vsock_path, request).await?;
+    if detachable {
+        eprintln!("Attached. Detach with Ctrl-P Ctrl-Q.");
+    }
+    let (reader, writer) = stream.into_split();
+    let stdio = StdioOptions {
+        stdin: request.stdin,
+        tty: request.tty.is_some(),
+    };
+    // Before raw mode, so that no signal can end us without restoring it.
+    let interactive = stdio.stdin && stdio.tty;
+    let mut signals = interactive.then(FatalSignals::new).transpose()?;
+    let _raw_mode = interactive.then(RawMode::enable).transpose()?;
+    let (mut stdout, mut stderr) = (tokio::io::stdout(), tokio::io::stderr());
+    tokio::select! {
+        code = relay_output(BufReader::new(reader), &mut stdout, &mut stderr) => code,
+        end = send_input(writer, tokio::io::stdin(), stdio, detachable) => Ok(end.exit_code()),
+        signal = async { signals.as_mut().unwrap().next().await }, if signals.is_some() => {
+            Ok(128 + signal)
+        }
+    }
+}
+
+/// The signals that end a process which does not handle them.
+pub struct FatalSignals([(i32, tokio::signal::unix::Signal); 4]);
+
+impl FatalSignals {
+    pub fn new() -> std::io::Result<Self> {
+        let catch =
+            |kind: SignalKind| Ok::<_, std::io::Error>((kind.as_raw_value(), signal(kind)?));
+        Ok(Self([
+            catch(SignalKind::interrupt())?,
+            catch(SignalKind::terminate())?,
+            catch(SignalKind::hangup())?,
+            catch(SignalKind::quit())?,
+        ]))
+    }
+
+    /// The number of the next one.
+    pub async fn next(&mut self) -> i32 {
+        let [a, b, c, d] = &mut self.0;
+        tokio::select! {
+            _ = a.1.recv() => a.0,
+            _ = b.1.recv() => b.0,
+            _ = c.1.recv() => c.0,
+            _ = d.1.recv() => d.0,
+        }
+    }
+}
+
+/// Why no more input is sent although the other side may want it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputEnd {
+    /// Ctrl-P Ctrl-Q was typed.
+    Detached,
+    /// The local terminal is gone.
+    TerminalClosed,
+}
+
+impl InputEnd {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Detached => 0,
+            Self::TerminalClosed => 128 + libc::SIGHUP,
+        }
+    }
+}
+
+/// Send the input of the workload of a VM that has just been started, and the
+/// size of the terminal if it has one, which is in raw mode meanwhile.
+///
+/// Only returns when the client is to leave or if input cannot be sent.
+/// Dropping the future closes the workload's stdin, unless it is a terminal,
+/// and restores ours.
+pub async fn provide_input(vsock_path: &str, stdio: StdioOptions) -> Result<InputEnd> {
+    let mut stream =
+        connect_vsock(Path::new(vsock_path), VSOCK_PORT_EXEC, INPUT_READY_TIMEOUT).await?;
+    let interactive = stdio.stdin && stdio.tty;
+    // Not before we are connected, as Ctrl-C can stop the VM until then, but
+    // before the request, on which guest init starts the workload.
+    let _raw_mode = interactive.then(RawMode::enable).transpose()?;
+    let request = SessionRequest {
+        input: true,
+        ..Default::default()
+    };
+    send_request(&mut stream, &request).await?;
+    let (mut reader, writer) = stream.into_split();
+    let refusal = async {
+        match read_frame(&mut reader).await {
+            Ok((FRAME_ERROR, message)) => {
+                ChvmError::VsockError(String::from_utf8_lossy(&message).into_owned())
+            }
+            // The VM is shutting down.
+            _ => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        end = send_input(writer, tokio::io::stdin(), stdio, interactive) => Ok(end),
+        error = refusal => Err(error),
+    }
+}
+
+/// Send our input and the size of our terminal to the guest. Keeps the
+/// connection open after the end of the input, as closing it ends the session.
+async fn send_input(
+    mut guest: impl AsyncWrite + Unpin,
+    mut input: impl AsyncRead + Unpin,
+    stdio: StdioOptions,
+    detachable: bool,
+) -> InputEnd {
+    let result: std::io::Result<InputEnd> = async {
+        let mut resized = signal(SignalKind::window_change())?;
+        let mut open = stdio.stdin;
+        let mut keys = DetachKeys::default();
+        let mut buf = vec![0u8; 32 * 1024];
+        if stdio.tty {
+            // It may have changed since the request.
+            send_size(&mut guest).await?;
+        }
+        loop {
+            tokio::select! {
+                read = input.read(&mut buf), if open => {
+                    let typed = &buf[..read.unwrap_or(0)];
+                    if typed.is_empty() {
+                        if stdio.tty {
+                            return Ok(InputEnd::TerminalClosed);
+                        }
+                        open = false;
+                        guest.write_all(&encode_frame(FRAME_STDIN, b"")).await?;
+                        continue;
+                    }
+                    let mut passed = Vec::new();
+                    let detach = if detachable {
+                        keys.filter(typed, &mut passed)
+                    } else {
+                        passed.extend_from_slice(typed);
+                        false
+                    };
+                    if !passed.is_empty() {
+                        guest.write_all(&encode_frame(FRAME_STDIN, &passed)).await?;
+                    }
+                    if detach {
+                        return Ok(InputEnd::Detached);
+                    }
+                }
+                Some(()) = resized.recv(), if stdio.tty => send_size(&mut guest).await?,
+                else => std::future::pending().await,
+            }
+        }
+    }
+    .await;
+    match result {
+        Ok(end) => end,
+        // The guest does not take any more. How the session ends is seen
+        // elsewhere.
+        Err(_) => std::future::pending().await,
+    }
+}
+
+async fn send_size(guest: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+    match terminal::size() {
+        Some((rows, cols)) => guest.write_all(&encode_resize(rows, cols)).await,
+        None => Ok(()),
+    }
+}
+
+/// Recognizes Ctrl-P Ctrl-Q. A Ctrl-P is held back until the next key.
+#[derive(Default)]
+struct DetachKeys {
+    held: bool,
+}
+
+impl DetachKeys {
+    /// Copy `typed` to `output` up to the sequence. Returns whether it came.
+    fn filter(&mut self, typed: &[u8], output: &mut Vec<u8>) -> bool {
+        const CTRL_P: u8 = 0x10;
+        const CTRL_Q: u8 = 0x11;
+        for &key in typed {
+            if std::mem::take(&mut self.held) {
+                if key == CTRL_Q {
+                    return true;
+                }
+                output.push(CTRL_P);
+            }
+            if key == CTRL_P {
+                self.held = true;
+            } else {
+                output.push(key);
+            }
+        }
+        false
+    }
 }
 
 /// Execute a command in a running VM and capture output as a string.
 /// Returns (exit_code, captured_output); more than 1 MiB of output is an error.
 pub async fn exec_capture(vsock_path: &str, opts: &ExecOptions) -> Result<(i32, String)> {
-    capture_output(start_exec(vsock_path, opts).await?).await
+    let stream = open_session(vsock_path, &exec_request(opts)).await?;
+    capture_output(BufReader::new(stream)).await
 }
 
 async fn capture_output(mut guest: impl AsyncRead + Unpin) -> Result<(i32, String)> {
@@ -274,179 +495,49 @@ pub async fn request_guest_shutdown(
     )))
 }
 
-/// RAII guard that restores terminal settings on drop.
-struct RawModeGuard {
-    original: libc::termios,
-}
-
-impl RawModeGuard {
-    fn enable() -> Option<Self> {
-        unsafe {
-            let mut original: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
-                return None;
-            }
-            let mut raw = original;
-            libc::cfmakeraw(&mut raw);
-            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
-                return None;
-            }
-            Some(Self { original })
-        }
-    }
-}
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
-        }
-    }
-}
-
-fn terminal_size() -> Option<(u16, u16)> {
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) != 0 {
-            return None;
-        }
-        if ws.ws_row == 0 || ws.ws_col == 0 {
-            return None;
-        }
-        Some((ws.ws_row, ws.ws_col))
-    }
-}
-
-async fn send_resize(writer: &Arc<Mutex<OwnedWriteHalf>>) -> std::io::Result<()> {
-    let Some((rows, cols)) = terminal_size() else {
-        return Ok(());
-    };
-    let msg = encode_resize(rows, cols);
-    let mut writer = writer.lock().await;
-    writer.write_all(&msg).await
-}
-
-/// Open an interactive shell session to a running VM.
-/// Detach with Ctrl+P, Ctrl+Q (same as Docker). Use a regular terminal, not IDE terminal.
-pub async fn interactive_session(vsock_path: &str) -> Result<i32> {
-    let stream =
-        connect_vsock(Path::new(vsock_path), VSOCK_PORT_SHELL, GUEST_READY_TIMEOUT).await?;
-
-    eprintln!("Attached. Detach with Ctrl+P, Ctrl+Q (use regular terminal, not IDE).");
-
-    // Set terminal to raw mode so keystrokes are passed through unprocessed
-    let _raw_guard = RawModeGuard::enable();
-
-    // Bidirectional proxy: stdin <-> vsock, vsock <-> stdout
-    let (mut reader, writer) = stream.into_split();
-    let writer = Arc::new(Mutex::new(writer));
-
-    let _ = send_resize(&writer).await;
-
-    let stdout_handle = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
-        loop {
-            match reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    let mut stdout = tokio::io::stdout();
-                    if stdout.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                    let _ = stdout.flush().await;
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let resize_writer = writer.clone();
-    let resize_handle = tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            if let Ok(mut sigwinch) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
-            {
-                while sigwinch.recv().await.is_some() {
-                    if send_resize(&resize_writer).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let stdin_writer = writer.clone();
-    let stdin_handle = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
-        let mut stdin = tokio::io::stdin();
-        let mut saw_ctrl_p = false;
-        loop {
-            match stdin.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    // Check for Ctrl+P (0x10), Ctrl+Q (0x11) escape sequence
-                    let mut i = 0;
-                    while i < n {
-                        if saw_ctrl_p {
-                            if buf[i] == 0x11 {
-                                // Ctrl+P, Ctrl+Q — detach
-                                return;
-                            }
-                            // False alarm: send the buffered Ctrl+P, then this byte
-                            let _ = stdin_writer.lock().await.write_all(&[0x10]).await;
-                            saw_ctrl_p = false;
-                        }
-
-                        if buf[i] == 0x10 {
-                            // Ctrl+P — buffer it, wait for next byte
-                            saw_ctrl_p = true;
-                            i += 1;
-                            continue;
-                        }
-
-                        // Find the next Ctrl+P in the remaining buffer, or send everything
-                        let start = i;
-                        while i < n && buf[i] != 0x10 {
-                            i += 1;
-                        }
-                        if stdin_writer
-                            .lock()
-                            .await
-                            .write_all(&buf[start..i])
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let _ = tokio::select! {
-        r = stdout_handle => r,
-        r = stdin_handle => r,
-    };
-
-    resize_handle.abort();
-
-    // _raw_guard is dropped here, restoring terminal settings
-    Ok(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
 
     fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
-        let mut f = vec![kind];
-        f.extend((payload.len() as u32).to_be_bytes());
-        f.extend(payload);
-        f
+        encode_frame(kind, payload)
+    }
+
+    #[test]
+    fn only_the_whole_key_sequence_detaches() {
+        for (typed, passed, detaches) in [
+            (&b"ab"[..], &b"ab"[..], false),
+            (b"a\x10\x11b", b"a", true),
+            (b"\x10x\x11", b"\x10x\x11", false),
+            (b"\x10\x10\x11", b"\x10", true),
+        ] {
+            for size in 1..=typed.len() {
+                let mut keys = DetachKeys::default();
+                let mut output = Vec::new();
+                let mut chunks = typed.chunks(size);
+                let detached = chunks.any(|chunk| keys.filter(chunk, &mut output));
+                assert_eq!((&output[..], detached), (passed, detaches));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn input_is_sent_up_to_its_end_and_the_session_stays_open() {
+        let (host, mut guest) = tokio::io::duplex(64 * 1024);
+        let stdio = StdioOptions {
+            stdin: true,
+            tty: false,
+        };
+        let mut sending = std::pin::pin!(send_input(host, &b"a\x10\x11\0"[..], stdio, false));
+        let waited = tokio::time::timeout(Duration::from_millis(100), &mut sending).await;
+        assert!(waited.is_err());
+        for expected in [&b"a\x10\x11\0"[..], b""] {
+            let (kind, data) = read_frame(&mut guest).await.unwrap();
+            assert_eq!((kind, &data[..]), (FRAME_STDIN, expected));
+        }
+        let more = tokio::time::timeout(Duration::from_millis(50), guest.read_u8()).await;
+        assert!(more.is_err(), "closed or sent more");
     }
 
     /// A stand-in for the hypervisor's socket in a directory named like a VM.
@@ -523,7 +614,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Vsock error: guest agent not ready; see `chvm logs abc123`"
+            "Vsock error: guest agent not ready; see `chvm logs --boot abc123`"
         );
     }
 

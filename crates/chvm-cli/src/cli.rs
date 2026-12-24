@@ -185,6 +185,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub rm: bool,
 
+    /// Also show messages of the guest's kernel and init, on stderr
+    #[arg(long, conflicts_with = "detach")]
+    pub show_boot: bool,
+
     #[command(flatten)]
     pub vm: VmArgs,
 }
@@ -233,6 +237,14 @@ pub struct VmArgs {
     /// Environment variable; without =VALUE, the one that chvm itself has
     #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
+
+    /// Keep the command's stdin open and connect it to ours
+    #[arg(short, long)]
+    pub interactive: bool,
+
+    /// Run the command on a terminal
+    #[arg(short, long)]
+    pub tty: bool,
 
     /// User to run the command as (USER[:GROUP], default: the image's user)
     #[arg(short, long)]
@@ -329,6 +341,14 @@ pub struct ExecArgs {
     )]
     container_and_cmd: Vec<String>,
 
+    /// Pass our stdin on to the command
+    #[arg(short, long)]
+    pub interactive: bool,
+
+    /// Run the command on a terminal
+    #[arg(short, long)]
+    pub tty: bool,
+
     /// Environment variable; without =VALUE, the one that chvm itself has
     #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
@@ -379,9 +399,13 @@ pub struct LogsArgs {
     #[arg(add = ArgValueCompleter::new(complete_vm))]
     pub container: String,
 
-    /// Follow log output
+    /// Follow log output until the container stops
     #[arg(short, long)]
     pub follow: bool,
+
+    /// Show the messages of the guest's kernel and init instead
+    #[arg(long)]
+    pub boot: bool,
 }
 
 #[derive(clap::Args)]
@@ -643,6 +667,13 @@ mod tests {
         assert!(create(&["--unknown", "alpine"]).is_err());
         assert!(exec(&["-x", "web", "ls"]).is_err());
         assert!(exec(&[]).is_err());
+    }
+
+    #[test]
+    fn exec_takes_input_and_terminal_options_before_the_container() {
+        let args = exec(&["-it", "web", "sh", "-i"]).unwrap();
+        assert!(args.interactive && args.tty);
+        assert_eq!(args.cmd(), ["sh", "-i"]);
     }
 
     #[test]

@@ -90,6 +90,7 @@ tests/
   25_restart_resources.sh  # Restarts leak no TAPs, rules or processes
   26_storage_quota.sh      # --storage-quota keeps its data
   27_group_access.sh       # permissions, and what the chvm group and others can see
+  28_stdio.sh              # stdin, stdout, stderr and terminals of run and exec, logs
 ```
 
 The beginning of each file says what it covers.

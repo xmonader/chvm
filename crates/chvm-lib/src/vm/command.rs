@@ -99,6 +99,7 @@ mod tests {
                 env: env.iter().map(ToString::to_string).collect(),
                 working_dir: Some(dir.into()),
                 user: None,
+                stdio: Default::default(),
             };
             is_missing(root, &init)
         };
@@ -130,6 +131,7 @@ mod tests {
                 env: vec![],
                 working_dir: None,
                 user: None,
+                stdio: Default::default(),
             }
         ));
     }
