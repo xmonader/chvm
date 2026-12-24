@@ -334,9 +334,8 @@ require_virtiofsd() {
 
 # Whether chvm would find a mycelium binary to inject.
 find_mycelium() {
-    local home candidate
-    home=$(getent passwd "${SUDO_USER:-${DOAS_USER:-root}}" | cut -d: -f6)
-    for candidate in "$(dirname "$CHVM")/mycelium" "$home/.chvm/bin/mycelium" \
+    local candidate
+    for candidate in "$(dirname "$CHVM")/mycelium" "$CHVM_HOME/bin/mycelium" \
         /usr/local/lib/chvm/mycelium /usr/local/bin/mycelium /usr/lib/chvm/mycelium \
         /usr/bin/mycelium; do
         if [ -x "$candidate" ]; then

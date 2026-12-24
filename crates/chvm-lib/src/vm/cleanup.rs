@@ -50,9 +50,8 @@ fn stop_virtiofsd(socket: &Path) {
     argument.extend_from_slice(socket.as_os_str().as_bytes());
 
     for pid in processes_where(|args| args.contains(&&argument[..])) {
-        // It leads its own session, which includes its sandbox child. One
-        // started by an older chvm shares the group of the shell it was
-        // started from, which must not be killed.
+        // It leads its own session, which includes its sandbox child. That
+        // child and anything started by hand lead no group.
         let result = if getpgid(Some(pid)) == Ok(pid) {
             killpg(pid, Signal::SIGKILL)
         } else {

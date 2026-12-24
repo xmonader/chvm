@@ -12,7 +12,7 @@ The VM Manager is the central orchestrator. It owns the `StateStore` (in-memory 
 
 **File:** `crates/chvm-lib/src/vm/store.rs`
 
-An in-memory map from VM IDs to their state, loaded from `~/.chvm/vms/*/state.json`. State files are replaced atomically, and a removed VM is never written back. The manager reconciles with reality: if a VM is marked `Running` but its hypervisor is gone, it becomes `Stopped` if the guest reported an exit code, and `Failed` otherwise.
+An in-memory map from VM IDs to their state, loaded from `/var/lib/chvm/vms/*/state.json`. State files are replaced atomically, and a removed VM is never written back. The manager reconciles with reality: if a VM is marked `Running` but its hypervisor is gone, it becomes `Stopped` if the guest reported an exit code, and `Failed` otherwise.
 
 Operations are serialized with lock files, see [Locking](architecture.md#locking).
 
@@ -114,7 +114,7 @@ Uses the `oci-distribution` crate for registry communication. Supports Docker Hu
 **File:** `crates/chvm-lib/src/oci/cache.rs`
 
 ```
-~/.chvm/images/
+/var/lib/chvm/images/
   index.json                    # CacheIndex: digest -> CachedImage metadata
   <digest>/
     layer-0-<hash>.tar.gz      # Downloaded layer archives
@@ -322,7 +322,7 @@ The ext4 base is built once per image and shared by its VMs:
 5. **Inject mycelium** (if network mode is `mycelium`) as `/usr/bin/mycelium`
 6. Unmount, make it read-only (`0444`) and rename it into place
 
-It is named `images/<digest>/rootfs-<key>.ext4.img`. The key is a hash of the layout version and the contents of the injected files, so a different `chvm-init` or a mycelium VM gets its own base, and one that is in use never changes. Bases of `--rootfs` directories are in `~/.chvm/base-images/`.
+It is named `images/<digest>/rootfs-<key>.ext4.img`. The key is a hash of the layout version and the contents of the injected files, so a different `chvm-init` or a mycelium VM gets its own base, and one that is in use never changes. Bases of `--rootfs` directories are in `/var/lib/chvm/base-images/`.
 
 Each VM then gets `rootfs.qcow2`, an overlay on the base (`qemu-img create`). Without `qemu-img`, it gets a full copy, `rootfs.img`. `--disk-size` sets the size of this disk; the guest grows the filesystem to it at boot. A VM keeps its disk, and with it its `chvm-init`, until it is removed.
 
@@ -344,10 +344,10 @@ Modules are found from `/lib/modules/<kernel-version>/kernel/` and decompressed 
 Uses an overlay filesystem to provide a writable layer over the read-only cached rootfs:
 
 ```
-lowerdir = ~/.chvm/images/<digest>/prepared-rootfs-base-v3/     (read-only)
-upperdir = ~/.chvm/vms/<id>/storage/overlay/upper/  (writes go here)
-workdir  = ~/.chvm/vms/<id>/storage/overlay/work/
-merged   = ~/.chvm/vms/<id>/storage/overlay/merged/ (presented to virtiofsd)
+lowerdir = /var/lib/chvm/images/<digest>/prepared-rootfs-base-v3/     (read-only)
+upperdir = /var/lib/chvm/vms/<id>/storage/overlay/upper/  (writes go here)
+workdir  = /var/lib/chvm/vms/<id>/storage/overlay/work/
+merged   = /var/lib/chvm/vms/<id>/storage/overlay/merged/ (presented to virtiofsd)
 ```
 
 The prepared rootfs is a copy of the image's rootfs with `chvm-init`, the modules and, in the `mycelium` variant, the mycelium binary. It is made once and not refreshed when those files change; removing the image removes it. With `--storage-quota`, `upper` and `work` are on a filesystem image of that size.
@@ -511,10 +511,10 @@ Resolution order:
 
 1. Explicit `--kernel` flag
 2. `config.kernel_path`
-3. `~/.chvm/kernels/vmlinux` (default symlink), unless it is known to lack what the VM needs
-4. For mycelium: `~/.chvm/kernels/vmlinux-mycelium`
-5. The newest `~/.chvm/kernels/vmlinux-chvm-*`
-6. For mycelium: `~/.chvm/kernels/vmlinux-host`, or extract the running host kernel
+3. `/var/lib/chvm/kernels/vmlinux` (default symlink), unless it is known to lack what the VM needs
+4. For mycelium: `/var/lib/chvm/kernels/vmlinux-mycelium`
+5. The newest `/var/lib/chvm/kernels/vmlinux-chvm-*`
+6. For mycelium: `/var/lib/chvm/kernels/vmlinux-host`, or extract the running host kernel
 7. Any other kernel there
 
 For mycelium, IPv6 and TUN support are required.

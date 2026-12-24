@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 
+use chvm_lib::paths::Paths;
+use chvm_lib::public::Published;
 use chvm_lib::vm::manager::DEFAULT_STOP_TIMEOUT;
 use chvm_lib::vm::state::NetworkMode;
 
@@ -47,41 +49,18 @@ fn complete_vm(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
         return vec![];
     };
 
-    let paths = chvm_lib::paths::Paths::resolve();
-    let entries = match std::fs::read_dir(&paths.vms) {
-        Ok(e) => e,
-        Err(_) => return vec![],
-    };
-
+    // The shell runs this without root, also for `sudo chvm ...`.
+    let vms = Published::open(&Paths::resolve())
+        .and_then(|published| published.vms())
+        .unwrap_or_default();
     let mut candidates = vec![];
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-            continue;
+    for vm in vms {
+        if vm.id.starts_with(current) {
+            let id = CompletionCandidate::new(vm.id.as_str());
+            candidates.push(id.help(Some(vm.name.clone().into())));
         }
-        let vm_id = entry.file_name().to_string_lossy().to_string();
-        if vm_id.starts_with('.') {
-            continue; // locks and VMs being deleted
-        }
-        let state_file = entry.path().join("state.json");
-        let name = std::fs::read_to_string(&state_file)
-            .ok()
-            .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
-            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from));
-
-        // Offer the VM ID if it prefix-matches
-        if vm_id.starts_with(current) {
-            let mut c = CompletionCandidate::new(vm_id.clone());
-            if let Some(ref n) = name {
-                c = c.help(Some(n.clone().into()));
-            }
-            candidates.push(c);
-        }
-
-        // Offer the VM name if it prefix-matches
-        if let Some(ref n) = name {
-            if n.starts_with(current) && n != &vm_id {
-                candidates.push(CompletionCandidate::new(n.as_str()).help(Some(vm_id.into())));
-            }
+        if vm.name.starts_with(current) && vm.name != vm.id {
+            candidates.push(CompletionCandidate::new(vm.name).help(Some(vm.id.into())));
         }
     }
     candidates

@@ -124,7 +124,13 @@ fn main() {
     }
 
     // Execute the main process
-    println!("[init] Executing: {:?}", config.cmd);
+    // Arguments may contain passwords, and more people can read the console log
+    // than the VM's configuration.
+    let program = config.cmd.first().map_or("", String::as_str);
+    println!(
+        "[init] Executing: {}",
+        program.split_whitespace().next().unwrap_or_default()
+    );
     let user = match config.user.as_deref().map(user::resolve).transpose() {
         Ok(user) => user,
         Err(e) => {

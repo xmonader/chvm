@@ -4,6 +4,7 @@ use chvm_lib::paths::Paths;
 
 pub fn execute(args: &KernelArgs) -> anyhow::Result<()> {
     let paths = Paths::resolve();
+    paths.ensure_dirs()?;
     let kernel_mgr = KernelManager::new(&paths.kernels);
 
     match &args.command {

@@ -46,9 +46,9 @@ impl NetworkBackend for MyceliumNetwork {
         Ok(result)
     }
 
-    async fn teardown(&self, config: &TeardownConfig) -> anyhow::Result<()> {
+    async fn teardown(&self, vm_id: &str) -> anyhow::Result<()> {
         // Teardown TAP
         let tap = super::tap::TapNetwork;
-        tap.teardown(config).await
+        tap.teardown(vm_id).await
     }
 }

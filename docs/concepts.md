@@ -21,7 +21,7 @@ An **image** is an OCI container image pulled from a registry (Docker Hub, GHCR,
 chvm pull alpine:latest
   -> downloads and verifies OCI manifest + config + layers
   -> extracts tar layers with whiteout handling
-  -> caches at ~/.chvm/images/<digest>/rootfs/
+  -> caches at /var/lib/chvm/images/<digest>/rootfs/
 ```
 
 Everything downloaded is verified against its digest. Private registries work after `chvm login`.
@@ -162,7 +162,7 @@ Here's every interaction when you run `chvm run -d --name myvm -e FOO=bar -p 808
    | check image cache -> pull if missing
    | normalize reference: alpine:latest -> docker.io/library/alpine:latest
    | download and verify OCI manifest, config, layers (streaming to disk)
-   | extract layers to ~/.chvm/images/<digest>/rootfs/
+   | extract layers to /var/lib/chvm/images/<digest>/rootfs/
    |
    | VmBuilder merges: CLI args + OCI image config + global defaults
    | generate VM ID (UUID), MAC address, vsock CID (FNV-1a hash)
@@ -231,7 +231,7 @@ Host                          Cloud Hypervisor              Guest VM
 chvm exec myvm ls /
   |
   v
-connect to ~/.chvm/vms/<id>/vsock.sock (Unix socket)
+connect to /var/lib/chvm/vms/<id>/vsock.sock (Unix socket)
   |
   | send "CONNECT 1024\n"
   | recv "OK <port>\n"            (retried for up to 15s while the guest boots)
@@ -315,7 +315,7 @@ chvm rm myvm
 teardown network (idempotent, safe if already done)
   |
   | cleanup storage
-  | delete ~/.chvm/vms/<id>/ directory
+  | delete /var/lib/chvm/vms/<id>/ directory
   | remove from in-memory state map
   v
 done
@@ -367,7 +367,7 @@ state   Docker  TAP     Block    Cloud       Unix
 All VM state is on disk as JSON + files:
 
 ```
-~/.chvm/
+/var/lib/chvm/
   config.json                    # Global config (defaults, paths)
   kernels/
     vmlinux -> vmlinux-chvm-6.12.123   # Default kernel (symlink)
@@ -383,6 +383,7 @@ All VM state is on disk as JSON + files:
       layer-1-<hash>.tar.gz
   base-images/                   # ext4 bases of --rootfs directories
   bin/                           # Optional: chvm-init, mycelium, busybox
+  public/                        # Copies for the chvm group, see security.md
   vms/
     .locks/                      # One lock per VM and per state file
     <vm-id>/
@@ -411,7 +412,7 @@ When creating a VM, configuration is merged from multiple sources (later overrid
 
 ```
 1. Global defaults (hardcoded: 1 vCPU, 512MB, tap, virtiofs)
-2. config.json (~/.chvm/config.json)
+2. config.json (/var/lib/chvm/config.json)
 3. OCI image config (entrypoint, cmd, env, workdir)
 4. CLI arguments (--cpus, --memory, -e, -v, etc.)
 ```

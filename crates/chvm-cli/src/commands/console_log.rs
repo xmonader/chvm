@@ -29,7 +29,7 @@ impl ConsoleLog {
         Self::new(path)
     }
 
-    fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self {
             path,
             file: None,

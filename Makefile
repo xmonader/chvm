@@ -22,7 +22,7 @@ SHELL_SCRIPTS = $(wildcard tests/*.sh scripts/*.sh scripts/*.bash dockers/*.sh d
 
 .PHONY: all build build-debug release dist test unit-test integration-test check fmt fmt-check clippy lint \
        shellcheck audit deny ci clean \
-       install install-user install-doas-completion uninstall uninstall-user not-elevated completions doctor prune \
+       install install-doas-completion uninstall not-elevated completions doctor prune \
        docker-build docker-build-alpine docker-build-ubuntu docker-build-nginx docker-build-redis docker-build-ssh
 
 # Default target
@@ -111,21 +111,6 @@ install: not-elevated build completions
 
 uninstall:
 	$(INSTALL_SUDO) rm -f $(bindir)/chvm $(bindir)/chvm-init $(completiondir)/chvm
-
-# Per-user install. sudo does not search ~/.cargo/bin: use sudo "$$(command -v chvm)".
-install-user: not-elevated build completions
-	install -D -m 0755 $(BIN_DIR)/chvm "$(HOME)/.cargo/bin/chvm"
-	@# `chvm setup` may have given ~/.chvm to root.
-	if mkdir -p "$(HOME)/.chvm/bin" 2>/dev/null && [ -w "$(HOME)/.chvm/bin" ]; then \
-	    install -m 0755 $(BIN_DIR)/chvm-init "$(HOME)/.chvm/bin/chvm-init"; \
-	else \
-	    $(SUDO) install -D -m 0755 $(BIN_DIR)/chvm-init "$(HOME)/.chvm/bin/chvm-init"; \
-	fi
-	install -D -m 0644 $(BIN_DIR)/chvm.bash "$(HOME)/.local/share/bash-completion/completions/chvm"
-
-uninstall-user:
-	rm -f "$(HOME)/.cargo/bin/chvm" "$(HOME)/.local/share/bash-completion/completions/chvm"
-	rm -f "$(HOME)/.chvm/bin/chvm-init" 2>/dev/null || $(SUDO) rm -f "$(HOME)/.chvm/bin/chvm-init"
 
 # Opt-in: completes `doas chvm ...`. Refuses to replace another doas completion.
 install-doas-completion:

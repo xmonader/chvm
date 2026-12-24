@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tracing::warn;
 
 use crate::vm::state::NetworkMode;
 
@@ -87,7 +86,7 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
             let data = std::fs::read_to_string(path)?;
-            let cfg = Self::parse(&data, path.parent()).map_err(|e| {
+            let cfg = serde_json::from_str::<Self>(&data).map_err(|e| {
                 anyhow::anyhow!(
                     "config at {} is invalid ({e}); fix or delete it",
                     path.display()
@@ -98,18 +97,6 @@ impl Config {
         } else {
             Ok(Config::default())
         }
-    }
-
-    fn parse(json: &str, data_dir: Option<&Path>) -> serde_json::Result<Self> {
-        let mut value: serde_json::Value = serde_json::from_str(json)?;
-        // Older versions wrote this setting, but never used it.
-        let base_dir = value.as_object_mut().and_then(|o| o.remove("base_dir"));
-        if let Some(base_dir) = base_dir {
-            if base_dir.as_str().map(Path::new) != data_dir {
-                warn!(%base_dir, "Ignoring base_dir in config.json, set CHVM_HOME instead");
-            }
-        }
-        serde_json::from_value(value)
     }
 
     /// Reject nonsensical values that would otherwise only fail later at VM boot.
@@ -161,7 +148,6 @@ impl Config {
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let data = serde_json::to_string_pretty(self)?;
         crate::utils::atomic_write(path, data.as_bytes())?;
-        crate::paths::chown_to_invoker(path);
         Ok(())
     }
 }
@@ -264,14 +250,5 @@ mod tests {
         }
         let config = load(r#"{"default_virtiofs_quota_mb": 2}"#).unwrap();
         assert_eq!(config.default_virtiofs_quota(), Some(2 * 1024 * 1024));
-    }
-
-    #[test]
-    fn the_former_base_dir_is_ignored_but_unknown_settings_are_not() {
-        let parse = |json| Config::parse(json, None);
-        let config = parse(r#"{"base_dir": "/old", "default_vcpu": 3}"#).unwrap();
-        assert_eq!(config.default_vcpu, 3);
-        assert!(!serde_json::to_string(&config).unwrap().contains("base_dir"));
-        assert!(parse(r#"{"base_dirs": "/old"}"#).is_err());
     }
 }

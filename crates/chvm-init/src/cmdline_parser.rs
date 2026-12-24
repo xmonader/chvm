@@ -8,8 +8,6 @@
 //! | `chvm.user`       | `user[:group]`, each a name or a number, in plain    |
 //! |                   | text; root if absent or empty                        |
 //! | `chvm.mounts_b64` | base64 of `tag=target` records, joined by NUL        |
-//! | `chvm.mounts`     | the same records in plain text, joined by commas;    |
-//! |                   | ignored if `chvm.mounts_b64` is present              |
 //!
 //! Base64 is the standard alphabet with padding. A value that is present but
 //! cannot be decoded is an error: running something else than asked for, or
@@ -50,8 +48,6 @@ fn parse(cmdline: &str) -> Result<InitConfig, String> {
         user: None,
         mounts: Vec::new(),
     };
-    let mut plain_mounts = None;
-    let mut encoded_mounts = None;
 
     let decode = |name: &str, value: &str| {
         decode_base64(value).ok_or_else(|| {
@@ -79,24 +75,15 @@ fn parse(cmdline: &str) -> Result<InitConfig, String> {
                     .env
                     .extend(entries.into_iter().filter(|e| !e.is_empty()));
             }
-            // Old hosts passed the path as it is
-            "chvm.workdir" => {
-                config.working_dir = decode_base64(value).unwrap_or_else(|| value.to_string())
-            }
+            "chvm.workdir" => config.working_dir = decode(name, value)?,
             "chvm.user" => config.user = (!value.is_empty()).then(|| value.to_string()),
             "chvm.mounts_b64" => {
                 let records = split_nul(&decode(name, value)?);
-                encoded_mounts = Some(parse_mounts(records.iter().map(String::as_str))?);
+                config.mounts = parse_mounts(&records)?;
             }
-            "chvm.mounts" => plain_mounts = Some(value),
             _ => {}
         }
     }
-    config.mounts = match (encoded_mounts, plain_mounts) {
-        (Some(mounts), _) => mounts,
-        (None, Some(plain)) => parse_mounts(plain.split(','))?,
-        (None, None) => Vec::new(),
-    };
     Ok(config)
 }
 
@@ -111,8 +98,9 @@ fn split_nul(joined: &str) -> Vec<String> {
     joined.split('\0').map(ToString::to_string).collect()
 }
 
-fn parse_mounts<'a>(records: impl Iterator<Item = &'a str>) -> Result<Vec<VolumeMount>, String> {
+fn parse_mounts(records: &[String]) -> Result<Vec<VolumeMount>, String> {
     records
+        .iter()
         .filter(|r| !r.is_empty())
         .map(|record| match record.split_once('=') {
             Some((tag, target)) if !tag.is_empty() && !target.is_empty() => Ok(VolumeMount {
@@ -181,7 +169,6 @@ mod tests {
         let config = parse(&line).unwrap();
         assert_eq!(config.env, ["A=1", "B=x y"]);
         assert_eq!(config.working_dir, "/a b");
-        assert_eq!(parse("chvm.workdir=/a-b").unwrap().working_dir, "/a-b");
     }
 
     #[test]
@@ -210,28 +197,14 @@ mod tests {
 
     #[test]
     fn mounts() {
-        let plain = "chvm.mounts=mount0=/data,mount1=/a=b";
+        let mounts = |records: &str| {
+            parse(&format!("chvm.mounts_b64={}", b64(records))).map(|config| config.mounts)
+        };
         assert_eq!(
-            parse(plain).unwrap().mounts,
-            [mount("mount0", "/data"), mount("mount1", "/a=b")]
+            mounts("mount0=/my data\0mount1=/a,b=c").unwrap(),
+            [mount("mount0", "/my data"), mount("mount1", "/a,b=c")]
         );
-        let encoded = b64("mount0=/my data\0mount1=/a,b");
-        // The encoded list wins, in either order
-        for line in [
-            format!("chvm.mounts_b64={encoded} {plain}"),
-            format!("{plain} chvm.mounts_b64={encoded}"),
-        ] {
-            assert_eq!(
-                parse(&line).unwrap().mounts,
-                [mount("mount0", "/my data"), mount("mount1", "/a,b")]
-            );
-        }
-        assert!(parse("chvm.mounts=mount0").is_err());
-        // A comma in a path breaks the plain list, but not if it is unused
-        assert!(parse("chvm.mounts=mount0=/a,b").is_err());
-        let both = format!("chvm.mounts=mount0=/a,b chvm.mounts_b64={encoded}");
-        assert_eq!(parse(&both).unwrap().mounts.len(), 2);
-        let relative = parse("chvm.mounts=mount0=data").unwrap();
-        assert_eq!(relative.mounts, [mount("mount0", "/data")]);
+        assert_eq!(mounts("mount0=data").unwrap(), [mount("mount0", "/data")]);
+        assert!(mounts("mount0").is_err());
     }
 }

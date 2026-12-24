@@ -173,10 +173,13 @@ pub fn spawn(config: &VmConfig, vm_dir: &Path, ch_bin: &str) -> Result<Vmm> {
         .stdout(output.try_clone()?)
         .stderr(output)
         .kill_on_drop(false);
-    // SAFETY: setsid(2) is async-signal-safe and touches no shared state.
+    // SAFETY: setsid(2) and umask(2) are async-signal-safe and touch no
+    // shared state.
     unsafe {
         command.pre_exec(|| {
             nix::unistd::setsid()?;
+            // Whoever can connect to its sockets controls the VM.
+            nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
             Ok(())
         });
     }

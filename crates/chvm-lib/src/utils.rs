@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ impl FileLock {
             .read(true)
             .write(true)
             .create(true)
+            .mode(0o600)
             .truncate(false)
             .open(&lock_path)?;
 
@@ -45,6 +47,7 @@ impl FileLock {
             .read(true)
             .write(true)
             .create(true)
+            .mode(0o600)
             .truncate(false)
             .open(&lock_path)?;
 
@@ -74,6 +77,7 @@ impl FileLock {
             .read(true)
             .write(true)
             .create(true)
+            .mode(0o600)
             .truncate(false)
             .open(&lock_path)?;
 

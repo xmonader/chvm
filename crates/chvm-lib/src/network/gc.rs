@@ -2,6 +2,7 @@
 //! collection can leave VMs alone that are being started, stopped or removed.
 
 use std::fs::File;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use nix::errno::Errno;
@@ -25,6 +26,7 @@ pub fn try_vm_op_lock(vms_dir: &Path, vm_id: &str) -> std::io::Result<Option<VmO
         .read(true)
         .write(true)
         .create(true)
+        .mode(0o600)
         .truncate(false)
         .open(locks_dir.join(vm_id).with_extension("lock"))?;
     match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
