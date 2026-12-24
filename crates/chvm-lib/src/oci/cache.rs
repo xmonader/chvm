@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error::{ChvmError, Result};
 use crate::oci::image_config::ImageConfig;
@@ -171,8 +171,8 @@ impl ImageCache {
 
         let digest_key = sanitize_digest(digest);
         if let Some(img) = self.index.images.remove(&digest_key) {
-            self.delete_cached_image(&digest_key, &img);
             self.save_index()?;
+            self.delete_cached_image(&digest_key);
             return Ok(RemovedImage {
                 digest: img.digest,
                 removed_refs: img.refs,
@@ -206,16 +206,14 @@ impl ImageCache {
             (img.digest.clone(), img.refs.len())
         };
 
-        let deleted_image = if remaining_refs == 0 {
-            if let Some(img) = self.index.images.remove(&digest_key) {
-                self.delete_cached_image(&digest_key, &img);
-            }
-            true
-        } else {
-            false
-        };
-
+        let deleted_image = remaining_refs == 0;
+        if deleted_image {
+            self.index.images.remove(&digest_key);
+        }
         self.save_index()?;
+        if deleted_image {
+            self.delete_cached_image(&digest_key);
+        }
 
         Ok(RemovedImage {
             digest,
@@ -235,7 +233,7 @@ impl ImageCache {
         }
 
         let digest = sanitize_digest(&cached.digest);
-        let digest_dir = self.cache_dir.join(&digest);
+        let digest_dir = self.image_dir(&digest)?;
         std::fs::create_dir_all(&digest_dir)?;
         let _extract_lock = FileLock::exclusive(&digest_dir.join("rootfs"))?;
 
@@ -293,7 +291,7 @@ impl ImageCache {
 
         let digest = sanitize_digest(&cached.digest);
         let rootfs = self.ensure_rootfs(cached)?;
-        let digest_dir = self.cache_dir.join(&digest);
+        let digest_dir = self.image_dir(&digest)?;
         std::fs::create_dir_all(&digest_dir)?;
         let prepared_dir = digest_dir.join(&variant);
         let _prepare_lock = FileLock::exclusive(&prepared_dir)?;
@@ -347,11 +345,33 @@ impl ImageCache {
         Ok(())
     }
 
-    fn delete_cached_image(&self, digest_key: &str, img: &CachedImage) {
-        let image_dir = self.cache_dir.join(digest_key);
-        let _ = std::fs::remove_dir_all(&image_dir);
-        if let Some(ref rootfs) = img.rootfs_path {
-            let _ = std::fs::remove_dir_all(rootfs);
+    /// Directory of the image stored under `digest_key`. The index belongs to
+    /// the invoking user, so a key may name anything, but only a directory of
+    /// this cache is ever written to or deleted as root.
+    fn image_dir(&self, digest_key: &str) -> Result<PathBuf> {
+        let mut components = Path::new(digest_key).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(name)), None) if name == digest_key => {
+                Ok(self.cache_dir.join(name))
+            }
+            _ => Err(ChvmError::OciError(format!(
+                "invalid digest {digest_key:?} in {}",
+                self.index_path().display()
+            ))),
+        }
+    }
+
+    /// Delete the files of an image no longer in the index. The rootfs path on
+    /// record is not used: in a copied data dir it names the original.
+    fn delete_cached_image(&self, digest_key: &str) {
+        let result =
+            self.image_dir(digest_key)
+                .and_then(|dir| match std::fs::remove_dir_all(dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                    _ => Ok(()),
+                });
+        if let Err(e) = result {
+            warn!(digest = %digest_key, error = %e, "Failed to delete the files of a removed image");
         }
     }
 }
@@ -719,5 +739,35 @@ mod tests {
             cache.get("debian:12"),
             Err(ChvmError::ImageNotFound(_))
         ));
+    }
+
+    #[test]
+    fn removal_never_leaves_the_cache_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::create_dir_all(victim.join("rootfs")).unwrap();
+        let cache_dir = tmp.path().join("images");
+        let mut cache = ImageCache::new(&cache_dir).unwrap();
+
+        // A data dir copied from elsewhere, and index files edited by hand.
+        let absolute = victim.to_string_lossy().into_owned();
+        for key in ["sha256:copied", "../victim", "", ".", "..", &absolute] {
+            let mut image = make_cached_image(&cache_dir);
+            image.digest = key.into();
+            image.rootfs_path = Some(victim.to_string_lossy().into_owned());
+            image.prepared_rootfs_paths.clear();
+            cache
+                .index
+                .images
+                .insert(sanitize_digest(key), image.clone());
+            cache.save_index().unwrap();
+            if key != "sha256:copied" {
+                image.rootfs_path = None;
+                assert!(cache.ensure_rootfs(&image).is_err(), "{key}");
+            }
+            cache.remove_digest(key).unwrap();
+            assert!(victim.join("rootfs").exists(), "{key}");
+            assert!(cache_dir.join("index.json").exists(), "{key}");
+        }
     }
 }
