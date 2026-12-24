@@ -22,7 +22,8 @@ pub fn execute(args: &LoginArgs) -> anyhow::Result<()> {
     let password = if args.password_stdin {
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
-        line.trim().to_string()
+        // Only the line end: spaces can be part of a password.
+        line.trim_end_matches(['\r', '\n']).to_string()
     } else {
         match &args.password {
             Some(p) => p.clone(),
