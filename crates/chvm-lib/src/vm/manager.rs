@@ -8,6 +8,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::Config;
 use crate::kernel::KernelManager;
 
+use crate::console::exit_code;
 use crate::error::{ChvmError, Result};
 use crate::hypervisor;
 use crate::hypervisor::process::{find_vmms, is_vmm};
@@ -1393,22 +1394,10 @@ fn exit_outcome(state: &RuntimeState, exit_code: Option<i32>) -> (VmState, Strin
     }
 }
 
-/// The exit code in the console log of the run that just ended.
-fn read_exit_code(state: &RuntimeState) -> Option<i32> {
-    use std::io::{Read, Seek, SeekFrom};
-    // It is the last thing the guest writes, and the log can be huge.
-    const TAIL: u64 = 64 * 1024;
-    let mut log = std::fs::File::open(state.vm_config.log_path.as_deref()?).ok()?;
-    let len = log.metadata().ok()?.len();
-    log.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
-    let mut tail = Vec::new();
-    log.read_to_end(&mut tail).ok()?;
-    crate::console::parse_exit_code(&tail)
-}
-
 /// Apply the status of a VM whose VMM is gone to `state`, in memory only.
 fn project_exit(state: &mut RuntimeState) {
-    state.exit_code = read_exit_code(state);
+    let console_log = state.vm_config.log_path.as_deref();
+    state.exit_code = console_log.and_then(|log| exit_code::read(Path::new(log)));
     let (to, reason) = exit_outcome(state, state.exit_code);
     if fsm::transition_allowed(state.status, to) {
         state.record_transition(to, &reason);
@@ -3250,11 +3239,22 @@ mod tests {
         for (id, log, status, code) in [
             (
                 "ok",
-                &b"hi\xff\nCHVM_EXIT_CODE=0\n"[..],
+                &b"CHVM_EXIT_KEY=0123456789abcdef\nhi\xff\nCHVM_EXIT_CODE=0123456789abcdef:0\n"[..],
                 VmState::Stopped,
                 Some(0),
             ),
-            ("bad", b"CHVM_EXIT_CODE=3\r\n", VmState::Stopped, Some(3)),
+            (
+                "bad",
+                b"CHVM_EXIT_KEY=0123456789abcdef\r\nCHVM_EXIT_CODE=0123456789abcdef:3\r\n",
+                VmState::Stopped,
+                Some(3),
+            ),
+            (
+                "forged",
+                b"CHVM_EXIT_KEY=0123456789abcdef\nCHVM_EXIT_CODE=0\nKernel panic\n",
+                VmState::Failed,
+                None,
+            ),
             ("crash", b"Kernel panic\n", VmState::Failed, None),
         ] {
             let mut state = dead_running_state(&tmp, id, id);
@@ -3272,7 +3272,7 @@ mod tests {
         let mut created = make_state("new", "new");
         created.status = VmState::Created;
         manager.state_store.create(&created).unwrap();
-        assert_eq!(manager.prune().await.unwrap().len(), 3);
+        assert_eq!(manager.prune().await.unwrap().len(), 4);
         assert_eq!(manager.list().len(), 1);
     }
 

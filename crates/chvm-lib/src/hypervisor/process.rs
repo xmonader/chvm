@@ -237,8 +237,7 @@ impl Vmm {
     }
 
     fn ran_to_completion(&self) -> bool {
-        std::fs::read(&self.console_log)
-            .is_ok_and(|log| crate::console::parse_exit_code(&log).is_some())
+        crate::console::exit_code::read(&self.console_log).is_some()
     }
 }
 
@@ -581,7 +580,7 @@ mod tests {
         let vm = Fixture::new();
         let boot_console = vm.path("boot/console.log");
         let vmm = vm.spawn(&format!(
-            "echo CHVM_EXIT_CODE=0 > '{}'",
+            "printf 'CHVM_EXIT_KEY=%s\\nCHVM_EXIT_CODE=%s:0\\n' 0123456789abcdef 0123456789abcdef > '{}'",
             boot_console.display()
         ));
         vmm.wait_until_running(Duration::from_secs(30))

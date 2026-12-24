@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
@@ -268,29 +268,68 @@ pub fn poweroff(exit_code: i32) -> ! {
     kernel_poweroff()
 }
 
-/// The line that tells the host how the workload ended.
-/// NOTE: Keep in sync with parse_exit_code in chvm-lib/src/console/mod.rs
-fn exit_marker(exit_code: i32) -> String {
-    format!("CHVM_EXIT_CODE={}\n", exit_code & 0xff)
+/// Random for each boot, see [`announce_exit_key`].
+static EXIT_KEY: OnceLock<String> = OnceLock::new();
+
+/// Tell the host the key that the exit marker of this boot will carry. Must
+/// come before anything else that could write to the console runs: the host
+/// believes the first key it finds.
+///
+/// The workload writes to the same console, so a marker alone could be one
+/// that it printed, for example from another VM's log, before the VM crashed.
+/// It cannot read the console, and the key is not in the kernel log either.
+/// This is no protection from a workload that wants to lie: root in the guest
+/// can read init's memory, or simply exit with another code.
+pub fn announce_exit_key() {
+    let key = EXIT_KEY.get_or_init(|| format!("{:016x}", random()));
+    write_console_line(&format!("CHVM_EXIT_KEY={key}\n"));
+    // SYSLOG_ACTION_CONSOLE_ON: undo what write_console_line did.
+    unsafe { libc::klogctl(7, std::ptr::null_mut(), 0) };
 }
 
-/// Write the exit marker as init's last console output, wait until the host
-/// has it, then send stdout and stderr to /dev/null.
-fn announce_exit_code(exit_code: i32) {
+fn random() -> u64 {
+    // This early, the default would wait for the kernel to gather entropy.
+    const GRND_INSECURE: libc::c_uint = 4;
+    let mut value = [0u8; 8];
+    let n = unsafe { libc::getrandom(value.as_mut_ptr().cast(), value.len(), GRND_INSECURE) };
+    if n == value.len() as isize {
+        return u64::from_ne_bytes(value);
+    }
+    // A kernel before 5.6. Good enough against accidents.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |t| t.as_nanos() as u64)
+}
+
+/// The line that tells the host how the workload ended.
+/// NOTE: Keep in sync with chvm-lib/src/console/exit_code.rs
+fn exit_marker(key: &str, exit_code: i32) -> String {
+    format!("CHVM_EXIT_CODE={key}:{}\n", exit_code & 0xff)
+}
+
+/// Write a line that no kernel message can land in the middle of, and wait
+/// until the host has it. Leaves kernel messages off the console.
+fn write_console_line(line: &str) {
     use std::io::Write;
 
     // Keeps other init threads from writing in between.
     let mut stdout = std::io::stdout().lock();
     let _stderr = std::io::stderr().lock();
-    unsafe {
-        // SYSLOG_ACTION_CONSOLE_LEVEL: only emergencies, so that a kernel
-        // message cannot land in the middle of the line.
-        libc::klogctl(8, std::ptr::null_mut(), 1);
-    }
-    let _ = stdout.write_all(exit_marker(exit_code).as_bytes());
+    // SYSLOG_ACTION_CONSOLE_OFF: only emergencies.
+    unsafe { libc::klogctl(6, std::ptr::null_mut(), 0) };
+    let _ = stdout.write_all(line.as_bytes());
     let _ = stdout.flush();
+    unsafe { libc::tcdrain(libc::STDOUT_FILENO) };
+}
+
+/// Write the exit marker as init's last console output, then send stdout and
+/// stderr to /dev/null.
+fn announce_exit_code(exit_code: i32) {
+    // Without a key the host does not believe any marker.
+    let key = EXIT_KEY.get().map_or("", String::as_str);
+    let _stdout = std::io::stdout().lock();
+    let _stderr = std::io::stderr().lock();
+    write_console_line(&exit_marker(key, exit_code));
     unsafe {
-        libc::tcdrain(libc::STDOUT_FILENO);
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
         if null >= 0 {
             libc::dup2(null, libc::STDOUT_FILENO);
@@ -324,9 +363,10 @@ mod tests {
 
     #[test]
     fn exit_marker_is_one_line_with_a_byte_sized_code() {
-        assert_eq!(exit_marker(0), "CHVM_EXIT_CODE=0\n");
-        assert_eq!(exit_marker(143), "CHVM_EXIT_CODE=143\n");
-        assert_eq!(exit_marker(-1), "CHVM_EXIT_CODE=255\n");
+        for (code, expected) in [(0, "k:0"), (143, "k:143"), (-1, "k:255")] {
+            let expected = format!("CHVM_EXIT_CODE={expected}\n");
+            assert_eq!(exit_marker("k", code), expected);
+        }
     }
 
     #[test]
