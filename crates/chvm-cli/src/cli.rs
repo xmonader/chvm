@@ -1,6 +1,47 @@
 use clap::{Parser, Subcommand};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 
+use chvm_lib::vm::manager::DEFAULT_STOP_TIMEOUT;
+use chvm_lib::vm::state::NetworkMode;
+
+fn parse_network_mode(raw: &str) -> Result<NetworkMode, String> {
+    raw.parse()
+}
+
+fn parse_size_bytes(raw: &str) -> std::result::Result<u64, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err("size cannot be empty".into());
+    }
+
+    let split_at = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (number, suffix) = value.split_at(split_at);
+    if number.is_empty() {
+        return Err(format!("invalid size: {raw}"));
+    }
+
+    let base: u64 = number
+        .parse()
+        .map_err(|_| format!("invalid size number: {raw}"))?;
+
+    let multiplier = match suffix.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "ki" | "kib" => 1024,
+        "m" | "mb" | "mi" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gi" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "ti" | "tib" => 1024_u64.pow(4),
+        _ => return Err(format!("unsupported size suffix in {raw}")),
+    };
+
+    match base.checked_mul(multiplier) {
+        None => Err(format!("size is too large: {raw}")),
+        Some(0) => Err("size cannot be zero".into()),
+        Some(size) => Ok(size),
+    }
+}
+
 fn complete_vm(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return vec![];
@@ -18,6 +59,9 @@ fn complete_vm(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
             continue;
         }
         let vm_id = entry.file_name().to_string_lossy().to_string();
+        if vm_id.starts_with('.') {
+            continue; // locks and VMs being deleted
+        }
         let state_file = entry.path().join("state.json");
         let name = std::fs::read_to_string(&state_file)
             .ok()
@@ -109,7 +153,7 @@ pub enum Commands {
     /// Remove an image
     Rmi(ImageRmArgs),
 
-    /// Remove stopped containers
+    /// Remove stopped and failed containers
     Prune(PruneArgs),
 
     /// Check system requirements
@@ -139,33 +183,54 @@ pub struct PullArgs {
 
 #[derive(clap::Args)]
 pub struct RunArgs {
+    /// Run in background
+    #[arg(short, long)]
+    pub detach: bool,
+
+    /// Remove container when it exits
+    #[arg(long)]
+    pub rm: bool,
+
+    #[command(flatten)]
+    pub vm: VmArgs,
+}
+
+#[derive(clap::Args)]
+pub struct CreateArgs {
+    #[command(flatten)]
+    pub vm: VmArgs,
+}
+
+/// What a new container is made of.
+#[derive(clap::Args)]
+pub struct VmArgs {
     /// Container name
     #[arg(long)]
     pub name: Option<String>,
 
-    /// Number of vCPUs
-    #[arg(long, default_value = "1")]
-    pub cpus: u32,
+    /// Number of vCPUs [default: default_vcpu of the config, or 1]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub cpus: Option<u32>,
 
-    /// Memory in MB
-    #[arg(long, default_value = "512")]
-    pub memory: u32,
+    /// Memory in MB [default: default_memory_mb of the config, or 512]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub memory: Option<u32>,
 
-    /// Storage backend override (block, virtiofs)
-    #[arg(long)]
+    /// Storage backend [default: default_storage_backend of the config, or virtiofs]
+    #[arg(long, value_parser = ["block", "virtiofs"])]
     pub storage: Option<String>,
 
     /// Rootfs size for the block backend (for example: 2G, 1536M)
-    #[arg(long)]
-    pub disk_size: Option<String>,
+    #[arg(long, value_parser = parse_size_bytes)]
+    pub disk_size: Option<u64>,
 
     /// Writable-layer quota for the virtiofs backend (for example: 4G)
-    #[arg(long)]
-    pub storage_quota: Option<String>,
+    #[arg(long, value_parser = parse_size_bytes)]
+    pub storage_quota: Option<u64>,
 
-    /// Network mode (tap, mycelium, none)
-    #[arg(long, default_value = "mycelium")]
-    pub network: String,
+    /// Network mode: tap, mycelium or none [default: default_network_mode of the config, or tap]
+    #[arg(long, value_parser = parse_network_mode)]
+    pub network: Option<NetworkMode>,
 
     /// Publish ports (HOST:GUEST)
     #[arg(short, long)]
@@ -175,84 +240,31 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub env: Vec<String>,
 
+    /// User to run the command as (USER[:GROUP], default: the image's user)
+    #[arg(short, long)]
+    pub user: Option<String>,
+
     /// Volume mounts (HOST:GUEST[:ro])
     #[arg(short = 'v', long)]
     pub volume: Vec<String>,
 
-    /// Kernel path
+    /// Kernel path [default: kernel_path of the config, or the installed kernel]
     #[arg(long)]
     pub kernel: Option<String>,
-
-    /// Run in background
-    #[arg(short, long)]
-    pub detach: bool,
-
-    /// Remove container when it exits
-    #[arg(long)]
-    pub rm: bool,
 
     /// Local rootfs directory
     #[arg(long)]
     pub rootfs: Option<String>,
 
-    /// Mycelium peer addresses
+    /// Mycelium peer addresses, with --network mycelium
     #[arg(long)]
     pub mycelium_peers: Vec<String>,
 
     /// Image reference
     pub image: String,
 
-    /// Command to run
-    pub cmd: Vec<String>,
-}
-
-#[derive(clap::Args)]
-pub struct CreateArgs {
-    /// Container name
-    #[arg(long)]
-    pub name: Option<String>,
-
-    #[arg(long, default_value = "1")]
-    pub cpus: u32,
-
-    #[arg(long, default_value = "512")]
-    pub memory: u32,
-
-    /// Storage backend override (block, virtiofs)
-    #[arg(long)]
-    pub storage: Option<String>,
-
-    /// Rootfs size for the block backend (for example: 2G, 1536M)
-    #[arg(long)]
-    pub disk_size: Option<String>,
-
-    /// Writable-layer quota for the virtiofs backend (for example: 4G)
-    #[arg(long)]
-    pub storage_quota: Option<String>,
-
-    #[arg(long, default_value = "mycelium")]
-    pub network: String,
-
-    #[arg(short, long)]
-    pub publish: Vec<String>,
-
-    #[arg(short, long)]
-    pub env: Vec<String>,
-
-    #[arg(short = 'v', long)]
-    pub volume: Vec<String>,
-
-    #[arg(long)]
-    pub kernel: Option<String>,
-
-    #[arg(long)]
-    pub rootfs: Option<String>,
-
-    #[arg(long)]
-    pub mycelium_peers: Vec<String>,
-
-    pub image: String,
-
+    /// Command to run, with its arguments; options of chvm go before the image
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub cmd: Vec<String>,
 }
 
@@ -268,6 +280,10 @@ pub struct StopArgs {
     /// Container ID or name
     #[arg(add = ArgValueCompleter::new(complete_vm))]
     pub container: String,
+
+    /// Seconds to let the guest shut down before forcing it; 0 forces it at once
+    #[arg(short, long, value_name = "SECONDS", default_value_t = DEFAULT_STOP_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(..=86400))]
+    pub time: u64,
 }
 
 #[derive(clap::Args)]
@@ -463,4 +479,78 @@ pub struct LogoutArgs {
     /// Registry server (default: docker.io)
     #[arg(default_value = "docker.io")]
     pub server: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create(args: &[&str]) -> Result<VmArgs, clap::Error> {
+        let line = ["chvm", "create"].iter().chain(args);
+        Cli::try_parse_from(line).map(|cli| match cli.command {
+            Commands::Create(args) => args.vm,
+            _ => unreachable!(),
+        })
+    }
+
+    #[test]
+    fn values_that_cannot_work_are_rejected() {
+        for (flag, value) in [
+            ("--cpus", "0"),
+            ("--memory", "0"),
+            ("--memory", "4294967296"),
+            ("--storage", "zfs"),
+            ("--disk-size", "0"),
+            ("--network", "bridge"),
+        ] {
+            assert!(create(&[flag, value, "alpine"]).is_err(), "{flag} {value}");
+        }
+        let args = create(&["--cpus", "2", "--network", "tap", "alpine"]).unwrap();
+        assert_eq!(args.cpus, Some(2));
+        assert_eq!(args.network, Some(NetworkMode::Tap));
+    }
+
+    #[test]
+    fn parse_size_bytes_accepts_common_suffixes() {
+        assert_eq!(parse_size_bytes("512").unwrap(), 512);
+        assert_eq!(parse_size_bytes("1K").unwrap(), 1024);
+        assert_eq!(parse_size_bytes("2MiB").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_size_bytes("3g").unwrap(), 3 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parse_size_bytes_rejects_unknown_suffix() {
+        assert!(parse_size_bytes("10P").is_err());
+        assert!(parse_size_bytes("0G").is_err());
+        assert!(parse_size_bytes("18446744073709551615K").is_err());
+    }
+
+    #[test]
+    fn the_command_keeps_its_own_options() {
+        let args = create(&[
+            "-e", "A=1", "alpine", "ls", "-la", "--name", "x", "--", "-e",
+        ]);
+        let args = args.unwrap();
+        assert_eq!(args.cmd, ["ls", "-la", "--name", "x", "--", "-e"]);
+        assert_eq!((args.name, args.env), (None, vec!["A=1".to_string()]));
+
+        let run = Cli::try_parse_from(["chvm", "run", "--rm", "alpine", "sh", "-c", "exit 3"]);
+        let Commands::Run(run) = run.unwrap().command else {
+            unreachable!()
+        };
+        assert!(run.rm);
+        assert_eq!(run.vm.cmd, ["sh", "-c", "exit 3"]);
+
+        let exec = Cli::try_parse_from(["chvm", "exec", "web", "ls", "-la"]);
+        let Commands::Exec(exec) = exec.unwrap().command else {
+            unreachable!()
+        };
+        assert_eq!(exec.cmd, ["ls", "-la"]);
+    }
+
+    #[test]
+    fn the_command_line_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
 }

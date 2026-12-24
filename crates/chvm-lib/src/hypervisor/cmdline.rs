@@ -1,5 +1,7 @@
 use base64::Engine;
 
+use crate::error::{ChvmError, Result};
+
 /// Builder for constructing kernel command line strings.
 ///
 /// Passes configuration to guest init via `chvm.*` kernel parameters.
@@ -76,6 +78,14 @@ impl KernelCmdlineBuilder {
         self
     }
 
+    /// Run the command as `user[:group]`, given by names or numbers.
+    pub fn user(mut self, user: &str) -> Self {
+        if !user.is_empty() {
+            self.parts.push(format!("chvm.user={user}"));
+        }
+        self
+    }
+
     pub fn raw(mut self, param: &str) -> Self {
         self.parts.push(param.to_string());
         self
@@ -84,6 +94,55 @@ impl KernelCmdlineBuilder {
     pub fn build(self) -> String {
         self.parts.join(" ")
     }
+}
+
+/// The most the kernel takes: COMMAND_LINE_SIZE is 2048 on x86 and arm64,
+/// with the terminating NUL. It silently ignores the rest.
+pub const MAX_LEN: usize = 2047;
+
+/// Fail if the kernel would cut `cmdline` off.
+pub fn check_length(cmdline: &str) -> Result<()> {
+    if cmdline.len() <= MAX_LEN {
+        return Ok(());
+    }
+    let size_of = |name: &str| {
+        cmdline
+            .split_whitespace()
+            .find(|param| param.starts_with(name))
+            .map_or(0, str::len)
+    };
+    Err(ChvmError::ConfigError(format!(
+        "the configuration of the VM takes {} bytes, but the kernel command line is limited to \
+         {MAX_LEN}: shorten the command ({} bytes encoded) or environment ({} bytes encoded), \
+         for example by moving them to a file in a volume",
+        cmdline.len(),
+        size_of("chvm.cmd="),
+        size_of("chvm.env="),
+    )))
+}
+
+/// Parameters telling guest init where to mount volumes, given as
+/// (tag, target) pairs.
+///
+/// An init that predates `chvm.mounts_b64` only knows `chvm.mounts`, which
+/// cannot express every path; it is added when it can.
+pub fn mount_params(mounts: &[(String, String)]) -> Vec<String> {
+    if mounts.is_empty() {
+        return Vec::new();
+    }
+    let records: Vec<String> = mounts
+        .iter()
+        .map(|(tag, target)| format!("{tag}={target}"))
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(records.join("\0"));
+    let mut params = vec![format!("chvm.mounts_b64={encoded}")];
+    let is_plain = |(_, target): &(String, String)| {
+        !target.contains(|c: char| c.is_whitespace() || matches!(c, ',' | '"'))
+    };
+    if mounts.iter().all(is_plain) {
+        params.push(format!("chvm.mounts={}", records.join(",")));
+    }
+    params
 }
 
 impl Default for KernelCmdlineBuilder {
@@ -223,8 +282,36 @@ mod tests {
     }
 
     #[test]
+    fn mounts_are_encoded_and_also_plain_if_possible() {
+        let mount = |tag: &str, target: &str| (tag.to_string(), target.to_string());
+        assert!(mount_params(&[]).is_empty());
+        assert_eq!(
+            mount_params(&[mount("mount0", "/a"), mount("mount1", "/b")]),
+            [
+                // "mount0=/a\0mount1=/b"
+                "chvm.mounts_b64=bW91bnQwPS9hAG1vdW50MT0vYg==",
+                "chvm.mounts=mount0=/a,mount1=/b"
+            ]
+        );
+        for target in ["/my data", "/a,b", "/a\tb"] {
+            let params = mount_params(&[mount("mount0", "/a"), mount("mount1", target)]);
+            assert_eq!(params.len(), 1, "{target:?}");
+            assert!(!params[0].contains(char::is_whitespace));
+        }
+    }
+
+    #[test]
     fn test_default_builder() {
         let builder = KernelCmdlineBuilder::default();
         assert_eq!(builder.build(), "");
+    }
+
+    #[test]
+    fn a_cmdline_the_kernel_would_cut_off_is_an_error() {
+        check_length(&"x".repeat(2047)).unwrap();
+        let err = check_length(&format!("chvm.env={}", "x".repeat(2039))).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("takes 2048 bytes"), "{err}");
+        assert!(err.contains("limited to 2047"), "{err}");
     }
 }

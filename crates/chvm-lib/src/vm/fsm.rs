@@ -5,14 +5,13 @@
 //! authority on which edges between them are legal:
 //!
 //! ```text
-//!                 +----------- crash / unkillable ------------+
-//!                 |                                           v
-//!     Created --> Running --> Stopped          Running --> Failed
-//!        |           ^           ^                |
-//!        |           |           |                |
-//!        +----------(re-)start -+------(re-)start+
-//!        |                                      ^
-//!        +---------- launch failure ------------+
+//!     Created ---- start ----> Running
+//!     Stopped ---- start ----> Running
+//!     Failed  ---- start ----> Running
+//!     Created -- start fails -> Failed
+//!     Stopped -- start fails -> Failed
+//!     Running -- stop / exit -> Stopped
+//!     Running ---- crash -----> Failed
 //! ```
 //!
 //! Every status write in the manager goes through `transition_allowed`; a
@@ -34,6 +33,8 @@ pub fn transition_allowed(from: VmState, to: VmState) -> bool {
         (S::Created, S::Running)
         // Launch failed before the VMM came up.
         | (S::Created, S::Failed)
+        // The same for a restart.
+        | (S::Stopped, S::Failed)
         // Restart of a cleanly stopped VM.
         | (S::Stopped, S::Running)
         // Restart of a crashed VM.
@@ -71,6 +72,7 @@ mod tests {
     #[test]
     fn failure_edges_allowed() {
         assert!(transition_allowed(VmState::Created, VmState::Failed));
+        assert!(transition_allowed(VmState::Stopped, VmState::Failed));
         assert!(transition_allowed(VmState::Running, VmState::Failed));
     }
 
@@ -85,7 +87,6 @@ mod tests {
     fn backward_transitions_rejected() {
         assert!(!transition_allowed(VmState::Running, VmState::Created));
         assert!(!transition_allowed(VmState::Stopped, VmState::Created));
-        assert!(!transition_allowed(VmState::Stopped, VmState::Failed));
         assert!(!transition_allowed(VmState::Failed, VmState::Stopped));
         assert!(!transition_allowed(VmState::Failed, VmState::Created));
         assert!(!transition_allowed(VmState::Created, VmState::Stopped));
@@ -103,6 +104,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(allowed.len(), 6);
+        assert_eq!(allowed.len(), 7);
     }
 }

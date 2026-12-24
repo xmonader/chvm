@@ -3,6 +3,7 @@ use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::net::UnixStream;
 use tracing::debug;
 
@@ -75,13 +76,29 @@ impl VmInfo {
     }
 }
 
-/// Make an HTTP request to the Cloud Hypervisor API via Unix socket.
+/// For requests answered from memory.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// For requests that first have to stop the VM or its devices.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Make an HTTP request to the Cloud Hypervisor API via Unix socket. `timeout`
+/// covers all of it: a stuck VMM still accepts connections.
 async fn api_request(
     socket_path: &str,
     method: &str,
     path: &str,
-    body: Option<serde_json::Value>,
+    timeout: Duration,
 ) -> Result<Vec<u8>> {
+    tokio::time::timeout(timeout, exchange(socket_path, method, path))
+        .await
+        .map_err(|_| {
+            ChvmError::ApiError(format!(
+                "cloud-hypervisor did not answer {path} within {timeout:?}"
+            ))
+        })?
+}
+
+async fn exchange(socket_path: &str, method: &str, path: &str) -> Result<Vec<u8>> {
     let stream = UnixStream::connect(socket_path)
         .await
         .map_err(|e| ChvmError::ApiError(format!("failed to connect to API socket: {e}")))?;
@@ -97,16 +114,11 @@ async fn api_request(
         }
     });
 
-    let body_bytes = match body {
-        Some(val) => Full::new(Bytes::from(serde_json::to_vec(&val)?)),
-        None => Full::new(Bytes::new()),
-    };
-
     let req = Request::builder()
         .method(method)
         .uri(format!("http://localhost{path}"))
         .header("Content-Type", "application/json")
-        .body(body_bytes)
+        .body(Full::new(Bytes::new()))
         .map_err(|e| ChvmError::ApiError(format!("failed to build request: {e}")))?;
 
     let resp = sender
@@ -133,20 +145,20 @@ async fn api_request(
 
 /// Ping the VMM to check it's alive.
 pub async fn ping(socket_path: &str) -> Result<()> {
-    api_request(socket_path, "GET", "/api/v1/vmm.ping", None).await?;
+    api_request(socket_path, "GET", "/api/v1/vmm.ping", QUERY_TIMEOUT).await?;
     Ok(())
 }
 
 /// Get VM info.
 pub async fn vm_info(socket_path: &str) -> Result<serde_json::Value> {
-    let body = api_request(socket_path, "GET", "/api/v1/vm.info", None).await?;
+    let body = api_request(socket_path, "GET", "/api/v1/vm.info", QUERY_TIMEOUT).await?;
     let info: serde_json::Value = serde_json::from_slice(&body)?;
     Ok(info)
 }
 
 /// Get VM info as a typed response.
 pub async fn vm_info_typed(socket_path: &str) -> Result<VmInfo> {
-    let body = api_request(socket_path, "GET", "/api/v1/vm.info", None).await?;
+    let body = api_request(socket_path, "GET", "/api/v1/vm.info", QUERY_TIMEOUT).await?;
     let info: VmInfo = serde_json::from_slice(&body)?;
     Ok(info)
 }
@@ -164,7 +176,7 @@ pub async fn serial_pty_path(socket_path: &str) -> Result<PathBuf> {
 
 /// Get VM counters (network and block device statistics).
 pub async fn vm_counters(socket_path: &str) -> Result<serde_json::Value> {
-    let body = api_request(socket_path, "GET", "/api/v1/vm.counters", None).await?;
+    let body = api_request(socket_path, "GET", "/api/v1/vm.counters", QUERY_TIMEOUT).await?;
     let counters: serde_json::Value = serde_json::from_slice(&body)?;
     Ok(counters)
 }
@@ -172,7 +184,7 @@ pub async fn vm_counters(socket_path: &str) -> Result<serde_json::Value> {
 /// Gracefully shutdown the VM (powers off the guest but leaves the VMM process
 /// running so it can be rebooted). Use `vmm_shutdown` to also exit the process.
 pub async fn shutdown(socket_path: &str) -> Result<()> {
-    api_request(socket_path, "PUT", "/api/v1/vm.shutdown", None).await?;
+    api_request(socket_path, "PUT", "/api/v1/vm.shutdown", SHUTDOWN_TIMEOUT).await?;
     Ok(())
 }
 
@@ -180,19 +192,25 @@ pub async fn shutdown(socket_path: &str) -> Result<()> {
 /// what `stop` wants: it powers off the guest and makes the process exit
 /// promptly instead of lingering until SIGKILL.
 pub async fn vmm_shutdown(socket_path: &str) -> Result<()> {
-    api_request(socket_path, "PUT", "/api/v1/vmm.shutdown", None).await?;
+    api_request(socket_path, "PUT", "/api/v1/vmm.shutdown", SHUTDOWN_TIMEOUT).await?;
     Ok(())
 }
 
 /// Power button (ACPI).
 pub async fn power_button(socket_path: &str) -> Result<()> {
-    api_request(socket_path, "PUT", "/api/v1/vm.power-button", None).await?;
+    api_request(
+        socket_path,
+        "PUT",
+        "/api/v1/vm.power-button",
+        SHUTDOWN_TIMEOUT,
+    )
+    .await?;
     Ok(())
 }
 
 /// Reboot the VM.
 pub async fn reboot(socket_path: &str) -> Result<()> {
-    api_request(socket_path, "PUT", "/api/v1/vm.reboot", None).await?;
+    api_request(socket_path, "PUT", "/api/v1/vm.reboot", SHUTDOWN_TIMEOUT).await?;
     Ok(())
 }
 
@@ -223,6 +241,19 @@ mod tests {
         "memory_actual_size": 536870912,
         "device_tree": null
     }"#;
+
+    #[tokio::test]
+    async fn a_silent_vmm_does_not_block_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        // Connections are accepted by the kernel, but never served.
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let timeout = Duration::from_millis(50);
+        let err = api_request(&socket.to_string_lossy(), "GET", "/x", timeout)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not answer /x"), "{err}");
+    }
 
     #[test]
     fn vm_info_parses_serial_pty_path() {

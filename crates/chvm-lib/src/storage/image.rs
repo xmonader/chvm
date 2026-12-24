@@ -272,16 +272,6 @@ pub fn try_inject_runtime_binaries(
     Ok(())
 }
 
-/// Inject everything a guest needs to boot.
-///
-/// Only logs a failure, which leaves a rootfs that cannot boot. Prefer
-/// [`try_inject_guest_bootstrap`].
-pub(crate) fn inject_guest_bootstrap(rootfs_path: &Path, inject_mycelium: bool) {
-    if let Err(e) = try_inject_guest_bootstrap(rootfs_path, inject_mycelium) {
-        error!(rootfs = %rootfs_path.display(), error = %format!("{e:#}"), "Failed to inject guest bootstrap");
-    }
-}
-
 /// Inject everything a guest needs to boot. BusyBox and kernel modules are
 /// optional on the host, but failing to write one that exists is an error.
 pub(crate) fn try_inject_guest_bootstrap(
@@ -295,21 +285,6 @@ pub(crate) fn try_inject_guest_bootstrap(
         Err(e) => warn!(error = %format!("{e:#}"), "Guest gets no fallback network tools"),
     }
     inject_host_kernel_modules(&root)
-}
-
-/// Inject one helper binary into a rootfs tree.
-///
-/// Only logs a failure. Prefer [`try_inject_binary`].
-pub(crate) fn inject_binary(
-    mount_point: &Path,
-    dest_rel: &str,
-    name: &str,
-    search_paths: &[&str],
-    home_suffix: Option<&str>,
-) {
-    if let Err(e) = try_inject_binary(mount_point, dest_rel, name, search_paths, home_suffix) {
-        error!(rootfs = %mount_point.display(), error = %format!("{e:#}"), "Failed to inject {name}");
-    }
 }
 
 /// Inject one helper binary into a rootfs tree at `dest_rel`.

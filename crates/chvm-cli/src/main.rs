@@ -11,6 +11,40 @@ use chvm_lib::vm::VmManager;
 
 use cli::{Cli, Commands};
 
+#[derive(Debug, PartialEq, Eq)]
+enum Access {
+    /// Anyone.
+    Open,
+    /// Root and the `chvm` group (see docs/security.md).
+    Read,
+    /// Root only.
+    Mutate,
+}
+
+fn required_access(command: &Commands) -> Access {
+    match command {
+        Commands::Version(_) | Commands::Login(_) | Commands::Logout(_) => Access::Open,
+        // The checks tell a user what is missing before anything is set up.
+        Commands::Doctor(args) if !args.gc => Access::Open,
+        Commands::List(_)
+        | Commands::Logs(_)
+        | Commands::Inspect(_)
+        | Commands::Stats(_)
+        | Commands::Events(_) => Access::Read,
+        Commands::Images(args) if args.command.is_none() => Access::Read,
+        _ => Access::Mutate,
+    }
+}
+
+/// Commands that can be ended at any time without leaving work half done.
+fn only_displays(command: &Commands) -> bool {
+    match command {
+        Commands::Version(_) => true,
+        Commands::Doctor(args) => !args.gc,
+        command => required_access(command) == Access::Read,
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     CompleteEnv::with_factory(Cli::command).complete();
@@ -21,10 +55,12 @@ async fn main() -> anyhow::Result<()> {
     let filter = if cli.verbose {
         "chvm=debug,chvm_lib=debug"
     } else {
-        "chvm=info,chvm_lib=info"
+        "chvm=warn,chvm_lib=warn"
     };
 
+    // stdout is for the output of commands, which scripts read.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter)),
         )
@@ -32,28 +68,21 @@ async fn main() -> anyhow::Result<()> {
         .without_time()
         .init();
 
-    // Privilege gates: mutating commands need root; read-only commands also
-    // accept membership in the 'chvm' group (see docs/security.md).
-    let ungated = matches!(
-        &cli.command,
-        Commands::Version(_) | Commands::Login(_) | Commands::Logout(_)
-    );
-    if !ungated {
-        let check = match &cli.command {
-            Commands::List(_)
-            | Commands::Logs(_)
-            | Commands::Inspect(_)
-            | Commands::Stats(_)
-            | Commands::Images(_)
-            | Commands::Events(_) => chvm_lib::permissions::check_read_access(),
-            _ => chvm_lib::permissions::check_mutation_access(),
-        };
-        if let Err(msg) = check {
-            anyhow::bail!(msg);
-        }
+    let check = match required_access(&cli.command) {
+        Access::Open => Ok(()),
+        Access::Read => chvm_lib::permissions::check_read_access(),
+        Access::Mutate => chvm_lib::permissions::check_mutation_access(),
+    };
+    if let Err(msg) = check {
+        anyhow::bail!(msg);
     }
 
     // Handle commands that don't need a full manager
+    if matches!(&cli.command, Commands::Version(_) | Commands::Doctor(_))
+        && only_displays(&cli.command)
+    {
+        chvm_lib::utils::exit_on_closed_pipe();
+    }
     match &cli.command {
         Commands::Version(args) => return commands::version::execute(args),
         Commands::Doctor(args) => return commands::doctor::execute(args).await,
@@ -70,10 +99,23 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::load(&paths.config_file)?;
     let mut manager = VmManager::new(config, paths)?;
+    // Not earlier: as root, this also cleans up after VMs that have crashed.
+    if only_displays(&cli.command) {
+        chvm_lib::utils::exit_on_closed_pipe();
+    }
 
     match &cli.command {
         Commands::Pull(args) => commands::pull::execute(&mut manager, args).await,
-        Commands::Run(args) => commands::run::execute(&mut manager, args).await,
+        // Exits with the code of the workload, so chvm's own failures need one
+        // that workloads do not normally use (as with docker run).
+        Commands::Run(args) => match commands::run::execute(&mut manager, args).await {
+            Ok(0) => Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                std::process::exit(commands::run::EXIT_CHVM_FAILED);
+            }
+        },
         Commands::Create(args) => commands::create::execute(&mut manager, args).await,
         Commands::Start(args) => commands::start::execute(&mut manager, args).await,
         Commands::Stop(args) => commands::stop::execute(&mut manager, args).await,
@@ -97,6 +139,33 @@ async fn main() -> anyhow::Result<()> {
         | Commands::Login(_)
         | Commands::Logout(_) => {
             unreachable!()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_that_change_something_need_root() {
+        for (line, access, displays) in [
+            ("version", Access::Open, true),
+            ("login example.com", Access::Open, false),
+            ("doctor", Access::Open, true),
+            ("doctor --gc", Access::Mutate, false),
+            ("doctor --gc --dry-run", Access::Mutate, false),
+            ("images", Access::Read, true),
+            ("images rm alpine", Access::Mutate, false),
+            ("rmi alpine", Access::Mutate, false),
+            ("logs web", Access::Read, true),
+            ("stop web", Access::Mutate, false),
+            ("kernel list", Access::Mutate, false),
+        ] {
+            let args = std::iter::once("chvm").chain(line.split(' '));
+            let command = Cli::try_parse_from(args).unwrap().command;
+            assert_eq!(required_access(&command), access, "{line}");
+            assert_eq!(only_displays(&command), displays, "{line}");
         }
     }
 }

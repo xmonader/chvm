@@ -10,6 +10,13 @@ pub enum VmState {
     Failed,
 }
 
+impl VmState {
+    /// It has run, or tried to, and no longer does.
+    pub fn has_ended(self) -> bool {
+        matches!(self, VmState::Stopped | VmState::Failed)
+    }
+}
+
 impl std::fmt::Display for VmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -33,8 +40,8 @@ pub enum RootfsType {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkMode {
-    Tap,
     #[default]
+    Tap,
     Mycelium,
     None,
 }
@@ -177,10 +184,14 @@ pub struct InitConfig {
     pub env: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// `user[:group]` the command runs as; root if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountConfig {
+    /// Host directory.
     pub source: String,
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
@@ -189,29 +200,60 @@ pub struct MountConfig {
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// Socket of the virtiofsd sharing `source`; valid for the current run.
+    #[serde(skip)]
+    pub socket: Option<String>,
+}
+
+impl MountConfig {
+    /// The guest mounts at `target`, so it must be absolute. NUL separates
+    /// mounts on their way there.
+    pub fn validate_target(&self) -> Result<(), String> {
+        if !self.target.starts_with('/') || self.target.contains('\0') {
+            return Err(format!(
+                "invalid volume target {:?}: must be an absolute path",
+                self.target
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl std::str::FromStr for MountConfig {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Parse format: "/host/path:/guest/path" or "/host/path:/guest/path:ro"
+        // Parse format: "/host/path:/guest/path", optionally with ":ro" or ":rw"
         let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() < 2 {
-            return Err(format!(
-                "invalid volume format: {s}, expected SOURCE:TARGET[:ro]"
-            ));
-        }
+        let (source, target, option) = match parts[..] {
+            [source, target] if !source.is_empty() => (source, target, "rw"),
+            [source, target, option] if !source.is_empty() => (source, target, option),
+            _ => {
+                return Err(format!(
+                    "invalid volume format: {s}, expected SOURCE:TARGET[:ro|:rw]"
+                ))
+            }
+        };
+        let read_only = match option {
+            "ro" => true,
+            "rw" => false,
+            _ => {
+                return Err(format!(
+                    "invalid volume option {option:?} in {s}: expected ro or rw"
+                ))
+            }
+        };
 
-        let read_only = parts.len() > 2 && parts[2] == "ro";
-
-        Ok(MountConfig {
-            source: parts[0].to_string(),
-            target: parts[1].to_string(),
+        let mount = MountConfig {
+            source: source.to_string(),
+            target: target.to_string(),
             mount_type: None,
             read_only,
             tag: None,
-        })
+            socket: None,
+        };
+        mount.validate_target()?;
+        Ok(mount)
     }
 }
 
@@ -236,7 +278,7 @@ pub struct VmConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     // PortForward parsing tests
@@ -327,6 +369,22 @@ mod tests {
         assert!(result.unwrap_err().contains("SOURCE:TARGET"));
     }
 
+    #[test]
+    fn mount_config_rejects_bad_options_and_targets() {
+        for bad in [
+            "/src:/dest:r0",
+            "/src:/dest:ro,z",
+            "/src:/dest:",
+            "/src:/dest:ro:x",
+            "/src:dest",
+            "/src:",
+            ":/dest",
+            "/src:/a\0b",
+        ] {
+            assert!(bad.parse::<MountConfig>().is_err(), "{bad:?}");
+        }
+    }
+
     // VmState display tests
 
     #[test]
@@ -366,7 +424,7 @@ mod tests {
     #[test]
     fn network_mode_default() {
         let mode = NetworkMode::default();
-        assert_eq!(mode, NetworkMode::Mycelium);
+        assert_eq!(mode, NetworkMode::Tap);
     }
 
     // VmConfig tests
@@ -405,6 +463,7 @@ mod tests {
                 cmd: vec!["/bin/sh".to_string()],
                 env: vec![],
                 working_dir: None,
+                user: None,
             },
             mounts: vec![],
             log_path: None,
@@ -452,6 +511,7 @@ mod tests {
                 cmd: vec!["/bin/sh".to_string()],
                 env: vec![],
                 working_dir: None,
+                user: None,
             },
             mounts: vec![],
             log_path: None,
@@ -499,6 +559,7 @@ mod tests {
                 cmd: vec!["/bin/sh".to_string()],
                 env: vec![],
                 working_dir: None,
+                user: None,
             },
             mounts: vec![],
             log_path: None,
@@ -566,7 +627,7 @@ mod tests {
 
     // RuntimeState schema versioning + transition ring tests
 
-    fn sample_runtime_state() -> RuntimeState {
+    pub fn sample_runtime_state() -> RuntimeState {
         RuntimeState {
             id: "vm1".to_string(),
             name: "vm1".to_string(),
@@ -604,6 +665,7 @@ mod tests {
                     cmd: vec!["/bin/sh".to_string()],
                     env: vec![],
                     working_dir: None,
+                    user: None,
                 },
                 mounts: vec![],
                 log_path: None,
@@ -616,6 +678,7 @@ mod tests {
             status_since: None,
             transitions: vec![],
             vmm_pid: 42,
+            start_in_progress: false,
             exit_code: None,
             network_state: None,
             storage_state: None,
@@ -814,6 +877,11 @@ pub struct RuntimeState {
     pub transitions: Vec<TransitionRecord>,
     #[serde(default)]
     pub vmm_pid: i32,
+    /// A start has begun to take resources and has not finished. If nobody
+    /// holds the VM's operation lock, it was interrupted. `vmm_pid` may already
+    /// be set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_in_progress: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

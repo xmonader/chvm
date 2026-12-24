@@ -1,229 +1,43 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::Utc;
+use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::kernel::KernelManager;
-use crate::utils::{atomic_write, FileLock};
 
 use crate::error::{ChvmError, Result};
 use crate::hypervisor;
+use crate::hypervisor::process::{find_vmms, is_vmm};
 use crate::network::mycelium::resolve_default_peers;
-use crate::network::{self, NetworkBackend, SetupConfig};
+use crate::network::{self, NetworkBackend, SetupConfig, SetupOptions};
 use crate::oci;
 use crate::paths::Paths;
 use crate::storage::{self, PrepareConfig, StorageBackend, StorageResult};
 use crate::vm::builder::{generate_vsock_cid, VmBuilder};
+use crate::vm::cleanup;
 use crate::vm::fsm;
 use crate::vm::state::*;
+pub use crate::vm::store::StateStore;
 
-/// StateStore manages VM state persistence on disk.
-pub struct StateStore {
-    state_dir: PathBuf,
-    states: HashMap<String, RuntimeState>,
-}
-
-impl StateStore {
-    pub fn new(state_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(state_dir)?;
-        let mut store = Self {
-            state_dir: state_dir.to_path_buf(),
-            states: HashMap::new(),
-        };
-        store.load_all()?;
-        Ok(store)
-    }
-
-    fn state_path(&self, vm_id: &str) -> PathBuf {
-        self.state_dir.join(vm_id).join("state.json")
-    }
-
-    fn vm_dir(&self, vm_id: &str) -> PathBuf {
-        self.state_dir.join(vm_id)
-    }
-
-    fn load_all(&mut self) -> Result<()> {
-        let entries = match std::fs::read_dir(&self.state_dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-
-        for entry in entries.flatten() {
-            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let vm_id = entry.file_name().to_string_lossy().to_string();
-            // Skip internal directories (e.g. the `.locks` dir) which are not VMs.
-            if vm_id.starts_with('.') {
-                continue;
-            }
-            if let Ok(state) = self.load_state(&vm_id) {
-                self.states.insert(vm_id, state);
-            }
-        }
-        Ok(())
-    }
-
-    /// Acquire an exclusive lock covering a whole lifecycle operation (start,
-    /// stop, remove) on a single VM. Lives outside the per-VM directory so it
-    /// survives `delete()` removing that directory.
-    pub fn op_lock(&self, vm_id: &str) -> Result<FileLock> {
-        let locks_dir = self.state_dir.join(".locks");
-        std::fs::create_dir_all(&locks_dir)?;
-        Ok(FileLock::exclusive(&locks_dir.join(vm_id))?)
-    }
-
-    /// Acquire the global creation lock, serializing the name/ID uniqueness
-    /// check with the subsequent save so concurrent creates can't collide.
-    pub fn global_lock(&self) -> Result<FileLock> {
-        std::fs::create_dir_all(&self.state_dir)?;
-        Ok(FileLock::exclusive(&self.state_dir.join(".global"))?)
-    }
-
-    fn load_state(&self, vm_id: &str) -> Result<RuntimeState> {
-        let state_path = self.state_path(vm_id);
-        let _lock = FileLock::shared(&state_path)?;
-        self.load_state_inner(vm_id)
-    }
-
-    /// Load state from disk without acquiring a lock.
-    /// Use when the caller already holds the lock.
-    fn load_state_inner(&self, vm_id: &str) -> Result<RuntimeState> {
-        let state_path = self.state_path(vm_id);
-        let data = std::fs::read_to_string(&state_path)?;
-        let mut state: RuntimeState = serde_json::from_str(&data)?;
-        // A pre-v2 file loads with schema_version 1; upgrade in memory here
-        // and let the next save persist the new version.
-        state.backfill_schema_version();
-        Ok(state)
-    }
-
-    pub fn save(&mut self, state: &RuntimeState) -> Result<()> {
-        let vm_dir = self.vm_dir(&state.id);
-        std::fs::create_dir_all(&vm_dir)?;
-
-        let state_path = self.state_path(&state.id);
-        let _lock = FileLock::exclusive(&state_path)?;
-
-        let data = serde_json::to_string_pretty(state)?;
-        atomic_write(&state_path, data.as_bytes())?;
-        // Keep the VM dir owned by the invoking user (under sudo/doas) so
-        // non-root inspection commands aren't locked out.
-        crate::paths::chown_tree_to_invoker(&vm_dir);
-        self.states.insert(state.id.clone(), state.clone());
-        Ok(())
-    }
-
-    pub fn reload(&mut self) -> Result<()> {
-        self.states.clear();
-        self.load_all()
-    }
-
-    pub fn get(&self, vm_id: &str) -> Result<&RuntimeState> {
-        self.states
-            .get(vm_id)
-            .ok_or_else(|| ChvmError::VmNotFound(vm_id.to_string()))
-    }
-
-    pub fn get_by_name(&self, name: &str) -> Result<&RuntimeState> {
-        self.states
-            .values()
-            .find(|s| s.name == name)
-            .ok_or_else(|| ChvmError::VmNotFound(name.to_string()))
-    }
-
-    /// Match a VM by unique ID prefix.
-    fn get_by_id_prefix(&self, prefix: &str) -> Result<&RuntimeState> {
-        let matches: Vec<&RuntimeState> = self
-            .states
-            .iter()
-            .filter(|(id, _)| id.starts_with(prefix))
-            .map(|(_, state)| state)
-            .collect();
-
-        match matches.len() {
-            0 => Err(ChvmError::VmNotFound(prefix.to_string())),
-            1 => Ok(matches[0]),
-            _ => {
-                let mut ids: Vec<&str> = matches.iter().map(|s| s.id.as_str()).collect();
-                ids.sort_unstable();
-                Err(ChvmError::VmAmbiguous(prefix.to_string(), ids.join(", ")))
-            }
-        }
-    }
-
-    /// Resolve a VM by ID or name, returning the state.
-    ///
-    /// Resolution order: exact ID → exact name → unique ID prefix.
-    pub fn resolve(&self, id_or_name: &str) -> Result<&RuntimeState> {
-        // 1. Exact ID match
-        if let Ok(state) = self.get(id_or_name) {
-            return Ok(state);
-        }
-        // 2. Exact name match
-        if let Ok(state) = self.get_by_name(id_or_name) {
-            return Ok(state);
-        }
-        // 3. ID prefix match
-        self.get_by_id_prefix(id_or_name)
-    }
-
-    /// Resolve a VM by ID or name, returning a mutable clone.
-    /// This also reloads the state from disk to get the latest version.
-    pub fn resolve_clone(&mut self, id_or_name: &str) -> Result<RuntimeState> {
-        let vm_id = self.resolve(id_or_name)?.id.clone();
-        let state = self.load_state(&vm_id)?;
-        self.states.insert(vm_id.clone(), state);
-        self.states
-            .get(&vm_id)
-            .cloned()
-            .ok_or_else(|| ChvmError::VmNotFound(id_or_name.to_string()))
-    }
-
-    pub fn list(&self) -> Vec<&RuntimeState> {
-        self.states.values().collect()
-    }
-
-    pub fn delete(&mut self, vm_id: &str) -> Result<()> {
-        // Hold the state-file lock so a concurrent save() can't recreate the
-        // directory we are removing.
-        let _lock = FileLock::exclusive(&self.state_path(vm_id))?;
-        let vm_dir = self.vm_dir(vm_id);
-        if vm_dir.exists() {
-            std::fs::remove_dir_all(&vm_dir)?;
-        }
-        self.states.remove(vm_id);
-        Ok(())
-    }
-
-    pub fn exists_by_name(&self, name: &str) -> bool {
-        self.states.values().any(|s| s.name == name)
-    }
-
-    /// Update a VM's status, validating the change against the FSM edge table
-    /// and recording it in the transition ring. Rejected edges leave the
-    /// persisted state untouched.
-    pub fn update_status(&mut self, vm_id: &str, status: VmState) -> Result<()> {
-        let state_path = self.state_path(vm_id);
-        let _lock = FileLock::exclusive(&state_path)?;
-
-        let mut state = self.load_state_inner(vm_id)?;
-        if !fsm::transition_allowed(state.status, status) {
-            return Err(ChvmError::Other(format!(
-                "invalid VM state transition: {} -> {}",
-                state.status, status
-            )));
-        }
-        state.record_transition(status, "update_status");
-        let data = serde_json::to_string_pretty(&state)?;
-        atomic_write(&state_path, data.as_bytes())?;
-        self.states.insert(vm_id.to_string(), state);
-        Ok(())
-    }
-}
+/// How long the hypervisor may take to have the VM running.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Stopping and removing wait for a start that is still in progress.
+const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long `stop` lets the guest shut down by default. The guest itself gives
+/// its workload 10 seconds and everything else another 4.
+pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the guest may take to acknowledge a shutdown request.
+const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the VMM may take to exit after it has agreed to, or on SIGTERM.
+const VMM_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const TERM_TIMEOUT: Duration = Duration::from_secs(3);
+/// As long as any address given to a VM.
+const LONGEST_ADDRESS: &str = "192.168.200.254/24";
+/// How long a killed process may take to disappear.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Options for creating a VM.
 pub struct CreateOptions {
@@ -239,6 +53,8 @@ pub struct CreateOptions {
     pub port_forwards: Vec<PortForward>,
     pub env: Vec<String>,
     pub cmd: Vec<String>,
+    /// `user[:group]` to run the command as instead of the image's user.
+    pub user: Option<String>,
     pub mounts: Vec<MountConfig>,
     pub kernel_path: Option<String>,
     pub detach: bool,
@@ -259,10 +75,17 @@ pub struct VmManager {
     pub paths: Paths,
     pub state_store: StateStore,
     pub image_cache: oci::ImageCache,
+    /// Whether this process may repair state. Without root it can neither tear
+    /// anything down nor tell the truth to others, so it only displays.
+    can_mutate: bool,
 }
 
 impl VmManager {
     pub fn new(config: Config, paths: Paths) -> Result<Self> {
+        Self::with_access(config, paths, crate::permissions::is_root())
+    }
+
+    fn with_access(config: Config, paths: Paths, can_mutate: bool) -> Result<Self> {
         let state_store = StateStore::new(&paths.vms)?;
         let image_cache = oci::ImageCache::new(&paths.images)?;
 
@@ -271,6 +94,7 @@ impl VmManager {
             paths,
             state_store,
             image_cache,
+            can_mutate,
         };
         // Every CLI invocation constructs a manager before dispatching, so
         // this is the chokepoint where a stale on-disk state self-heals:
@@ -340,53 +164,87 @@ impl VmManager {
     /// user had requested a stop) or Failed (unexpected exit), with its
     /// network/storage/socket artifacts cleaned up first. Idempotent and
     /// cheap when nothing is wrong. Returns the number of VMs repaired.
+    ///
+    /// The loaded states only nominate candidates: they may be long outdated.
     async fn sweep_dead_vms(&mut self) -> Result<usize> {
+        let candidates: Vec<String> = self
+            .state_store
+            .list()
+            .into_iter()
+            .filter(|state| needs_reaping(state) || (self.can_mutate && state.start_in_progress))
+            .map(|state| state.id.clone())
+            .collect();
+
         let mut repaired = 0;
-        let ids: Vec<String> = self.state_store.states.keys().cloned().collect();
-        for id in ids {
-            let Some(state) = self.state_store.states.get(&id).cloned() else {
+        for id in candidates {
+            if !self.can_mutate {
+                if let Some(state) = self.state_store.get_mut(&id) {
+                    project_exit(state);
+                }
                 continue;
-            };
-            // A VM is alive only if its PID still maps to a cloud-hypervisor
-            // whose cmdline carries this VM's unique api-socket path; a bare
-            // "cloud-hypervisor" match would false-positive on PID reuse.
-            let alive = state.vmm_pid > 0
-                && state
-                    .vm_config
-                    .api_socket_path()
-                    .map(|sock| process_is_vm(state.vmm_pid, &sock))
-                    .unwrap_or(false);
-            if state.status == VmState::Running && !alive {
-                info!(vm_id = %id, "Detected dead VM process, cleaning up resources");
-
-                if state.vm_config.network.mode != NetworkMode::None {
-                    if let Err(e) = self.teardown_network(&state).await {
-                        warn!(vm_id = %id, error = %e, "Failed to teardown network for dead VM");
-                    }
-                }
-
-                self.cleanup_storage(&state);
-                self.cleanup_runtime_artifacts(&self.paths.vm_dir(&id));
-
-                let mut updated = state;
-                if updated.stop_requested {
-                    self.transition(&mut updated, VmState::Stopped, "stopped by request");
-                } else {
-                    let reason =
-                        format!("vmm process exited unexpectedly (pid {})", updated.vmm_pid);
-                    self.transition(&mut updated, VmState::Failed, &reason);
-                }
-                updated.stopped_at = Some(Utc::now());
-                if let Some(ref mut ns) = updated.network_state {
-                    ns.mycelium_health = None;
-                }
-                if let Err(e) = self.state_store.save(&updated) {
-                    warn!(vm_id = %id, error = %e, "Failed to persist repaired status");
-                }
-                repaired += 1;
+            }
+            match self.reap(&id).await {
+                Ok(true) => repaired += 1,
+                Ok(false) => {}
+                Err(e) => warn!(vm_id = %id, error = %e, "Failed to repair dead VM"),
             }
         }
         Ok(repaired)
+    }
+
+    /// Repair one VM whose VMM looked dead, deciding on what is on disk now.
+    /// Does nothing if a lifecycle operation is in progress on it.
+    async fn reap(&mut self, vm_id: &str) -> Result<bool> {
+        let Some(_op) = network::gc::try_vm_op_lock(&self.paths.vms, vm_id)? else {
+            debug!(vm_id = %vm_id, "VM is busy, leaving it to the operation in progress");
+            return Ok(false);
+        };
+        let Some(mut state) = self.state_store.reload_vm(vm_id)? else {
+            return Ok(false);
+        };
+        if state.start_in_progress {
+            // We have the lock, so whoever was starting it is gone.
+            info!(vm_id = %vm_id, "Cleaning up after an interrupted start");
+            let vm_dir = self.paths.vm_dir(vm_id);
+            let interrupted = ChvmError::Other("interrupted".into());
+            self.fail_start(&mut state, &vm_dir, &interrupted).await;
+            return Ok(true);
+        }
+        if !needs_reaping(&state) {
+            return Ok(false);
+        }
+
+        info!(vm_id = %vm_id, "Detected dead VM process, cleaning up resources");
+        self.record_exit(&mut state).await?;
+        Ok(true)
+    }
+
+    /// Clean up after a VM whose VMM is gone and persist how it ended. The
+    /// caller holds the op lock and has just loaded `state`.
+    async fn record_exit(&mut self, state: &mut RuntimeState) -> Result<()> {
+        if let Err(e) = self.teardown_network(state, true).await {
+            warn!(vm_id = %state.id, error = %e, "Failed to teardown network for dead VM");
+        }
+        self.cleanup_storage(state);
+        self.cleanup_runtime_artifacts(&self.paths.vm_dir(&state.id));
+        project_exit(state);
+        self.state_store.save(state)
+    }
+
+    /// Bring one VM up to date, reaping it if its VMM is gone. `None` means it
+    /// has been removed. Other VMs are not touched.
+    pub async fn refresh_vm(&mut self, vm_id: &str) -> Result<Option<RuntimeState>> {
+        let Some(mut state) = self.state_store.reload_vm(vm_id)? else {
+            return Ok(None);
+        };
+        if needs_reaping(&state) {
+            if !self.can_mutate {
+                project_exit(&mut state);
+            } else if self.reap(vm_id).await? {
+                return self.state_store.reload_vm(vm_id);
+            }
+        }
+        Ok(Some(state))
     }
 
     /// Startup reconciliation: liveness sweep plus artifact cleanup, so any
@@ -411,24 +269,25 @@ impl VmManager {
                 Ok(cached)
             }
             Err(registry_err) => {
-                // Registry pull failed — try local container runtimes (docker, podman)
-                if let Some(runtime) = oci::docker_import::find_local_runtime(image_ref) {
-                    info!(
-                        image = image_ref,
-                        runtime = runtime,
-                        "Registry pull failed, importing from local {runtime}"
-                    );
-                    let result = oci::docker_import::import_from_local(
-                        runtime,
-                        image_ref,
-                        &self.paths.images,
-                    )
-                    .map_err(|e| ChvmError::OciError(format!("{runtime} import failed: {e}")))?;
-                    let cached = self.image_cache.add(&result)?;
-                    Ok(cached)
-                } else {
-                    Err(ChvmError::OciError(registry_err.to_string()))
-                }
+                // Images built locally are not in any registry.
+                let runtime = Some(&registry_err)
+                    .filter(|e| is_not_available(e))
+                    .and_then(|_| oci::docker_import::find_local_runtime(image_ref));
+                let Some(runtime) = runtime else {
+                    return Err(ChvmError::OciError(format!("{registry_err:#}")));
+                };
+                info!(
+                    image = image_ref,
+                    runtime = runtime,
+                    "Not available from the registry, importing from local {runtime}"
+                );
+                let result = oci::docker_import::import_from_local(
+                    runtime,
+                    image_ref,
+                    &self.paths.images,
+                )
+                .map_err(|e| ChvmError::OciError(format!("{runtime} import failed: {e:#}")))?;
+                self.image_cache.add(&result)
             }
         }
     }
@@ -441,21 +300,20 @@ impl VmManager {
             ));
         }
 
-        let vm_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        network::validate_port_forwards(&opts.port_forwards)?;
+
+        let vm_id = self.unused_vm_id();
         let name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
+        validate_name(&name)?;
 
         // Early best-effort check for a friendlier error before the (slow) pull.
-        if self.state_store.exists_by_name(&name) {
-            return Err(ChvmError::VmAlreadyExists(name));
-        }
+        self.state_store.ensure_distinct(&vm_id, &name)?;
 
         let credentials = opts.credentials.as_ref().cloned().unwrap_or_default();
         let (rootfs_path, image_ref, image_digest, image_config) =
             self.resolve_image_or_rootfs(&opts, &credentials).await?;
 
         let vm_dir = self.paths.vm_dir(&vm_id);
-        std::fs::create_dir_all(&vm_dir)?;
-
         let vm_config =
             self.build_vm_config(&vm_id, &name, &opts, rootfs_path, image_config, &vm_dir)?;
 
@@ -463,13 +321,16 @@ impl VmManager {
         // two concurrent `create --name X` can't both succeed.
         let _global = self.state_store.global_lock()?;
         self.state_store.reload()?;
-        if self.state_store.exists_by_name(&name) {
-            let _ = std::fs::remove_dir_all(&vm_dir);
-            return Err(ChvmError::VmAlreadyExists(name));
-        }
-        if self.state_store.get(&vm_id).is_ok() {
-            let _ = std::fs::remove_dir_all(&vm_dir);
-            return Err(ChvmError::VmAlreadyExists(vm_id));
+        self.state_store.ensure_all_readable()?;
+        self.state_store.ensure_distinct(&vm_id, &name)?;
+
+        if let Some(digest) = &image_digest {
+            self.image_cache = oci::ImageCache::new(&self.paths.images)?;
+            if self.image_cache.get(digest).is_err() {
+                return Err(ChvmError::ImageNotFound(format!(
+                    "{image_ref} (it was removed while the VM was being created)"
+                )));
+            }
         }
 
         let state = RuntimeState {
@@ -485,6 +346,7 @@ impl VmManager {
             transitions: Vec::new(),
             vmm_pid: 0,
             exit_code: None,
+            start_in_progress: false,
             network_state: None,
             storage_state: None,
             network_ownership: None,
@@ -493,9 +355,18 @@ impl VmManager {
             stopped_at: None,
         };
 
-        self.state_store.save(&state)?;
+        self.state_store.create(&state)?;
         info!(vm_id = %state.id, "VM created");
         Ok(state)
+    }
+
+    /// An ID that `ensure_distinct` accepts, unless names leave hardly any.
+    fn unused_vm_id(&self) -> String {
+        let random = || uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        (0..100)
+            .map(|_| random())
+            .find(|id| !self.state_store.is_id_taken(id))
+            .unwrap_or_else(random)
     }
 
     /// Start a created VM.
@@ -507,21 +378,44 @@ impl VmManager {
         let mut state = self.state_store.resolve_clone(&vm_id)?;
 
         if state.status == VmState::Running {
-            return Err(ChvmError::VmAlreadyRunning);
+            if vmm_alive(&state) {
+                return Err(ChvmError::VmAlreadyRunning);
+            }
+            self.record_exit(&mut state).await?;
         }
 
         info!(vm_id = %state.id, "Starting VM");
 
+        let vm_dir = self.paths.vm_dir(&state.id);
+        if let Err(e) = self.launch(&mut state, &vm_dir).await {
+            self.fail_start(&mut state, &vm_dir, &e).await;
+            return Err(e);
+        }
+
+        info!(vm_id = %state.id, pid = state.vmm_pid, "VM started");
+        Ok(())
+    }
+
+    /// Prepare storage and network, launch the hypervisor and persist the VM as
+    /// running. On error the caller releases whatever `state` says was taken.
+    async fn launch(&mut self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
+        check_volumes(&state.vm_config.mounts)?;
+        self.release_leftovers(state).await?;
+        let ch_bin =
+            hypervisor::process::resolve_ch_binary(self.config.cloud_hypervisor_bin.as_deref())?;
+
+        // From here on resources exist that only this process knows of. If it
+        // dies, the marker tells the next one to look for them.
+        state.start_in_progress = true;
+        self.state_store.save(state)?;
+
         // Rebuild the runtime kernel cmdline from the pristine base so repeated
         // start/stop cycles don't accumulate stale/duplicate chvm.* parameters.
         strip_runtime_cmdline_params(&mut state.vm_config.kernel.cmdline);
-
-        let vm_dir = self.paths.vm_dir(&state.id);
-        std::fs::create_dir_all(&vm_dir)?;
-        self.cleanup_runtime_artifacts(&vm_dir);
+        end_on_panic(&mut state.vm_config.kernel.cmdline);
 
         // Prepare storage
-        let storage_result = self.prepare_storage(&state, &vm_dir).await?;
+        let storage_result = self.prepare_storage(state, vm_dir).await?;
         state.storage_state = Some(StorageState {
             virtiofs_socket: storage_result.socket_path.clone(),
             virtiofs_pid: storage_result.virtiofs_pid,
@@ -540,72 +434,122 @@ impl VmManager {
             state.vm_config.rootfs.block_format = None;
         }
 
-        // Setup network. A VM the user asked to be networked must not silently
-        // boot without it — fail the start and tear down partial resources.
-        if state.vm_config.network.mode != NetworkMode::None {
-            if let Err(e) = self.setup_network(&mut state, &vm_dir).await {
-                let _ = self.teardown_network(&state).await;
-                self.cleanup_failed_start(&state, &vm_dir).await;
-                return Err(e);
-            }
-        }
+        // A VM the user asked to be networked must not silently boot without.
+        self.setup_network(state, vm_dir).await?;
 
-        // Prepare virtiofs for volume mounts
-        if let Err(e) = self.prepare_volume_mounts(&mut state, &vm_dir).await {
-            self.cleanup_failed_start(&state, &vm_dir).await;
+        self.prepare_volumes(state, vm_dir).await?;
+        hypervisor::cmdline::check_length(&state.vm_config.kernel.cmdline)?;
+
+        self.boot(state, vm_dir, &ch_bin).await
+    }
+
+    /// Launch the hypervisor for a fully prepared VM and see it running.
+    async fn boot(&mut self, state: &mut RuntimeState, vm_dir: &Path, ch_bin: &str) -> Result<()> {
+        let mut vmm = hypervisor::process::spawn(&state.vm_config, vm_dir, ch_bin)?;
+        state.vmm_pid = vmm.pid();
+        if let Err(e) = self.state_store.save(state) {
+            vmm.kill().await;
             return Err(e);
         }
+        vmm.wait_until_running(START_TIMEOUT).await?;
 
-        // Launch Cloud Hypervisor process
-        let pid = match hypervisor::process::launch(&state.vm_config, &vm_dir).await {
-            Ok(pid) => pid,
-            Err(e) => {
-                self.cleanup_failed_start(&state, &vm_dir).await;
-                if state.status != VmState::Failed {
-                    // Created/Stopped -> Failed; a VM already marked Failed
-                    // stays Failed (no self-transition edge exists).
-                    self.transition(&mut state, VmState::Failed, "vmm launch failed");
-                }
-                state.stopped_at = Some(Utc::now());
-                state.vmm_pid = 0;
-                state.network_state = None;
-                state.vm_config.network.tap_device = None;
-                state.vm_config.network.ip_address = None;
-                state.vm_config.network.gateway = None;
-                self.state_store.save(&state)?;
-                return Err(e);
-            }
-        };
-
+        state.start_in_progress = false;
         // A completed start cancels any stop request recorded by an earlier
         // stop that never finished (e.g. chvm crashed mid-stop).
         state.stop_requested = false;
-        self.transition(&mut state, VmState::Running, "started");
+        state.exit_code = None;
+        self.transition(state, VmState::Running, "started");
         state.started_at = Some(Utc::now());
-        state.vmm_pid = pid;
+        self.state_store.save(state)
+    }
 
-        self.state_store.save(&state)?;
-        info!(vm_id = %state.id, pid = pid, "VM started");
-
+    /// Get rid of everything an earlier run may have left, whatever the
+    /// recorded status: a VMM nobody knows of, mounts, virtiofsd processes,
+    /// sockets and network. Fails if something could not be removed that would
+    /// harm the next run.
+    async fn release_leftovers(&mut self, state: &mut RuntimeState) -> Result<()> {
+        self.kill_stray_vmm(state).await?;
+        self.cleanup_storage(state);
+        self.cleanup_runtime_artifacts(&self.paths.vm_dir(&state.id));
+        self.teardown_network(state, false).await?;
+        state.start_in_progress = false;
+        state.vmm_pid = 0;
         Ok(())
     }
 
-    /// Stop a running VM.
-    pub async fn stop(&mut self, id_or_name: &str) -> Result<()> {
+    /// Kill a VMM that is running for a VM that should have none. The caller
+    /// holds the op lock, so it cannot be one that is just being started.
+    async fn kill_stray_vmm(&self, state: &RuntimeState) -> Result<()> {
+        let Some(socket) = state.vm_config.api_socket_path() else {
+            return Ok(());
+        };
+        for pid in find_vmms(&socket) {
+            warn!(vm_id = %state.id, pid = %pid, "Killing a leftover cloud-hypervisor of this VM");
+            signal_vmm(pid.as_raw(), &socket, Signal::SIGKILL);
+            if !wait_until_gone(pid.as_raw(), &socket, KILL_TIMEOUT).await {
+                return Err(ChvmError::ProcessError(format!(
+                    "cloud-hypervisor of VM {} is still running and cannot be killed (pid {pid})",
+                    state.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Undo a start that failed at any point and persist the outcome.
+    async fn fail_start(&mut self, state: &mut RuntimeState, vm_dir: &Path, error: &ChvmError) {
+        if let Err(e) = self.kill_stray_vmm(state).await {
+            // It still uses everything. The marker makes the next chvm retry.
+            warn!(vm_id = %state.id, error = %e, "Cannot clean up after start failure");
+            state.start_in_progress = true;
+        } else {
+            self.release_failed_start(state, vm_dir).await;
+        }
+
+        // A VM already marked Failed stays so (there is no self-transition).
+        if state.status != VmState::Failed {
+            let error = error.to_string();
+            let reason = format!("start failed: {}", error.lines().next().unwrap_or_default());
+            self.transition(state, VmState::Failed, &reason);
+        }
+        state.stopped_at = Some(Utc::now());
+        if let Err(e) = self.state_store.save(state) {
+            warn!(vm_id = %state.id, error = %e, "Failed to persist the failed start");
+        }
+    }
+
+    async fn release_failed_start(&mut self, state: &mut RuntimeState, vm_dir: &Path) {
+        // Network setup rolls back what it has not recorded.
+        state.start_in_progress = false;
+        if let Err(e) = self.teardown_network(state, false).await {
+            warn!(vm_id = %state.id, error = %e, "Failed to teardown network after start failure");
+        }
+        self.cleanup_storage(state);
+        self.cleanup_runtime_artifacts(vm_dir);
+
+        state.vmm_pid = 0;
+    }
+
+    /// Stop a running VM. The guest gets `timeout` to end its workload and
+    /// power off before it is forced to; with zero it is not even asked.
+    pub async fn stop(&mut self, id_or_name: &str, timeout: Duration) -> Result<()> {
         let vm_id = self.state_store.resolve(id_or_name)?.id.clone();
-        let _op = self.state_store.op_lock(&vm_id)?;
+        let _op = self.state_store.op_lock_within(&vm_id, STOP_LOCK_TIMEOUT)?;
         let mut state = self.state_store.resolve_clone(&vm_id)?;
 
+        if needs_reaping(&state) {
+            self.record_exit(&mut state).await?;
+        }
         if state.status != VmState::Running {
             return Err(ChvmError::VmNotRunning);
         }
 
-        self.stop_running(&mut state).await
+        self.stop_running(&mut state, timeout).await
     }
 
     /// Stop the hypervisor and tear down resources for an already-resolved,
     /// Running VM. Assumes the caller holds the per-VM op lock.
-    async fn stop_running(&mut self, state: &mut RuntimeState) -> Result<()> {
+    async fn stop_running(&mut self, state: &mut RuntimeState, timeout: Duration) -> Result<()> {
         info!(vm_id = %state.id, "Stopping VM");
 
         // Record the user's intent before touching the process: if this chvm
@@ -613,97 +557,54 @@ impl VmManager {
         // sees a dead pid with stop_requested set and lands the VM in
         // Stopped instead of Failed.
         state.stop_requested = true;
-
-        // Try graceful shutdown via API
-        let api_socket = state
-            .vm_config
-            .api_socket_path()
-            .ok_or_else(|| ChvmError::ProcessError("running VM has no API socket path".into()))?;
-
-        if !process_is_vm(state.vmm_pid, &api_socket) {
-            debug!(vm_id = %state.id, "VM process already exited");
-        } else if let Err(e) = hypervisor::api::vmm_shutdown(&api_socket).await {
-            warn!(error = %e, "VMM shutdown request failed, killing VM");
-            kill_vm_process(state.vmm_pid, &api_socket);
-        } else {
-            // vmm.shutdown powers off the guest and exits the process; give it a
-            // short window to do so, then SIGKILL as a backstop.
-            wait_for_exit(
-                state.vmm_pid,
-                &api_socket,
-                std::time::Duration::from_secs(10),
-            )
-            .await;
-        }
-
-        // Confirm the process is actually gone. A SIGKILL is asynchronous — the
-        // kernel needs a moment to tear the process down and have it reaped — so
-        // poll briefly before declaring it stuck, otherwise we'd race the kill
-        // and wrongly mark a cleanly-killed VM as Failed.
-        let died = wait_until_gone(
-            state.vmm_pid,
-            &api_socket,
-            std::time::Duration::from_secs(5),
-        )
-        .await;
-
-        // Cleanup network
-        if state.vm_config.network.mode != NetworkMode::None {
-            if let Err(e) = self.teardown_network(state).await {
-                warn!(error = %e, "Failed to teardown network");
-            }
-        }
-
-        // Remove stale runtime sockets so a subsequent start doesn't get EADDRINUSE
-        let vm_dir = self.paths.vm_dir(&state.id);
-        self.cleanup_runtime_artifacts(&vm_dir);
-
-        // Cleanup storage (virtiofsd processes, overlays)
-        self.cleanup_storage(state);
-
-        if died {
-            self.transition(state, VmState::Stopped, "stopped by request");
-        } else {
-            self.transition(state, VmState::Failed, "vmm did not exit after SIGKILL");
-        }
-        state.stopped_at = Some(Utc::now());
         self.state_store.save(state)?;
 
-        if died {
-            info!(vm_id = %state.id, "VM stopped");
-            Ok(())
-        } else {
-            Err(ChvmError::ProcessError(format!(
-                "VM {} did not exit after SIGKILL",
-                state.id
-            )))
+        if !terminate_vmm(state, timeout).await? {
+            // It still uses the network and storage. The next start or removal
+            // of the VM tries again.
+            self.transition(state, VmState::Failed, "vmm did not exit after SIGKILL");
+            state.stopped_at = Some(Utc::now());
+            self.state_store.save(state)?;
+            return Err(ChvmError::ProcessError(format!(
+                "VM {} did not exit after SIGKILL (pid {})",
+                state.id, state.vmm_pid
+            )));
         }
+
+        self.record_exit(state).await?;
+        info!(vm_id = %state.id, "VM stopped");
+        Ok(())
     }
 
     /// Remove a VM.
     pub async fn remove(&mut self, id_or_name: &str, force: bool) -> Result<()> {
         let vm_id = self.state_store.resolve(id_or_name)?.id.clone();
-        let _op = self.state_store.op_lock(&vm_id)?;
+        let _op = self.state_store.op_lock_within(&vm_id, STOP_LOCK_TIMEOUT)?;
         let mut state = self.state_store.resolve_clone(&vm_id)?;
 
         if state.status == VmState::Running {
-            if !force {
+            if !vmm_alive(&state) {
+                self.record_exit(&mut state).await?;
+            } else if force {
+                self.stop_running(&mut state, Duration::ZERO).await?;
+            } else {
                 return Err(ChvmError::Other(
                     "VM is running, use --force to remove".into(),
                 ));
             }
-            self.stop_running(&mut state).await?;
         }
 
-        // Always teardown network (idempotent — safe even if already torn down by stop())
-        if state.vm_config.network.mode != NetworkMode::None {
-            if let Err(e) = self.teardown_network(&state).await {
-                warn!(error = %e, "Failed to teardown network during remove");
-            }
+        // The state is the only record of what is still to be removed, so it
+        // must outlive a failure.
+        if let Err(e) = self.release_leftovers(&mut state).await {
+            self.state_store.save(&state)?;
+            return Err(ChvmError::Other(format!(
+                "VM {} was not removed: {e}",
+                state.id
+            )));
         }
 
         info!(vm_id = %state.id, "Removing VM");
-        self.cleanup_storage(&state);
         self.state_store.delete(&state.id)?;
         info!(vm_id = %state.id, "VM removed");
         Ok(())
@@ -716,30 +617,17 @@ impl VmManager {
 
     /// Get a specific VM by ID or name.
     pub fn get(&mut self, id_or_name: &str) -> Result<RuntimeState> {
-        self.state_store.resolve_clone(id_or_name)
+        let mut state = self.state_store.resolve_clone(id_or_name)?;
+        if !self.can_mutate && needs_reaping(&state) {
+            project_exit(&mut state);
+        }
+        Ok(state)
     }
 
     /// Transition history (oldest first, capped at 32 entries) recorded for
     /// a VM, for display by the CLI.
     pub fn vm_events(&self, id_or_name: &str) -> Result<Vec<TransitionRecord>> {
         Ok(self.state_store.resolve(id_or_name)?.transitions.clone())
-    }
-
-    /// Read VM logs.
-    pub fn logs(&self, id_or_name: &str) -> Result<String> {
-        let state = self.state_store.resolve(id_or_name)?;
-        let default_log = self.paths.vm_dir(&state.id).join("console.log");
-        let default_log_str = default_log.to_string_lossy();
-        let log_path = state
-            .vm_config
-            .log_path
-            .as_deref()
-            .unwrap_or(&default_log_str);
-        match std::fs::read_to_string(log_path) {
-            Ok(data) => Ok(data),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e.into()),
-        }
     }
 
     /// Execute a command in a running VM via vsock.
@@ -788,7 +676,7 @@ impl VmManager {
 
         let counters = match crate::hypervisor::api::vm_counters(&socket_path).await {
             Ok(counters) => counters,
-            Err(_) if !process_is_vm(state.vmm_pid, &socket_path) => {
+            Err(_) if !is_vmm(state.vmm_pid, &socket_path) => {
                 self.refresh_status().await?;
                 return Err(ChvmError::VmNotRunning);
             }
@@ -810,7 +698,7 @@ impl VmManager {
     /// Uses a single-attempt probe (no retry loop) for fast results.
     /// Returns the health status and updates persisted state.
     pub async fn check_mycelium_health(&mut self, id_or_name: &str) -> Result<MyceliumHealth> {
-        let mut state = self.state_store.resolve_clone(id_or_name)?;
+        let state = self.state_store.resolve_clone(id_or_name)?;
 
         if state.status != VmState::Running {
             return Ok(MyceliumHealth::Unknown);
@@ -830,7 +718,7 @@ impl VmManager {
         };
 
         // Single-attempt probe with timeout
-        let health_timeout = std::time::Duration::from_secs(5);
+        let health_timeout = Duration::from_secs(5);
 
         let probed_ip = self
             .probe_mycelium_ip_with_timeout(&vsock_path, health_timeout)
@@ -847,33 +735,50 @@ impl VmManager {
             .unwrap_or(MyceliumHealth::Unknown)
         };
 
-        // Update persisted state
-        let Some(ref mut ns) = state.network_state else {
-            return Ok(health);
-        };
-
-        if let Some(ref ip) = probed_ip {
-            if ns.mycelium_ip.as_deref() != Some(ip) {
-                info!(vm_id = %state.id, mycelium_ip = %ip, "Mycelium IP updated");
-                ns.mycelium_ip = Some(ip.clone());
+        if self.can_mutate {
+            if let Err(e) = self.record_mycelium_health(&state, probed_ip, health) {
+                warn!(vm_id = %state.id, error = %e, "Failed to persist mycelium health update");
             }
-        }
-        ns.mycelium_health = Some(health);
-
-        if let Err(e) = self.state_store.save(&state) {
-            warn!(vm_id = %state.id, error = %e, "Failed to persist mycelium health update");
         }
 
         Ok(health)
     }
 
-    /// Prune stopped VMs.
+    /// Persist a probe result. The probe took seconds, in which the VM may have
+    /// been stopped, restarted or removed: only the mycelium fields of the run
+    /// that was probed are updated.
+    fn record_mycelium_health(
+        &mut self,
+        probed: &RuntimeState,
+        ip: Option<String>,
+        health: MyceliumHealth,
+    ) -> Result<()> {
+        let _op = self.state_store.op_lock(&probed.id)?;
+        let Some(mut state) = self.state_store.reload_vm(&probed.id)? else {
+            return Ok(());
+        };
+        if state.status != VmState::Running || state.vmm_pid != probed.vmm_pid {
+            debug!(vm_id = %state.id, "VM changed during the health probe, discarding the result");
+            return Ok(());
+        }
+        let Some(ref mut ns) = state.network_state else {
+            return Ok(());
+        };
+        if ip.is_some() && ns.mycelium_ip != ip {
+            info!(vm_id = %probed.id, mycelium_ip = ?ip, "Mycelium IP updated");
+            ns.mycelium_ip = ip;
+        }
+        ns.mycelium_health = Some(health);
+        self.state_store.save(&state)
+    }
+
+    /// Remove all VMs that have ended, whether cleanly or not.
     pub async fn prune(&mut self) -> Result<Vec<String>> {
         let stopped: Vec<String> = self
             .state_store
             .list()
             .iter()
-            .filter(|s| s.status == VmState::Stopped)
+            .filter(|s| s.status.has_ended())
             .map(|s| s.id.clone())
             .collect();
 
@@ -889,6 +794,11 @@ impl VmManager {
     }
 
     pub fn remove_image(&mut self, image: &str) -> Result<oci::RemovedImage> {
+        // No VM may be created from the image between the check and the removal.
+        let _global = self.state_store.global_lock()?;
+        self.state_store.reload()?;
+        self.state_store.ensure_all_readable()?;
+        self.image_cache = oci::ImageCache::new(&self.paths.images)?;
         let cached = self.image_cache.get(image)?;
         let dependents: Vec<String> = self
             .state_store
@@ -964,8 +874,22 @@ impl VmManager {
         let net_mode = opts
             .network_mode
             .unwrap_or_else(|| self.config.default_network_mode.parse().unwrap_or_default());
+        if net_mode != NetworkMode::Mycelium && !opts.mycelium_peers.is_empty() {
+            return Err(ChvmError::ConfigError(format!(
+                "--mycelium-peers needs --network mycelium, but the network mode is {net_mode}"
+            )));
+        }
+        if opts.vcpu == Some(0) || opts.memory_mb == Some(0) {
+            return Err(ChvmError::ConfigError(
+                "a VM needs at least one vCPU and 1 MB of memory".into(),
+            ));
+        }
+        let kernel = opts
+            .kernel_path
+            .as_ref()
+            .or(self.config.kernel_path.as_ref());
         let kernel_path =
-            self.resolve_kernel_path(opts.kernel_path.as_deref(), &net_mode.to_string())?;
+            self.resolve_kernel_path(kernel.map(String::as_str), &net_mode.to_string())?;
         let storage_backend =
             self.select_storage_backend(opts.storage_backend.as_deref(), &kernel_path)?;
         validate_storage_options(&storage_backend, opts)?;
@@ -988,7 +912,7 @@ impl VmManager {
             .cmd(opts.cmd.clone())
             .env(opts.env.clone())
             .port_forwards(opts.port_forwards.clone())
-            .mounts(opts.mounts.clone())
+            .mounts(resolve_volumes(&opts.mounts)?)
             .mycelium_peers({
                 if net_mode == NetworkMode::Mycelium && opts.mycelium_peers.is_empty() {
                     resolve_default_peers(&self.config.default_mycelium_peers)
@@ -1015,17 +939,24 @@ impl VmManager {
         if let Some(size) = opts.writable_quota_bytes {
             builder = builder.writable_quota_bytes(size);
         }
+        if let Some(user) = &opts.user {
+            builder = builder.user(user.clone());
+        }
         builder = builder.storage_backend(storage_backend);
 
-        Ok(builder.build(&self.config))
+        let vm_config = builder.build(&self.config);
+        if let Some(user) = &vm_config.init.user {
+            validate_user(user)?;
+        }
+        hypervisor::cmdline::check_length(&expected_cmdline(&vm_config))?;
+        Ok(vm_config)
     }
 
     fn resolve_kernel_path(&self, preferred: Option<&str>, network_mode: &str) -> Result<String> {
         if let Some(path) = preferred {
-            if Path::new(path).exists() {
-                return Ok(path.to_string());
-            }
-            return Err(ChvmError::KernelNotFound(path.to_string()));
+            // Absolute, as the VM may be started from another directory.
+            let kernel = crate::kernel::validate_bootable_kernel(Path::new(path))?;
+            return Ok(kernel.to_string_lossy().into_owned());
         }
 
         // Use kernel manager to select
@@ -1040,7 +971,9 @@ impl VmManager {
     ) -> Result<StorageResult> {
         let backend: Box<dyn StorageBackend> = match state.vm_config.rootfs.rootfs_type {
             RootfsType::VirtioBlock => Box::new(storage::block::BlockStorage),
-            RootfsType::VirtioFs => Box::new(storage::virtiofs::VirtioFsStorage),
+            RootfsType::VirtioFs => Box::new(storage::virtiofs::VirtioFsBackend::new(
+                self.config.virtiofsd_bin.clone(),
+            )),
         };
         let inject_mycelium = state.vm_config.network.mode == NetworkMode::Mycelium;
         let (rootfs_path, inject_runtime_binaries) =
@@ -1061,7 +994,7 @@ impl VmManager {
         backend
             .prepare(&config)
             .await
-            .map_err(|e| ChvmError::StorageError(e.to_string()))
+            .map_err(|e| ChvmError::StorageError(format!("{e:#}")))
     }
 
     fn select_storage_backend(&self, requested: Option<&str>, kernel_path: &str) -> Result<String> {
@@ -1118,8 +1051,13 @@ impl VmManager {
     }
 
     async fn setup_network(&mut self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
-        let _network_lock = FileLock::exclusive(&self.paths.vms.join(".network-allocation"))?;
+        if state.vm_config.network.mode == NetworkMode::None {
+            return Ok(());
+        }
+        let _network_lock = self.state_store.network_lock()?;
         self.state_store.reload()?;
+        self.state_store.ensure_all_readable()?;
+        self.check_port_conflicts(state)?;
 
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
@@ -1148,9 +1086,10 @@ impl VmManager {
         };
 
         let result = backend
-            .setup(&config)
+            .setup_with(&config, &SetupOptions::default())
             .await
-            .map_err(|e| ChvmError::NetworkError(e.to_string()))?;
+            .map_err(|e| ChvmError::NetworkError(format!("{e:#}")))?;
+        state.network_ownership = Some(result.ownership.clone());
 
         state.network_state = Some(NetworkState {
             tap_device: result.tap_device.clone(),
@@ -1168,39 +1107,15 @@ impl VmManager {
         state.vm_config.network.ip_address = result.ip_address.clone();
         state.vm_config.network.gateway = result.gateway.clone();
 
-        // Update kernel cmdline with network info
-        if let Some(ref ip) = result.ip_address {
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.ip={}", ip));
-        }
-        if let Some(ref gw) = result.gateway {
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.gw={}", gw));
-        }
-        let dns_servers = crate::utils::discover_host_dns_servers();
-        if !dns_servers.is_empty() {
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.dns={}", dns_servers.join(",")));
-        }
-        if result.mycelium_enabled && !result.mycelium_peers.is_empty() {
-            let peers_str = result.mycelium_peers.join(",");
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.mycelium_peer={}", peers_str));
-        }
+        let peers = Some(result.mycelium_peers.as_slice()).filter(|_| result.mycelium_enabled);
+        let params = network_params(
+            result.ip_address.as_deref(),
+            result.gateway.as_deref(),
+            peers.unwrap_or_default(),
+        );
+        state.vm_config.kernel.cmdline.push_str(&params);
 
-        // Persist the reserved IP before releasing the allocation lock so concurrent
+        // Persist the ownership record and the reserved IP before releasing the allocation lock so concurrent
         // starts cannot pick the same address.
         self.state_store.save(state)?;
 
@@ -1278,7 +1193,7 @@ impl VmManager {
     async fn probe_mycelium_ip_with_timeout(
         &self,
         vsock_path: &str,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Option<String> {
         tokio::time::timeout(timeout, self.probe_mycelium_ip(vsock_path))
             .await
@@ -1286,123 +1201,79 @@ impl VmManager {
             .flatten()
     }
 
-    async fn teardown_network(&self, state: &RuntimeState) -> Result<()> {
+    /// Remove the VM's host network resources and the address from its state.
+    /// The caller persists `state`, which afterwards describes exactly what
+    /// could not be removed.
+    ///
+    /// `was_running`: the VM ran until now, so the address in its state is
+    /// certainly still its own. Otherwise another VM may have it by now.
+    async fn teardown_network(&self, state: &mut RuntimeState, was_running: bool) -> Result<()> {
+        if let Some(ownership) = &state.network_ownership {
+            let outcome = network::teardown_owned(&state.id, ownership);
+            state.network_ownership = outcome.remaining.clone();
+            forget_address(state);
+            return outcome
+                .into_result()
+                .map_err(|e| ChvmError::NetworkError(format!("{e:#}")));
+        }
+
+        // Started by a chvm that kept no record, or killed before it had one.
+        if !was_running && state.network_state.is_none() && !state.start_in_progress {
+            return Ok(());
+        }
         let backend: Box<dyn NetworkBackend> = match state.vm_config.network.mode {
             NetworkMode::Tap => Box::new(network::tap::TapNetwork),
             NetworkMode::Mycelium => Box::new(network::mycelium::MyceliumNetwork),
             NetworkMode::None => return Ok(()),
         };
-
         let teardown_config = network::TeardownConfig {
             vm_id: state.id.clone(),
             ip_address: state
                 .network_state
                 .as_ref()
+                .filter(|_| was_running)
                 .and_then(|ns| ns.ip_address.clone()),
             port_forwards: state.vm_config.network.port_forwards.clone(),
         };
-
         backend
             .teardown(&teardown_config)
             .await
-            .map_err(|e| ChvmError::NetworkError(e.to_string()))
-    }
-
-    async fn prepare_volume_mounts(&self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
-        if state.vm_config.mounts.is_empty() {
-            return Ok(());
-        }
-
-        let virtiofs = storage::virtiofs::VirtioFsStorage;
-        let mut mount_infos = Vec::new();
-
-        for (i, mount) in state.vm_config.mounts.iter_mut().enumerate() {
-            let tag = format!("mount{}", i);
-            let mount_dir = vm_dir.join(format!("mount-{}", i));
-            std::fs::create_dir_all(&mount_dir)?;
-
-            let config = PrepareConfig {
-                vm_id: state.id.clone(),
-                rootfs_path: mount.source.clone(),
-                state_dir: mount_dir,
-                read_only: mount.read_only,
-                tag: tag.clone(),
-                inject_mycelium: false,
-                inject_runtime_binaries: false,
-                block_disk_size_bytes: None,
-                writable_quota_bytes: None,
-            };
-
-            match virtiofs.prepare(&config).await {
-                Ok(result) => {
-                    if let Some(ref sock) = result.socket_path {
-                        mount.source = sock.clone();
-                    }
-                    mount.mount_type = Some("virtiofs".into());
-                    mount.tag = Some(tag.clone());
-                    mount_infos.push(format!("{}={}", tag, mount.target));
-                }
-                Err(e) => {
-                    warn!(mount_source = %mount.source, error = %e, "Failed to prepare mount");
-                }
-            }
-        }
-
-        if !mount_infos.is_empty() {
-            state
-                .vm_config
-                .kernel
-                .cmdline
-                .push_str(&format!(" chvm.mounts={}", mount_infos.join(",")));
-        }
-
+            .map_err(|e| ChvmError::NetworkError(format!("{e:#}")))?;
+        forget_address(state);
         Ok(())
     }
 
-    fn cleanup_storage(&self, state: &RuntimeState) {
-        // Kill virtiofsd processes and unmount overlays
-        if let Some(ref ss) = state.storage_state {
-            if let Some(pid) = ss.virtiofs_pid {
-                kill_child_process(pid);
-            }
-            if let Some(ref overlay) = ss.overlay_dir {
-                let merged = Path::new(overlay).join("merged");
-                if let Err(e) = nix::mount::umount2(&merged, nix::mount::MntFlags::MNT_DETACH) {
-                    warn!(path = %merged.display(), error = %e, "Failed to unmount overlay during cleanup");
-                }
-            }
-            if let Some(ref backing) = ss.overlay_backing_dir {
-                if let Err(e) =
-                    nix::mount::umount2(Path::new(backing), nix::mount::MntFlags::MNT_DETACH)
-                {
-                    warn!(path = %backing, error = %e, "Failed to unmount quota backing during cleanup");
-                }
-            }
+    /// Share the VM's volumes with it, each through a virtiofsd of its own.
+    async fn prepare_volumes(&self, state: &mut RuntimeState, vm_dir: &Path) -> Result<()> {
+        let mut records = Vec::new();
+        for (i, mount) in state.vm_config.mounts.iter_mut().enumerate() {
+            let tag = volume_tag(i);
+            let volume = storage::virtiofs::prepare_volume(
+                Path::new(&mount.source),
+                mount.read_only,
+                &cleanup::volume_socket(vm_dir, i),
+                self.config.virtiofsd_bin.as_deref(),
+            )
+            .await
+            .map_err(|e| ChvmError::StorageError(format!("volume {}: {e:#}", mount.source)))?;
+
+            mount.socket = Some(volume.socket_path.to_string_lossy().into_owned());
+            mount.tag = Some(tag.clone());
+            records.push((tag, mount.target.clone()));
         }
-        let vm_dir = self.paths.vm_dir(&state.id);
-        cleanup_virtiofs_state_dir(&vm_dir.join("storage"));
-        if let Ok(entries) = std::fs::read_dir(&vm_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                if !entry.file_name().to_string_lossy().starts_with("mount-") {
-                    continue;
-                }
-                cleanup_virtiofs_state_dir(&path.join("storage"));
-            }
+        for param in hypervisor::cmdline::mount_params(&records) {
+            state.vm_config.kernel.cmdline.push(' ');
+            state.vm_config.kernel.cmdline.push_str(&param);
         }
+        Ok(())
     }
 
-    async fn cleanup_failed_start(&self, state: &RuntimeState, vm_dir: &Path) {
-        if state.network_state.is_some() {
-            if let Err(e) = self.teardown_network(state).await {
-                warn!(vm_id = %state.id, error = %e, "Failed to teardown network after start failure");
-            }
+    fn cleanup_storage(&self, state: &mut RuntimeState) {
+        cleanup::release_storage(&self.paths.vm_dir(&state.id));
+        state.storage_state = None;
+        for mount in &mut state.vm_config.mounts {
+            mount.socket = None;
         }
-        self.cleanup_storage(state);
-        self.cleanup_runtime_artifacts(vm_dir);
     }
 
     fn cleanup_runtime_artifacts(&self, vm_dir: &Path) {
@@ -1418,7 +1289,12 @@ impl VmManager {
 
     fn allocate_bridge_ip(&self, state: &RuntimeState) -> Result<String> {
         let used_octets = self.used_bridge_octets(&state.id);
-        let preferred_octet = bridge_ip_octet(state);
+        let preferred_octet = state
+            .vm_config
+            .network
+            .ip_address
+            .as_deref()
+            .and_then(parse_bridge_ip_octet);
 
         if let Some(octet) = preferred_octet {
             if !used_octets.contains(&octet) {
@@ -1452,19 +1328,104 @@ impl VmManager {
             .list()
             .into_iter()
             .filter(|state| state.id != exclude_vm_id)
-            .filter(|state| matches!(state.status, VmState::Created | VmState::Running))
-            .filter_map(bridge_ip_octet)
+            .filter_map(reserved_octet)
             .chain(std::iter::once(1))
             .collect()
     }
+
+    /// Refuse host ports another VM publishes. The caller holds the network
+    /// allocation lock and has reloaded all states.
+    fn check_port_conflicts(&self, state: &RuntimeState) -> Result<()> {
+        let others = self
+            .state_store
+            .list()
+            .into_iter()
+            .filter(|s| s.id != state.id)
+            .filter(|s| s.status == VmState::Running || s.network_ownership.is_some())
+            .map(|s| (s.name.as_str(), &s.vm_config.network.port_forwards[..]));
+        let conflicts =
+            network::find_port_conflicts(&state.vm_config.network.port_forwards, others);
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = conflicts.iter().map(ToString::to_string).collect();
+        Err(ChvmError::NetworkError(list.join("; ")))
+    }
 }
 
-fn bridge_ip_octet(state: &RuntimeState) -> Option<u16> {
+/// A VM is alive only if its PID still maps to a cloud-hypervisor whose cmdline
+/// carries this VM's unique api-socket path; the PID may have been reused.
+fn vmm_alive(state: &RuntimeState) -> bool {
     state
-        .network_state
+        .vm_config
+        .api_socket_path()
+        .is_some_and(|socket| is_vmm(state.vmm_pid, &socket))
+}
+
+/// Recorded as running, but it is not.
+fn needs_reaping(state: &RuntimeState) -> bool {
+    state.status == VmState::Running && !vmm_alive(state)
+}
+
+/// How a VM whose VMM is gone ended: its status and the reason for it.
+/// `exit_code` is what the guest reported before it powered off.
+fn exit_outcome(state: &RuntimeState, exit_code: Option<i32>) -> (VmState, String) {
+    match exit_code {
+        _ if state.stop_requested => (VmState::Stopped, "stopped by request".into()),
+        Some(code) => (VmState::Stopped, format!("exited with code {code}")),
+        None => (
+            VmState::Failed,
+            format!("vmm process exited unexpectedly (pid {})", state.vmm_pid),
+        ),
+    }
+}
+
+/// The exit code in the console log of the run that just ended.
+fn read_exit_code(state: &RuntimeState) -> Option<i32> {
+    use std::io::{Read, Seek, SeekFrom};
+    // It is the last thing the guest writes, and the log can be huge.
+    const TAIL: u64 = 64 * 1024;
+    let mut log = std::fs::File::open(state.vm_config.log_path.as_deref()?).ok()?;
+    let len = log.metadata().ok()?.len();
+    log.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut tail = Vec::new();
+    log.read_to_end(&mut tail).ok()?;
+    crate::console::parse_exit_code(&tail)
+}
+
+/// Apply the status of a VM whose VMM is gone to `state`, in memory only.
+fn project_exit(state: &mut RuntimeState) {
+    state.exit_code = read_exit_code(state);
+    let (to, reason) = exit_outcome(state, state.exit_code);
+    if fsm::transition_allowed(state.status, to) {
+        state.record_transition(to, &reason);
+    }
+    state.stopped_at = Some(Utc::now());
+    if let Some(ref mut ns) = state.network_state {
+        ns.mycelium_health = None;
+    }
+}
+
+/// Drop the address from the state of a VM that no longer uses it, so that
+/// nothing acts on it once it belongs to another VM.
+fn forget_address(state: &mut RuntimeState) {
+    state.network_state = None;
+    state.vm_config.network.tap_device = None;
+    state.vm_config.network.ip_address = None;
+    state.vm_config.network.gateway = None;
+}
+
+/// The address a VM holds, whatever its status: a stopped VM that is just being
+/// started has one, and so has one whose rules could not be removed.
+fn reserved_octet(state: &RuntimeState) -> Option<u16> {
+    state
+        .network_ownership
         .as_ref()
-        .and_then(|ns| ns.ip_address.as_deref())
-        .or(state.vm_config.network.ip_address.as_deref())
+        .and_then(|own| own.ip_address.as_deref())
+        .or(state
+            .network_state
+            .as_ref()
+            .and_then(|ns| ns.ip_address.as_deref()))
         .and_then(parse_bridge_ip_octet)
 }
 
@@ -1516,6 +1477,41 @@ fn validate_storage_options(storage_backend: &str, opts: &CreateOptions) -> Resu
             "invalid storage backend: {other}"
         ))),
     }
+}
+
+/// Check the volumes of a stored VM before starting it.
+fn check_volumes(mounts: &[MountConfig]) -> Result<()> {
+    for mount in mounts {
+        if Path::new(&mount.source).file_name() == Some("virtiofsd.sock".as_ref()) {
+            return Err(ChvmError::ConfigError(format!(
+                "the VM was last started by an older chvm, which lost the host path of its \
+                 volume {}; recreate this VM",
+                mount.target
+            )));
+        }
+        mount.validate_target().map_err(ChvmError::ConfigError)?;
+    }
+    Ok(())
+}
+
+/// Check the volumes of a new VM and make their sources independent of the
+/// current directory.
+fn resolve_volumes(mounts: &[MountConfig]) -> Result<Vec<MountConfig>> {
+    check_volumes(mounts)?;
+    mounts
+        .iter()
+        .map(|mount| {
+            let source = storage::virtiofs::validate_volume_source(Path::new(&mount.source))
+                .map_err(|e| ChvmError::ConfigError(format!("{e:#}")))?;
+            let source = source.into_os_string().into_string().map_err(|path| {
+                ChvmError::ConfigError(format!("volume source {path:?} is not valid UTF-8"))
+            })?;
+            Ok(MountConfig {
+                source,
+                ..mount.clone()
+            })
+        })
+        .collect()
 }
 
 fn validate_rootfs(path: &Path) -> Result<()> {
@@ -1656,82 +1652,121 @@ fn parse_if_inet6_output(output: &str, iface: &str) -> Option<String> {
     None
 }
 
-/// Read `/proc/<pid>/cmdline` as a lossy string, or None if the pid is gone.
-fn read_proc_cmdline(pid: i32) -> Option<String> {
-    if pid <= 0 {
-        return None;
-    }
-    std::fs::read(format!("/proc/{}/cmdline", pid))
-        .ok()
-        .map(|data| String::from_utf8_lossy(&data).into_owned())
-}
-
-/// True if `pid` is *this* VM's cloud-hypervisor, identified by its unique
-/// api-socket path in the cmdline. This defeats PID reuse: a recycled PID that
-/// happens to be a different VM's hypervisor won't match.
-fn process_is_vm(pid: i32, api_socket: &str) -> bool {
-    match read_proc_cmdline(pid) {
-        Some(cmdline) => cmdline.contains("cloud-hypervisor") && cmdline.contains(api_socket),
-        None => false,
-    }
-}
-
-/// Kill a VM's hypervisor, but only if `pid` is still that exact VM's
+/// Signal a VM's hypervisor, but only if `pid` is still that exact VM's
 /// cloud-hypervisor (identified by its api-socket), never a recycled PID.
-fn kill_vm_process(pid: i32, api_socket: &str) {
-    if !process_is_vm(pid, api_socket) {
-        return;
+fn signal_vmm(pid: i32, api_socket: &str, signal: Signal) {
+    if is_vmm(pid, api_socket) {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
     }
-    let _ = nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid),
-        nix::sys::signal::Signal::SIGKILL,
-    );
 }
 
-/// Read `/proc/<pid>/comm` (the executable base name) if available.
-fn read_proc_comm(pid: i32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{}/comm", pid))
-        .ok()
-        .map(|s| s.trim().to_string())
+fn volume_tag(index: usize) -> String {
+    format!("mount{index}")
 }
 
-/// Kill a virtiofsd child, verifying both that its cmdline still contains the
-/// expected socket fragment AND that its executable is actually `virtiofsd`, so
-/// an operator's `tail`/`vim` on a matching path is never killed.
-fn kill_child_process(pid: i32) {
-    if pid <= 0 {
-        return;
-    }
-    if read_proc_comm(pid).as_deref() != Some("virtiofsd") {
-        return;
-    }
-    let _ = nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid),
-        nix::sys::signal::Signal::SIGKILL,
-    );
-}
-
-fn kill_virtiofsd_by_fragment(fragment: &str) {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return;
+/// Whether a pull failed because the registry does not have the image or does
+/// not let us have it; registries often do not tell which. After anything else,
+/// in particular a failed verification, using a local image of the same name
+/// would hide that something is wrong.
+fn is_not_available(error: &anyhow::Error) -> bool {
+    use oci_distribution::errors::{OciDistributionError as E, OciErrorCode as Code};
+    let is_absent = |code: &Code| {
+        matches!(
+            code,
+            Code::Unauthorized | Code::Denied | Code::ManifestUnknown | Code::NameUnknown
+        )
     };
+    match error.chain().find_map(|cause| cause.downcast_ref::<E>()) {
+        Some(E::RegistryError { envelope, .. }) => {
+            envelope.errors.iter().any(|e| is_absent(&e.code))
+        }
+        Some(E::ServerError { code, .. }) => matches!(code, 401 | 403 | 404),
+        Some(
+            E::AuthenticationFailure(_)
+            | E::UnauthorizedError { .. }
+            | E::ImageManifestNotFoundError(_),
+        ) => true,
+        _ => false,
+    }
+}
 
-    for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        // Only consider processes whose executable is virtiofsd.
-        if read_proc_comm(pid).as_deref() != Some("virtiofsd") {
-            continue;
-        }
-        let cmdline_path = entry.path().join("cmdline");
-        let Ok(cmdline) = std::fs::read(&cmdline_path) else {
-            continue;
-        };
-        let cmdline = String::from_utf8_lossy(&cmdline);
-        if cmdline.contains(fragment) {
-            kill_child_process(pid);
-        }
+/// Kernel parameters for the guest's network, each with a space before it.
+fn network_params(ip: Option<&str>, gateway: Option<&str>, peers: &[String]) -> String {
+    let dns = crate::utils::discover_host_dns_servers();
+    [
+        ("ip", ip.unwrap_or_default()),
+        ("gw", gateway.unwrap_or_default()),
+        ("dns", &dns.join(",")),
+        ("mycelium_peer", &peers.join(",")),
+    ]
+    .iter()
+    .filter(|(_, value)| !value.is_empty())
+    .map(|(name, value)| format!(" chvm.{name}={value}"))
+    .collect()
+}
+
+/// The kernel command line `config` will about have once started, for refusing
+/// at creation what could never start.
+fn expected_cmdline(config: &VmConfig) -> String {
+    let mut cmdline = config.kernel.cmdline.clone();
+    let mode = config.network.mode;
+    if mode != NetworkMode::None {
+        let peers = Some(config.network.mycelium_peers.as_slice())
+            .filter(|_| mode == NetworkMode::Mycelium);
+        cmdline.push_str(&network_params(
+            Some(LONGEST_ADDRESS),
+            Some(network::bridge::GATEWAY),
+            peers.unwrap_or_default(),
+        ));
+    }
+    let mounts: Vec<_> = (config.mounts.iter().enumerate())
+        .map(|(i, mount)| (volume_tag(i), mount.target.clone()))
+        .collect();
+    for param in hypervisor::cmdline::mount_params(&mounts) {
+        cmdline.push(' ');
+        cmdline.push_str(&param);
+    }
+    cmdline
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    let is_valid = name.len() <= 63
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if is_valid {
+        return Ok(());
+    }
+    Err(ChvmError::ConfigError(format!(
+        "invalid name {name:?}: use up to 63 letters, digits, '_', '.' and '-', \
+         starting with a letter or digit"
+    )))
+}
+
+/// A user goes into the kernel command line as it is.
+fn validate_user(user: &str) -> Result<()> {
+    let is_valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | ':'))
+    };
+    let (name, group) = user.split_once(':').unwrap_or((user, "0"));
+    if is_valid(name) && is_valid(group) {
+        return Ok(());
+    }
+    Err(ChvmError::ConfigError(format!(
+        "invalid user {user:?}: expected user[:group]"
+    )))
+}
+
+/// Make a guest kernel panic end the VM. By default the kernel would hang, and
+/// the VM look as if it were running. See also `hypervisor::process::BOOT_DIR`.
+/// VMs created by an older chvm lack the parameter.
+fn end_on_panic(cmdline: &mut String) {
+    if !cmdline.split_whitespace().any(|p| p.starts_with("panic=")) {
+        cmdline.push_str(" panic=1");
     }
 }
 
@@ -1739,12 +1774,13 @@ fn kill_virtiofsd_by_fragment(fragment: &str) {
 /// repeated start/stop cycles rebuild them fresh instead of accumulating stale,
 /// duplicated entries (e.g. an old `chvm.ip=` that now belongs to another VM).
 fn strip_runtime_cmdline_params(cmdline: &mut String) {
-    const RUNTIME_PREFIXES: [&str; 5] = [
+    const RUNTIME_PREFIXES: [&str; 6] = [
         "chvm.ip=",
         "chvm.gw=",
         "chvm.dns=",
         "chvm.mycelium_peer=",
         "chvm.mounts=",
+        "chvm.mounts_b64=",
     ];
     let kept: Vec<&str> = cmdline
         .split_whitespace()
@@ -1753,42 +1789,59 @@ fn strip_runtime_cmdline_params(cmdline: &mut String) {
     *cmdline = kept.join(" ");
 }
 
-fn cleanup_virtiofs_state_dir(storage_dir: &Path) {
-    let socket_path = storage_dir.join("virtiofsd.sock");
-    let socket_fragment = socket_path.to_string_lossy();
-    kill_virtiofsd_by_fragment(socket_fragment.as_ref());
-    let dir_fragment = storage_dir.to_string_lossy();
-    kill_virtiofsd_by_fragment(dir_fragment.as_ref());
-
-    let merged = storage_dir.join("overlay/merged");
-    if let Err(e) = nix::mount::umount2(&merged, nix::mount::MntFlags::MNT_DETACH) {
-        if e != nix::errno::Errno::EINVAL && e != nix::errno::Errno::ENOENT {
-            warn!(path = %merged.display(), error = %e, "Failed to unmount overlay during cleanup");
-        }
-    }
-}
-
 /// Poll until the VM's process is gone, up to `timeout`. Returns true if it
 /// exited within the window, false if it is still alive.
-async fn wait_until_gone(pid: i32, api_socket: &str, timeout: std::time::Duration) -> bool {
+async fn wait_until_gone(pid: i32, api_socket: &str, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if !process_is_vm(pid, api_socket) {
+        if !is_vmm(pid, api_socket) {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-/// Wait for a VM to exit gracefully; SIGKILL it if it doesn't within `timeout`.
-async fn wait_for_exit(pid: i32, api_socket: &str, timeout: std::time::Duration) {
-    if wait_until_gone(pid, api_socket, timeout).await {
-        return;
+/// End a VM's hypervisor, ever less gently. Returns whether it is gone.
+async fn terminate_vmm(state: &RuntimeState, timeout: Duration) -> Result<bool> {
+    let (Some(api_socket), Some(vsock)) = (
+        state.vm_config.api_socket_path(),
+        state.vm_config.vsock_socket_path(),
+    ) else {
+        return Err(ChvmError::ProcessError(
+            "running VM has no API socket path".into(),
+        ));
+    };
+    let pid = state.vmm_pid;
+    let gone_within = |timeout| wait_until_gone(pid, &api_socket, timeout);
+
+    // The workload gets SIGTERM and the filesystems are synced.
+    if !timeout.is_zero() {
+        let ack_timeout = timeout.min(GUEST_ACK_TIMEOUT);
+        match crate::vsock::request_guest_shutdown(Path::new(&vsock), ack_timeout).await {
+            Ok(()) if gone_within(timeout).await => return Ok(true),
+            Ok(()) => warn!(vm_id = %state.id, "Guest did not power off in time, forcing it"),
+            Err(e) => warn!(vm_id = %state.id, error = %e, "Cannot stop the guest gracefully"),
+        }
     }
-    kill_vm_process(pid, api_socket);
+
+    // From here on it is a power cut, but the VMM still closes its disk images.
+    match hypervisor::api::vmm_shutdown(&api_socket).await {
+        Ok(()) if gone_within(VMM_EXIT_TIMEOUT).await => return Ok(true),
+        Ok(()) => warn!(vm_id = %state.id, "VMM did not exit on request, terminating it"),
+        Err(e) if is_vmm(pid, &api_socket) => {
+            warn!(vm_id = %state.id, error = %e, "VMM shutdown request failed, terminating it")
+        }
+        Err(_) => return Ok(true),
+    }
+    signal_vmm(pid, &api_socket, Signal::SIGTERM);
+    if gone_within(TERM_TIMEOUT).await {
+        return Ok(true);
+    }
+    signal_vmm(pid, &api_socket, Signal::SIGKILL);
+    Ok(gone_within(KILL_TIMEOUT).await)
 }
 
 #[cfg(test)]
@@ -1798,11 +1851,17 @@ mod tests {
     use crate::oci::pull::PullResult;
     use crate::paths::Paths;
 
+    /// A manager that repairs state whoever runs the tests. The VMs in here
+    /// have no network, so nothing on the host is touched.
+    fn test_manager(config: Config, paths: Paths) -> Result<VmManager> {
+        VmManager::with_access(config, paths, true)
+    }
+
     #[test]
     fn strip_runtime_cmdline_params_removes_injected_and_is_idempotent() {
         let base = "console=ttyS0 root=/dev/vda rw chvm.cmd=abc";
         let mut cmdline = format!(
-            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts=mount0=/data chvm.mycelium_peer=tcp://x"
+            "{base} chvm.ip=192.168.200.5/24 chvm.gw=192.168.200.1 chvm.dns=1.1.1.1 chvm.mounts=mount0=/data chvm.mounts_b64=bW91bnQwPS9kYXRh chvm.mycelium_peer=tcp://x"
         );
         strip_runtime_cmdline_params(&mut cmdline);
         assert_eq!(cmdline, base);
@@ -1850,6 +1909,7 @@ mod tests {
                     cmd: vec!["/bin/sh".to_string()],
                     env: vec![],
                     working_dir: None,
+                    user: None,
                 },
                 mounts: vec![],
                 log_path: None,
@@ -1863,6 +1923,7 @@ mod tests {
             transitions: vec![],
             vmm_pid: 0,
             exit_code: None,
+            start_in_progress: false,
             network_state: None,
             storage_state: None,
             network_ownership: None,
@@ -1877,7 +1938,7 @@ mod tests {
         let mut store = StateStore::new(tmp.path()).unwrap();
         for (id, name) in states {
             let state = make_state(id, name);
-            store.save(&state).unwrap();
+            store.create(&state).unwrap();
         }
         (tmp, store)
     }
@@ -1942,7 +2003,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
 
         let config = Config::default();
-        let mut manager = VmManager::new(config, paths).unwrap();
+        let mut manager = test_manager(config, paths).unwrap();
 
         let mut running = make_state("running-vm", "running");
         running.status = VmState::Running;
@@ -1960,7 +2021,7 @@ mod tests {
         running.vm_config.network.mode = NetworkMode::Tap;
         running.vm_config.network.ip_address = Some("192.168.200.2/24".into());
         running.vm_config.network.gateway = Some("192.168.200.1".into());
-        manager.state_store.save(&running).unwrap();
+        manager.state_store.create(&running).unwrap();
 
         let mut candidate = make_state("candidate-vm", "candidate");
         candidate.vm_config.network.mode = NetworkMode::Tap;
@@ -1978,7 +2039,7 @@ mod tests {
         paths.ensure_dirs().unwrap();
 
         let config = Config::default();
-        let manager = VmManager::new(config, paths).unwrap();
+        let manager = test_manager(config, paths).unwrap();
 
         let mut candidate = make_state("candidate-vm", "candidate");
         candidate.vm_config.network.mode = NetworkMode::Tap;
@@ -1994,7 +2055,7 @@ mod tests {
     fn cleanup_runtime_artifacts_removes_stale_sockets() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
-        let manager = VmManager::new(Config::default(), paths).unwrap();
+        let manager = test_manager(Config::default(), paths).unwrap();
         let vm_dir = tmp.path().join("vm");
         std::fs::create_dir_all(&vm_dir).unwrap();
         std::fs::write(vm_dir.join("api.sock"), b"stale").unwrap();
@@ -2007,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    fn build_vm_config_uses_default_mycelium_peers_for_default_network_mode() {
+    fn build_vm_config_uses_default_mycelium_peers_for_configured_network_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
         // Point virtiofsd at an existing dummy so the virtiofs backend is
@@ -2017,13 +2078,14 @@ mod tests {
         std::fs::write(&virtiofsd, b"dummy").unwrap();
         let config = Config {
             virtiofsd_bin: Some(virtiofsd.to_string_lossy().to_string()),
+            default_network_mode: "mycelium".into(),
             ..Config::default()
         };
-        let manager = VmManager::new(config, paths).unwrap();
+        let manager = test_manager(config, paths).unwrap();
         let vm_dir = tmp.path().join("vm");
         let kernel_path = tmp.path().join("vmlinux-chvm-test");
         std::fs::create_dir_all(&vm_dir).unwrap();
-        std::fs::write(&kernel_path, b"kernel").unwrap();
+        write_elf(&kernel_path, 62);
 
         let opts = CreateOptions {
             name: Some("vm".into()),
@@ -2038,6 +2100,7 @@ mod tests {
             port_forwards: vec![],
             env: vec![],
             cmd: vec![],
+            user: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2082,11 +2145,11 @@ mod tests {
     fn build_vm_config_rejects_storage_quota_for_block_backend() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
-        let manager = VmManager::new(Config::default(), paths).unwrap();
+        let manager = test_manager(Config::default(), paths).unwrap();
         let vm_dir = tmp.path().join("vm");
         let kernel_path = tmp.path().join("vmlinux-chvm-test");
         std::fs::create_dir_all(&vm_dir).unwrap();
-        std::fs::write(&kernel_path, b"kernel").unwrap();
+        write_elf(&kernel_path, 62);
 
         let opts = CreateOptions {
             name: Some("vm".into()),
@@ -2101,6 +2164,7 @@ mod tests {
             port_forwards: vec![],
             env: vec![],
             cmd: vec![],
+            user: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2129,11 +2193,11 @@ mod tests {
             virtiofsd_bin: Some(virtiofsd.to_string_lossy().to_string()),
             ..Config::default()
         };
-        let manager = VmManager::new(config, paths).unwrap();
+        let manager = test_manager(config, paths).unwrap();
         let vm_dir = tmp.path().join("vm");
         let kernel_path = tmp.path().join("vmlinux-chvm-test");
         std::fs::create_dir_all(&vm_dir).unwrap();
-        std::fs::write(&kernel_path, b"kernel").unwrap();
+        write_elf(&kernel_path, 62);
 
         let opts = CreateOptions {
             name: Some("vm".into()),
@@ -2148,6 +2212,7 @@ mod tests {
             port_forwards: vec![],
             env: vec![],
             cmd: vec![],
+            user: None,
             mounts: vec![],
             kernel_path: Some(kernel_path.to_string_lossy().to_string()),
             detach: false,
@@ -2168,7 +2233,7 @@ mod tests {
     fn resolve_storage_rootfs_source_uses_local_rootfs_metadata_for_virtiofs_restart() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::new(temp.path().join("chvm"));
-        let mut manager = VmManager::new(Config::default(), paths).unwrap();
+        let mut manager = test_manager(Config::default(), paths).unwrap();
         let rootfs = temp.path().join("rootfs");
         std::fs::create_dir_all(&rootfs).unwrap();
 
@@ -2222,17 +2287,13 @@ mod tests {
         assert!(err.contains("unsupported ELF machine"));
     }
 
-    #[test]
-    fn remove_image_rejects_digest_still_referenced_by_vm() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let paths = crate::paths::Paths::new(temp_dir.path().join("chvm"));
-        paths.ensure_dirs().unwrap();
-        let config = Config::default();
-        let mut manager = VmManager::new(config, paths.clone()).unwrap();
-
+    /// Put an image with an extracted rootfs into the cache.
+    fn add_image(manager: &mut VmManager) -> &'static str {
         let digest = "sha256:123456";
-        let digest_key = crate::oci::registry::sanitize_digest(digest);
-        let image_dir = paths.images.join(&digest_key);
+        let image_dir = manager
+            .paths
+            .images
+            .join(crate::oci::registry::sanitize_digest(digest));
         std::fs::create_dir_all(&image_dir).unwrap();
         let layer_path = image_dir.join("layer.tar.gz");
         std::fs::write(&layer_path, b"layer").unwrap();
@@ -2246,13 +2307,49 @@ mod tests {
                 cache_dir: image_dir,
             })
             .unwrap();
+        digest
+    }
 
+    #[test]
+    fn remove_image_sees_vms_created_by_other_processes() {
+        let (_tmp, mut manager, _) = creatable();
+        let digest = add_image(&mut manager);
+        let mut other = test_manager(Config::default(), manager.paths.clone()).unwrap();
         let mut state = make_state("vm123", "web");
         state.image_digest = Some(digest.to_string());
-        manager.state_store.save(&state).unwrap();
+        other.state_store.create(&state).unwrap();
 
         let result = manager.remove_image("ubuntu:24.04");
         assert!(matches!(result, Err(ChvmError::ImageInUse(_))));
+
+        // Nor is anything removed while it is unknown what a VM uses.
+        let state_file = manager.paths.vm_dir("vm123").join("state.json");
+        std::fs::write(state_file, b"{").unwrap();
+        assert!(manager.remove_image("ubuntu:24.04").is_err());
+        assert!(manager.image_cache.get(digest).is_ok());
+    }
+
+    #[tokio::test]
+    async fn create_notices_an_image_removed_meanwhile() {
+        let (tmp, mut manager, mut opts) = creatable();
+        let digest = add_image(&mut manager);
+        // What this process has loaded says that the rootfs is ready.
+        let index = manager.paths.images.join("index.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+        for image in json["images"].as_object_mut().unwrap().values_mut() {
+            image["rootfs_path"] = tmp.path().join("rootfs").to_string_lossy().into();
+        }
+        std::fs::write(&index, json.to_string()).unwrap();
+        let mut stale = test_manager(Config::default(), manager.paths.clone()).unwrap();
+        manager.remove_image(digest).unwrap();
+        std::fs::create_dir_all(tmp.path().join("rootfs/bin")).unwrap();
+
+        opts.rootfs_path = None;
+        opts.image_ref = Some("ubuntu:24.04".into());
+        let result = stale.create(opts).await;
+        assert!(matches!(result, Err(ChvmError::ImageNotFound(_))));
+        assert!(stale.list().is_empty());
     }
 
     // FSM transition helper tests
@@ -2285,7 +2382,7 @@ mod tests {
     fn transition_applies_valid_edge_and_records_ring() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
-        let mut manager = VmManager::new(Config::default(), paths).unwrap();
+        let mut manager = test_manager(Config::default(), paths).unwrap();
 
         let mut state = make_state("vm1", "vm1");
         assert!(manager.transition(&mut state, VmState::Running, "started"));
@@ -2303,11 +2400,11 @@ mod tests {
     fn transition_rejects_invalid_edge_without_touching_state() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
-        let mut manager = VmManager::new(Config::default(), paths).unwrap();
+        let mut manager = test_manager(Config::default(), paths).unwrap();
 
         let mut state = make_state("vm1", "vm1");
         state.status = VmState::Stopped;
-        assert!(!manager.transition(&mut state, VmState::Failed, "nope"));
+        assert!(!manager.transition(&mut state, VmState::Created, "nope"));
 
         assert_eq!(state.status, VmState::Stopped);
         assert!(state.transitions.is_empty());
@@ -2343,7 +2440,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = StateStore::new(tmp.path()).unwrap();
         let state = make_state("vm1", "vm1");
-        store.save(&state).unwrap();
+        store.create(&state).unwrap();
 
         // Strip every v2 field to emulate a legacy v1 file on disk.
         let path = tmp.path().join("vm1").join("state.json");
@@ -2371,11 +2468,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
         paths.ensure_dirs().unwrap();
-        let mut manager = VmManager::new(Config::default(), paths).unwrap();
+        let mut manager = test_manager(Config::default(), paths).unwrap();
 
         let crashed = dead_running_state(&tmp, "crashed-vm", "crashed");
         let pid = crashed.vmm_pid;
-        manager.state_store.save(&crashed).unwrap();
+        manager.state_store.create(&crashed).unwrap();
 
         let repaired = manager.reconcile().await.unwrap();
         assert_eq!(repaired, 1);
@@ -2399,11 +2496,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
         paths.ensure_dirs().unwrap();
-        let mut manager = VmManager::new(Config::default(), paths).unwrap();
+        let mut manager = test_manager(Config::default(), paths).unwrap();
 
         let mut stopping = dead_running_state(&tmp, "stopping-vm", "stopping");
         stopping.stop_requested = true;
-        manager.state_store.save(&stopping).unwrap();
+        manager.state_store.create(&stopping).unwrap();
 
         let repaired = manager.reconcile().await.unwrap();
         assert_eq!(repaired, 1);
@@ -2422,7 +2519,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
         paths.ensure_dirs().unwrap();
-        let mut manager = VmManager::new(Config::default(), paths).unwrap();
+        let mut manager = test_manager(Config::default(), paths).unwrap();
 
         // Terminal states are skipped even when the recorded pid is dead.
         let mut stopped = make_state("stopped-vm", "stopped-vm");
@@ -2436,8 +2533,8 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
         );
-        manager.state_store.save(&stopped).unwrap();
-        manager.state_store.save(&failed).unwrap();
+        manager.state_store.create(&stopped).unwrap();
+        manager.state_store.create(&failed).unwrap();
 
         let repaired = manager.reconcile().await.unwrap();
         assert_eq!(repaired, 0);
@@ -2456,10 +2553,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
         paths.ensure_dirs().unwrap();
-        let mut manager = VmManager::new(Config::default(), paths).unwrap();
+        let mut manager = test_manager(Config::default(), paths).unwrap();
 
         let crashed = dead_running_state(&tmp, "crashed-vm", "crashed");
-        manager.state_store.save(&crashed).unwrap();
+        manager.state_store.create(&crashed).unwrap();
 
         assert_eq!(manager.reconcile().await.unwrap(), 1);
         assert_eq!(manager.reconcile().await.unwrap(), 0);
@@ -2478,12 +2575,12 @@ mod tests {
         let crashed = dead_running_state(&tmp, "crashed-vm", "crashed");
         {
             let mut store = StateStore::new(&paths.vms).unwrap();
-            store.save(&crashed).unwrap();
+            store.create(&crashed).unwrap();
         }
 
         // No ambient runtime here (plain #[test]), so new() drives the
         // reconcile on a throwaway runtime.
-        let manager = VmManager::new(Config::default(), paths).unwrap();
+        let manager = test_manager(Config::default(), paths).unwrap();
         let state = manager.state_store.get("crashed-vm").unwrap();
         assert_eq!(state.status, VmState::Failed);
         assert_eq!(state.transitions.len(), 1);
@@ -2492,15 +2589,775 @@ mod tests {
             .contains("vmm process exited unexpectedly"));
     }
 
+    /// Looks like the VMM of the VM in `vm_dir`.
+    fn sleeping_vmm(vm_dir: &Path) -> std::process::Child {
+        let socket = vm_dir.join("api.sock");
+        // The arguments after `-c` are $0 and up, so sh ignores them.
+        let child = std::process::Command::new("sh")
+            .args(["-c", "while :; do sleep 0.1; done", "vmm", "--api-socket"])
+            .arg(&socket)
+            .spawn()
+            .unwrap();
+        // Until exec, the child still has our own arguments.
+        while !is_vmm(child.id() as i32, &socket.to_string_lossy()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child
+    }
+
+    #[tokio::test]
+    async fn sweep_with_an_outdated_snapshot_spares_a_restarted_vm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
+        let old = dead_running_state(&tmp, "vm-b", "b");
+        manager.state_store.create(&old).unwrap();
+
+        // Another process has stopped and started it since.
+        let vm_dir = paths.vm_dir("vm-b");
+        let mut vmm = sleeping_vmm(&vm_dir);
+        std::fs::write(vm_dir.join("api.sock"), b"").unwrap();
+        let mut restarted = old.clone();
+        restarted.vmm_pid = vmm.id() as i32;
+        StateStore::new(&paths.vms)
+            .unwrap()
+            .save(&restarted)
+            .unwrap();
+
+        let repaired = manager.reconcile().await;
+        let on_disk = manager.state_store.load_state("vm-b").unwrap();
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
+        assert_eq!(repaired.unwrap(), 0);
+        assert_eq!(on_disk.status, VmState::Running);
+        assert_eq!(on_disk.vmm_pid, restarted.vmm_pid);
+        assert!(vm_dir.join("api.sock").exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_skips_a_vm_with_an_operation_in_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
+        let state = dead_running_state(&tmp, "vm-b", "b");
+        manager.state_store.create(&state).unwrap();
+
+        let op = manager.state_store.op_lock("vm-b").unwrap();
+        assert_eq!(manager.reconcile().await.unwrap(), 0);
+        drop(op);
+        assert_eq!(manager.reconcile().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_does_not_recreate_a_removed_vm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
+        let state = dead_running_state(&tmp, "vm-b", "b");
+        manager.state_store.create(&state).unwrap();
+        StateStore::new(&paths.vms).unwrap().delete("vm-b").unwrap();
+
+        assert_eq!(manager.reconcile().await.unwrap(), 0);
+        assert!(!paths.vm_dir("vm-b").exists());
+        assert!(manager.list().is_empty());
+        assert!(manager.refresh_vm("vm-b").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn without_root_the_status_is_shown_but_nothing_is_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let state = dead_running_state(&tmp, "vm-b", "b");
+        let mut store = StateStore::new(&paths.vms).unwrap();
+        store.create(&state).unwrap();
+        std::fs::write(paths.vm_dir("vm-b").join("api.sock"), b"").unwrap();
+
+        let mut manager = VmManager::with_access(Config::default(), paths.clone(), false).unwrap();
+        manager.refresh_status().await.unwrap();
+        assert_eq!(manager.list()[0].status, VmState::Failed);
+        assert_eq!(manager.get("b").unwrap().status, VmState::Failed);
+        assert_eq!(store.load_state("vm-b").unwrap().status, VmState::Running);
+        assert!(paths.vm_dir("vm-b").join("api.sock").exists());
+    }
+
+    #[tokio::test]
+    async fn refresh_vm_leaves_other_vms_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
+        for id in ["vm-a", "vm-b"] {
+            let state = dead_running_state(&tmp, id, id);
+            manager.state_store.create(&state).unwrap();
+        }
+
+        let state = manager.refresh_vm("vm-a").await.unwrap().unwrap();
+        assert_eq!(state.status, VmState::Failed);
+        let other = manager.state_store.load_state("vm-b").unwrap();
+        assert_eq!(other.status, VmState::Running);
+    }
+
+    #[test]
+    fn health_probe_updates_only_the_run_it_probed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
+        let mut probed = dead_running_state(&tmp, "vm-b", "b");
+        probed.network_state = Some(NetworkState {
+            tap_device: None,
+            bridge: None,
+            mac_address: None,
+            ip_address: None,
+            gateway: None,
+            mycelium_enabled: true,
+            mycelium_peers: vec![],
+            mycelium_ip: None,
+            mycelium_health: None,
+        });
+        let healthy = MyceliumHealth::Healthy;
+        let ip = || Some("400::1".to_string());
+        let health = |state: &RuntimeState| state.network_state.as_ref().unwrap().mycelium_health;
+
+        // Unchanged run: other fields written meanwhile survive.
+        let mut current = probed.clone();
+        current.name = "renamed".into();
+        manager.state_store.create(&current).unwrap();
+        manager
+            .record_mycelium_health(&probed, ip(), healthy)
+            .unwrap();
+        let state = manager.state_store.load_state("vm-b").unwrap();
+        assert_eq!(health(&state), Some(healthy));
+        assert_eq!(state.name, "renamed");
+
+        // Stopped, or restarted with another pid.
+        for (status, pid) in [
+            (VmState::Stopped, probed.vmm_pid),
+            (VmState::Running, probed.vmm_pid + 1),
+        ] {
+            let mut current = probed.clone();
+            current.status = status;
+            current.vmm_pid = pid;
+            manager.state_store.save(&current).unwrap();
+            manager
+                .record_mycelium_health(&probed, ip(), healthy)
+                .unwrap();
+            let state = manager.state_store.load_state("vm-b").unwrap();
+            assert_eq!((state.status, health(&state)), (status, None));
+        }
+
+        manager.state_store.delete("vm-b").unwrap();
+        manager
+            .record_mycelium_health(&probed, ip(), healthy)
+            .unwrap();
+        assert!(!paths.vm_dir("vm-b").exists());
+    }
+
+    fn create_options(kernel: &Path, rootfs: &Path) -> CreateOptions {
+        CreateOptions {
+            name: Some("vm".into()),
+            image_ref: None,
+            rootfs_path: Some(rootfs.to_string_lossy().into()),
+            vcpu: None,
+            memory_mb: None,
+            storage_backend: Some("block".into()),
+            block_disk_size_bytes: None,
+            writable_quota_bytes: None,
+            network_mode: Some(NetworkMode::None),
+            port_forwards: vec![],
+            env: vec![],
+            cmd: vec![],
+            user: None,
+            mounts: vec![],
+            kernel_path: Some(kernel.to_string_lossy().into()),
+            detach: false,
+            remove_after: false,
+            mycelium_peers: vec![],
+            credentials: None,
+        }
+    }
+
+    /// A manager with the options for a VM that can be created in it.
+    fn creatable() -> (tempfile::TempDir, VmManager, CreateOptions) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let (kernel, rootfs) = (tmp.path().join("vmlinux"), tmp.path().join("rootfs"));
+        write_elf(&kernel, 62);
+        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
+        let manager = test_manager(Config::default(), paths).unwrap();
+        let opts = create_options(&kernel, &rootfs);
+        (tmp, manager, opts)
+    }
+
+    fn vm_dirs(manager: &VmManager) -> usize {
+        std::fs::read_dir(&manager.paths.vms)
+            .unwrap()
+            .filter(|e| {
+                !e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".")
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_leaves_no_vm_directory() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.writable_quota_bytes = Some(1024 * 1024); // not with block
+        manager.create(opts).await.unwrap_err();
+        assert_eq!(vm_dirs(&manager), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_vm_blocks_create_address_allocation_and_rmi() {
+        let (_tmp, mut manager, opts) = creatable();
+        let broken = manager.paths.vm_dir("broken");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(broken.join("state.json"), b"{").unwrap();
+        manager.state_store.reload().unwrap();
+
+        let expect = |e: ChvmError| assert!(e.to_string().contains("VM broken"), "{e}");
+        expect(manager.create(opts).await.unwrap_err());
+        expect(manager.remove_image("alpine").unwrap_err());
+        let mut state = make_state("vm1", "vm1");
+        state.vm_config.network.mode = NetworkMode::Tap;
+        let vm_dir = manager.paths.vm_dir("vm1");
+        expect(
+            manager
+                .setup_network(&mut state, &vm_dir)
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn the_stop_request_is_on_disk_before_the_vmm_is_told() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        paths.ensure_dirs().unwrap();
+        let mut manager = test_manager(Config::default(), paths.clone()).unwrap();
+        let vm_dir = paths.vm_dir("vm-b");
+        let mut vmm = sleeping_vmm(&vm_dir);
+        let mut state = dead_running_state(&tmp, "vm-b", "b");
+        state.vmm_pid = vmm.id() as i32;
+        manager.state_store.create(&state).unwrap();
+
+        let api = tokio::net::UnixListener::bind(vm_dir.join("api.sock")).unwrap();
+        let store = StateStore::new(&paths.vms).unwrap();
+        let seen = tokio::spawn(async move {
+            api.accept().await.unwrap();
+            store.load_state("vm-b").unwrap().stop_requested
+        });
+        let reaper = std::thread::spawn(move || vmm.wait());
+
+        manager.stop("b", Duration::ZERO).await.unwrap();
+        assert!(seen.await.unwrap());
+        reaper.join().unwrap().unwrap();
+    }
+
+    /// A record `teardown_owned` refuses without touching the host, because the
+    /// device is not named after the VM.
+    fn stuck_ownership(ip: &str) -> NetworkOwnership {
+        NetworkOwnership {
+            tap_device: Some("tap-other".into()),
+            ip_address: Some(ip.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_vm_being_restarted_holds_its_address() {
+        let (_tmp, mut manager, _) = creatable();
+        let mut candidate = make_state("candidate", "candidate");
+        candidate.vm_config.network.mode = NetworkMode::Tap;
+        for (id, status, octet) in [
+            ("vm-a", VmState::Stopped, 2),
+            ("vm-b", VmState::Failed, 3),
+            ("vm-c", VmState::Running, 4),
+        ] {
+            let mut state = make_state(id, id);
+            state.status = status;
+            state.network_ownership = Some(stuck_ownership(&format!("192.168.200.{octet}/24")));
+            manager.state_store.create(&state).unwrap();
+        }
+        assert_eq!(
+            manager.allocate_bridge_ip(&candidate).unwrap(),
+            "192.168.200.5/24"
+        );
+    }
+
+    #[test]
+    fn a_published_port_of_an_active_vm_is_refused() {
+        let (_tmp, mut manager, _) = creatable();
+        let mut web = make_state("vm-a", "web");
+        web.vm_config.network.port_forwards = vec!["8080:80".parse().unwrap()];
+        manager.state_store.create(&web).unwrap();
+        let mut other = make_state("vm-b", "other");
+        other.vm_config.network.port_forwards = vec!["8080:8000".parse().unwrap()];
+
+        manager.check_port_conflicts(&other).unwrap();
+        web.status = VmState::Running;
+        manager.state_store.save(&web).unwrap();
+        let err = manager.check_port_conflicts(&other).unwrap_err();
+        assert!(err.to_string().contains("published by VM web"), "{err}");
+        manager.check_port_conflicts(&web).unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_port_forwards() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.port_forwards = vec!["80:80".parse().unwrap(), "80:81".parse().unwrap()];
+        let err = manager.create(opts).await.unwrap_err();
+        assert!(err.to_string().contains("published twice"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn remove_keeps_a_vm_whose_network_is_still_there() {
+        let (_tmp, mut manager, _) = creatable();
+        let mut state = make_state("vm-a", "a");
+        state.status = VmState::Stopped;
+        state.network_ownership = Some(stuck_ownership("192.168.200.2/24"));
+        manager.state_store.create(&state).unwrap();
+
+        let err = manager.remove("a", true).await.unwrap_err();
+        assert!(err.to_string().contains("was not removed"), "{err}");
+        let state = manager.state_store.load_state("vm-a").unwrap();
+        assert_eq!(
+            state.network_ownership.unwrap().tap_device.as_deref(),
+            Some("tap-other")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_failed_start_is_recorded() {
+        let (_tmp, mut manager, opts) = creatable();
+        let created = manager.create(opts).await.unwrap();
+
+        // The network of an earlier run cannot be removed.
+        let mut state = created.clone();
+        state.status = VmState::Stopped;
+        state.network_ownership = Some(stuck_ownership("192.168.200.2/24"));
+        manager.state_store.save(&state).unwrap();
+        manager.start("vm").await.unwrap_err();
+        let failed = manager.state_store.load_state(&created.id).unwrap();
+        assert_eq!(failed.status, VmState::Failed);
+        assert!(failed.network_ownership.is_some());
+        let reason = &failed.transitions.last().unwrap().reason;
+        assert!(reason.contains("not this VM's TAP device"), "{reason}");
+
+        // Storage: the root filesystem has vanished.
+        let mut state = created.clone();
+        state.image_ref = "local:/nonexistent".into();
+        manager.state_store.save(&state).unwrap();
+        manager.start("vm").await.unwrap_err();
+        let failed = manager.state_store.load_state(&created.id).unwrap();
+        assert_eq!(failed.status, VmState::Failed);
+        assert!(failed.storage_state.is_none());
+    }
+
+    /// Stands in for virtiofsd: creates its socket and stays until killed.
+    fn fake_virtiofsd(dir: &Path) -> String {
+        crate::utils::test_script(
+            &dir.join("fake-virtiofsd"),
+            ": > \"${1#--socket-path=}\"\nwhile :; do sleep 0.1; done",
+        )
+    }
+
+    #[tokio::test]
+    async fn volumes_keep_their_source_and_are_released() {
+        let (tmp, mut manager, mut opts) = creatable();
+        manager.config.virtiofsd_bin = Some(fake_virtiofsd(tmp.path()));
+        let data = tmp.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        opts.mounts = vec![format!("{}:/my data", link.display()).parse().unwrap()];
+        let mut state = manager.create(opts).await.unwrap();
+        assert_eq!(state.vm_config.mounts[0].source, data.to_string_lossy());
+
+        let vm_dir = manager.paths.vm_dir(&state.id);
+        manager.prepare_volumes(&mut state, &vm_dir).await.unwrap();
+        let mount = &state.vm_config.mounts[0];
+        assert_eq!(mount.source, data.to_string_lossy());
+        let socket = mount.socket.clone().unwrap();
+        assert_eq!(socket, cleanup::volume_socket(&vm_dir, 0).to_string_lossy());
+        assert!(state.vm_config.kernel.cmdline.contains("chvm.mounts_b64="));
+        // The socket is of this run only.
+        assert!(!serde_json::to_string(&state)
+            .unwrap()
+            .contains("virtiofsd.sock"));
+
+        let argument = format!("--socket-path={socket}");
+        let running =
+            || crate::utils::processes_where(|args| args.contains(&argument.as_bytes())).len();
+        assert_eq!(running(), 1);
+        manager.cleanup_storage(&mut state);
+        for _ in 0..100 {
+            if running() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(running(), 0);
+        assert!(state.vm_config.mounts[0].socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_vm_with_a_lost_volume_source_must_be_recreated() {
+        let (_tmp, mut manager, opts) = creatable();
+        let mut state = manager.create(opts).await.unwrap();
+        let mut mount: MountConfig = "/data:/data".parse().unwrap();
+        mount.source = "/vms/x/mount-0/storage/virtiofsd.sock".into();
+        state.vm_config.mounts = vec![mount];
+        manager.state_store.save(&state).unwrap();
+        let err = manager.start("vm").await.unwrap_err();
+        assert!(err.to_string().contains("recreate this VM"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_missing_volume_source() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.mounts = vec!["/nonexistent:/data".parse().unwrap()];
+        manager.create(opts).await.unwrap_err();
+        assert!(manager.list().is_empty());
+    }
+
+    /// A VM that is prepared for `boot`, which the test calls with a script.
+    async fn bootable() -> (tempfile::TempDir, VmManager, RuntimeState, PathBuf) {
+        let (tmp, mut manager, opts) = creatable();
+        let mut state = manager.create(opts).await.unwrap();
+        state.start_in_progress = true;
+        let vm_dir = manager.paths.vm_dir(&state.id);
+        (tmp, manager, state, vm_dir)
+    }
+
+    #[tokio::test]
+    async fn the_vmm_pid_is_on_disk_before_the_vm_runs() {
+        let (tmp, mut manager, mut state, vm_dir) = bootable().await;
+        // Ends only once the test has seen the state it is waiting for.
+        let bin = crate::utils::test_script(
+            &tmp.path().join("vmm"),
+            &format!(
+                "while [ ! -e '{}/seen' ]; do sleep 0.05; done",
+                vm_dir.display()
+            ),
+        );
+        let store = StateStore::new(&manager.paths.vms).unwrap();
+        let (id, dir) = (state.id.clone(), vm_dir.clone());
+        let observer = tokio::spawn(async move {
+            loop {
+                let on_disk = store.load_state(&id).unwrap();
+                if on_disk.vmm_pid != 0 {
+                    std::fs::write(dir.join("seen"), b"").unwrap();
+                    return on_disk;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        manager.boot(&mut state, &vm_dir, &bin).await.unwrap_err();
+        let on_disk = observer.await.unwrap();
+        assert!(on_disk.start_in_progress);
+        assert_eq!(on_disk.status, VmState::Created);
+        assert_eq!(on_disk.vmm_pid, state.vmm_pid);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_start_is_cleaned_up_by_the_next_chvm() {
+        let (_tmp, mut manager, mut state, vm_dir) = bootable().await;
+        // The recorded pid is not even needed.
+        let mut vmm = sleeping_vmm(&vm_dir);
+        state.vmm_pid = 0;
+        manager.state_store.save(&state).unwrap();
+        let reaper = std::thread::spawn(move || vmm.wait());
+
+        let starting = manager.state_store.op_lock(&state.id).unwrap();
+        assert_eq!(manager.reconcile().await.unwrap(), 0, "still starting");
+        drop(starting);
+        assert_eq!(manager.reconcile().await.unwrap(), 1);
+        reaper.join().unwrap().unwrap();
+        let state = manager.state_store.load_state(&state.id).unwrap();
+        assert_eq!(state.status, VmState::Failed);
+        assert!(!state.start_in_progress);
+        assert_eq!(
+            state.transitions.last().unwrap().reason,
+            "start failed: interrupted"
+        );
+        assert_eq!(manager.reconcile().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_kills_a_vmm_the_state_does_not_know() {
+        let (_tmp, mut manager, mut state, vm_dir) = bootable().await;
+        state.start_in_progress = false;
+        state.status = VmState::Failed;
+        manager.state_store.save(&state).unwrap();
+        let mut vmm = sleeping_vmm(&vm_dir);
+        let reaper = std::thread::spawn(move || vmm.wait());
+
+        manager.remove(&state.id, false).await.unwrap();
+        reaper.join().unwrap().unwrap();
+        assert!(!vm_dir.exists());
+    }
+
+    #[test]
+    fn a_kernel_panic_ends_the_vm() {
+        let mut cmdline = "console=hvc0".to_string();
+        end_on_panic(&mut cmdline);
+        end_on_panic(&mut cmdline);
+        assert_eq!(cmdline, "console=hvc0 panic=1");
+    }
+
+    /// A VM recorded as running, with `vmm` as its hypervisor.
+    fn running_vm(
+        tmp: &tempfile::TempDir,
+        manager: &mut VmManager,
+        vmm: &std::process::Child,
+    ) -> RuntimeState {
+        let mut state = dead_running_state(tmp, "vm-b", "b");
+        state.vmm_pid = vmm.id() as i32;
+        state.vm_config.log_path = Some(
+            manager
+                .paths
+                .vm_dir("vm-b")
+                .join("console.log")
+                .to_string_lossy()
+                .into(),
+        );
+        manager.state_store.create(&state).unwrap();
+        state
+    }
+
+    /// A guest that acknowledges a shutdown request and then calls `power_off`.
+    fn serve_shutdown(vsock: &Path, power_off: impl FnOnce() + Send + 'static) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(vsock).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("CONNECT "), "{line}");
+            stream.write_all(b"OK 1024\n").await.unwrap();
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.contains("shutdown"), "{line}");
+            let ack = [crate::vsock::protocol::FRAME_SHUTDOWN_ACK, 0, 0, 0, 0];
+            stream.write_all(&ack).await.unwrap();
+            power_off();
+        });
+    }
+
+    #[tokio::test]
+    async fn stop_asks_the_guest_and_waits_for_it() {
+        let (tmp, mut manager, _) = creatable();
+        let vm_dir = manager.paths.vm_dir("vm-b");
+        let mut vmm = sleeping_vmm(&vm_dir);
+        running_vm(&tmp, &mut manager, &vmm);
+        // Being contacted here would be a power cut.
+        let api = std::os::unix::net::UnixListener::bind(vm_dir.join("api.sock")).unwrap();
+        api.set_nonblocking(true).unwrap();
+        serve_shutdown(&vm_dir.join("vsock.sock"), move || {
+            std::thread::sleep(Duration::from_millis(100));
+            vmm.kill().unwrap();
+            vmm.wait().unwrap();
+        });
+
+        manager.stop("b", DEFAULT_STOP_TIMEOUT).await.unwrap();
+        assert!(api.accept().is_err());
+        let state = manager.state_store.load_state("vm-b").unwrap();
+        assert_eq!(state.status, VmState::Stopped);
+        assert!(!vm_dir.join("api.sock").exists());
+    }
+
+    #[tokio::test]
+    async fn stop_kills_a_vmm_that_ignores_everything_else() {
+        let (tmp, mut manager, _) = creatable();
+        let vm_dir = manager.paths.vm_dir("vm-b");
+        let mut vmm = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.1; done", "vmm"])
+            .arg("--api-socket")
+            .arg(vm_dir.join("api.sock"))
+            .spawn()
+            .unwrap();
+        running_vm(&tmp, &mut manager, &vmm);
+        std::thread::sleep(Duration::from_millis(200));
+        let reaper = std::thread::spawn(move || vmm.wait());
+
+        manager.stop("b", Duration::ZERO).await.unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            reaper.join().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+        assert!(matches!(
+            manager.stop("b", Duration::ZERO).await,
+            Err(ChvmError::VmNotRunning)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_finished_workload_is_not_a_crash() {
+        let (tmp, mut manager, _) = creatable();
+        for (id, log, status, code) in [
+            (
+                "ok",
+                &b"hi\xff\nCHVM_EXIT_CODE=0\n"[..],
+                VmState::Stopped,
+                Some(0),
+            ),
+            ("bad", b"CHVM_EXIT_CODE=3\r\n", VmState::Stopped, Some(3)),
+            ("crash", b"Kernel panic\n", VmState::Failed, None),
+        ] {
+            let mut state = dead_running_state(&tmp, id, id);
+            let log_path = manager.paths.vm_dir(id).join("console.log");
+            state.vm_config.log_path = Some(log_path.to_string_lossy().into());
+            manager.state_store.create(&state).unwrap();
+            std::fs::write(&log_path, log).unwrap();
+
+            let state = manager.refresh_vm(id).await.unwrap().unwrap();
+            assert_eq!((state.status, state.exit_code), (status, code), "{id}");
+        }
+        let ok = manager.state_store.load_state("ok").unwrap();
+        assert_eq!(ok.transitions[0].reason, "exited with code 0");
+
+        let mut created = make_state("new", "new");
+        created.status = VmState::Created;
+        manager.state_store.create(&created).unwrap();
+        assert_eq!(manager.prune().await.unwrap().len(), 3);
+        assert_eq!(manager.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_refuses_what_does_not_fit_the_kernel_cmdline() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.env = vec![format!("DATA={}", "x".repeat(2000))];
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("limited to 2047"), "{err}");
+        assert!(manager.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mycelium_is_only_used_when_asked_for() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.network_mode = None;
+        let network = manager.create(opts).await.unwrap().vm_config.network;
+        assert_eq!(network.mode, NetworkMode::Tap);
+        assert!(network.mycelium_peers.is_empty());
+
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.mycelium_peers = vec!["tcp://192.0.2.1:9651".into()];
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("needs --network mycelium"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn create_checks_the_user() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.user = Some("1000:app".into());
+        let state = manager.create(opts).await.unwrap();
+        assert!(state
+            .vm_config
+            .kernel
+            .cmdline
+            .contains(" chvm.user=1000:app"));
+        for user in ["a b", "a:", ":b", "a:b:c", "a\nb"] {
+            assert!(validate_user(user).is_err(), "{user:?}");
+        }
+    }
+
+    #[test]
+    fn names_are_restricted() {
+        for name in ["web", "0", "Web_1.a-b", &"a".repeat(63)] {
+            validate_name(name).unwrap();
+        }
+        for name in ["", "-f", ".x", "a b", "a/b", "ä", "a\n", &"a".repeat(64)] {
+            assert!(validate_name(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_uses_the_config_for_what_is_not_given() {
+        let (tmp, mut manager, mut opts) = creatable();
+        let kernel = opts.kernel_path.take();
+        manager.config.kernel_path = kernel.clone();
+        manager.config.default_vcpu = 3;
+        manager.config.default_memory_mb = 1024;
+        manager.config.default_network_mode = "none".into();
+        opts.network_mode = None;
+        let vm = manager.create(opts).await.unwrap().vm_config;
+        assert_eq!(Some(vm.kernel.path), kernel);
+        assert_eq!((vm.vcpu, vm.memory_mb), (3, 1024));
+        assert_eq!(vm.network.mode, NetworkMode::None);
+
+        let mut opts = create_options(&tmp.path().join("vmlinux"), &tmp.path().join("rootfs"));
+        opts.name = Some("vm2".into());
+        opts.vcpu = Some(0);
+        assert!(manager.create(opts).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn create_stores_a_checked_absolute_kernel() {
+        let (tmp, mut manager, mut opts) = creatable();
+        let indirect = tmp.path().join("rootfs/../vmlinux");
+        opts.kernel_path = Some(indirect.to_string_lossy().into());
+        let state = manager.create(opts).await.unwrap();
+        let kernel = tmp.path().canonicalize().unwrap().join("vmlinux");
+        assert_eq!(state.vm_config.kernel.path, kernel.to_string_lossy());
+
+        std::fs::write(&kernel, b"not a kernel").unwrap();
+        let mut opts = create_options(&kernel, &tmp.path().join("rootfs"));
+        opts.name = Some("vm2".into());
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("not a bootable kernel"), "{err}");
+    }
+
+    #[test]
+    fn only_an_unavailable_image_is_taken_from_a_local_runtime() {
+        use oci_distribution::errors::OciDistributionError as E;
+        let registry_error = |code: &str| {
+            let envelope = format!(r#"{{"errors":[{{"code":"{code}"}}]}}"#);
+            E::RegistryError {
+                envelope: serde_json::from_str(&envelope).unwrap(),
+                url: String::new(),
+            }
+        };
+        let server_error = |code| E::ServerError {
+            code,
+            url: String::new(),
+            message: String::new(),
+        };
+        let not_available = |e: E| is_not_available(&anyhow::Error::from(e).context("pull"));
+
+        assert!(not_available(registry_error("MANIFEST_UNKNOWN")));
+        assert!(not_available(registry_error("DENIED")));
+        assert!(not_available(E::UnauthorizedError { url: "".into() }));
+        assert!(not_available(server_error(404)));
+        assert!(!not_available(registry_error("TOOMANYREQUESTS")));
+        assert!(!not_available(server_error(503)));
+        assert!(!not_available(E::IoError(
+            std::io::ErrorKind::TimedOut.into()
+        )));
+        let mismatch = anyhow::anyhow!("digest mismatch").context("manifest verification failed");
+        assert!(!is_not_available(&mismatch));
+    }
+
     #[test]
     fn vm_events_returns_recorded_history() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path().join("chvm"));
-        let mut manager = VmManager::new(Config::default(), paths).unwrap();
+        let mut manager = test_manager(Config::default(), paths).unwrap();
 
         let mut state = make_state("vm1", "my-vm");
         manager.transition(&mut state, VmState::Running, "started");
-        manager.state_store.save(&state).unwrap();
+        manager.state_store.create(&state).unwrap();
 
         let events = manager.vm_events("vm1").unwrap();
         assert_eq!(events.len(), 1);
