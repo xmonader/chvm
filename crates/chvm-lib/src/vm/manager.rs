@@ -1070,7 +1070,9 @@ impl VmManager {
             && self.config.default_storage_backend == "virtiofs"
             && backend == "block"
         {
-            warn!(
+            // Normal with the kernel that `chvm setup` extracts from the host, so
+            // no reason to write to stderr on every run. `chvm doctor` tells.
+            info!(
                 kernel = kernel_path,
                 "Default virtiofs storage unavailable on this host, falling back to block"
             );

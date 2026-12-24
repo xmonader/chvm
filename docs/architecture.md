@@ -400,7 +400,7 @@ chvm includes a build script (`scripts/build-kernel.sh`) that produces a minimal
 
 ### VirtioFS as default storage
 
-The virtiofs backend creates an overlay filesystem over the cached rootfs and serves it via virtiofsd. The kernel boots with `root=rootfs rootfstype=virtiofs`, mounting the virtiofs share directly as root. There is no disk image to build or size. This requires a kernel with `CONFIG_FUSE_FS=y` and `CONFIG_VIRTIO_FS=y` — the custom kernel has these built-in, while the host-extracted kernel typically does not. If the kernel or `virtiofsd` is missing, chvm falls back to the block backend with a warning, unless virtiofs was asked for explicitly.
+The virtiofs backend creates an overlay filesystem over the cached rootfs and serves it via virtiofsd. The kernel boots with `root=rootfs rootfstype=virtiofs`, mounting the virtiofs share directly as root. There is no disk image to build or size. This requires a kernel with `CONFIG_FUSE_FS=y` and `CONFIG_VIRTIO_FS=y` — the custom kernel has these built-in, while the host-extracted kernel typically does not. If the kernel or `virtiofsd` is missing, chvm falls back to the block backend, which `chvm doctor` reports, unless virtiofs was asked for explicitly.
 
 ### Block device as alternative storage
 

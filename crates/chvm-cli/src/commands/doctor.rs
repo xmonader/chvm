@@ -200,7 +200,14 @@ fn check_kernel(config: &Config, paths: &Paths) -> Check {
         return match validate_bootable_kernel(path) {
             Ok(_) => {
                 let size = std::fs::metadata(path).map_or(0, |m| m.len());
-                Good(format!("OK ({}) - {}MB", path.display(), size / 1_048_576))
+                let mut text = format!("OK ({}) - {}MB", path.display(), size / 1_048_576);
+                if config.default_storage_backend == "virtiofs"
+                    && !KernelManager::new(&paths.kernels).kernel_supports_virtiofs_root(path)
+                {
+                    text +=
+                        "\n  It cannot boot from virtiofs, so VMs get block storage by default.";
+                }
+                Good(text)
             }
             Err(e) => Fail(format!("NOT USABLE ({}): {e}", path.display())),
         };
