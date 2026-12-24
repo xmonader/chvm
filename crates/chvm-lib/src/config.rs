@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use tracing::warn;
 
-use crate::paths::Paths;
 use crate::vm::state::NetworkMode;
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
@@ -9,9 +9,6 @@ const BYTES_PER_MB: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default = "default_base_dir")]
-    pub base_dir: PathBuf,
-
     #[serde(default = "default_vcpu")]
     pub default_vcpu: u32,
 
@@ -46,9 +43,6 @@ pub struct Config {
     pub default_mycelium_peers: Vec<String>,
 }
 
-fn default_base_dir() -> PathBuf {
-    Paths::resolve().base
-}
 fn default_vcpu() -> u32 {
     1
 }
@@ -74,7 +68,6 @@ fn default_mycelium_peers() -> Vec<String> {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            base_dir: default_base_dir(),
             default_vcpu: default_vcpu(),
             default_memory_mb: default_memory_mb(),
             kernel_path: None,
@@ -94,7 +87,7 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
             let data = std::fs::read_to_string(path)?;
-            let cfg: Config = serde_json::from_str(&data).map_err(|e| {
+            let cfg = Self::parse(&data, path.parent()).map_err(|e| {
                 anyhow::anyhow!(
                     "config at {} is invalid ({e}); fix or delete it",
                     path.display()
@@ -105,6 +98,18 @@ impl Config {
         } else {
             Ok(Config::default())
         }
+    }
+
+    fn parse(json: &str, data_dir: Option<&Path>) -> serde_json::Result<Self> {
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        // Older versions wrote this setting, but never used it.
+        let base_dir = value.as_object_mut().and_then(|o| o.remove("base_dir"));
+        if let Some(base_dir) = base_dir {
+            if base_dir.as_str().map(Path::new) != data_dir {
+                warn!(%base_dir, "Ignoring base_dir in config.json, set CHVM_HOME instead");
+            }
+        }
+        serde_json::from_value(value)
     }
 
     /// Reject nonsensical values that would otherwise only fail later at VM boot.
@@ -158,10 +163,6 @@ impl Config {
         crate::utils::atomic_write(path, data.as_bytes())?;
         crate::paths::chown_to_invoker(path);
         Ok(())
-    }
-
-    pub fn paths(&self) -> Paths {
-        Paths::new(self.base_dir.clone())
     }
 }
 
@@ -222,7 +223,6 @@ mod tests {
     #[test]
     fn test_config_serialization() {
         let config = Config {
-            base_dir: PathBuf::from("/test/base"),
             default_vcpu: 2,
             default_memory_mb: 1024,
             kernel_path: Some("/test/kernel".to_string()),
@@ -267,16 +267,11 @@ mod tests {
     }
 
     #[test]
-    fn test_paths_from_config() {
-        let config = Config {
-            base_dir: PathBuf::from("/custom/chvm"),
-            ..Config::default()
-        };
-
-        let paths = config.paths();
-        assert_eq!(paths.base, PathBuf::from("/custom/chvm"));
-        assert_eq!(paths.images, PathBuf::from("/custom/chvm/images"));
-        assert_eq!(paths.vms, PathBuf::from("/custom/chvm/vms"));
-        assert_eq!(paths.kernels, PathBuf::from("/custom/chvm/kernels"));
+    fn the_former_base_dir_is_ignored_but_unknown_settings_are_not() {
+        let parse = |json| Config::parse(json, None);
+        let config = parse(r#"{"base_dir": "/old", "default_vcpu": 3}"#).unwrap();
+        assert_eq!(config.default_vcpu, 3);
+        assert!(!serde_json::to_string(&config).unwrap().contains("base_dir"));
+        assert!(parse(r#"{"base_dirs": "/old"}"#).is_err());
     }
 }
