@@ -108,7 +108,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--disk-size <SIZE>`                 |                | Root disk size, `block` only (`2G`, `1536M`)         |
 | `--storage-quota <SIZE>`             |                | Limit on what the guest can write to its root filesystem, `virtiofs` only |
 | `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, or `none`           |
-| `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable) |
+| `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable); not without a network |
 | `-e, --env <NAME[=VALUE]>`           |                | Environment variable (repeatable), see [below](#environment-of-the-command) |
 | `--env-file <FILE>`                  |                | File of environment variables (repeatable), see [below](#environment-of-the-command) |
 | `-u, --user <USER[:GROUP]>`          | image's user   | User to run the command as, by name or ID            |
@@ -210,7 +210,7 @@ A foreground `chvm run` exits with the code of the guest's command. Other codes:
 
 | Code | Meaning |
 | ---- | ------- |
-| 125  | chvm, the VM or the guest init failed, for example because the image or `--user` does not exist |
+| 125  | chvm, the VM or the guest init failed, for example because the image or `--user` does not exist, or `-p` is used without a network (also from `chvm create`) |
 | 126  | The command cannot be executed |
 | 127  | The command was not found |
 | 128+n | The command was killed by signal n |
@@ -631,7 +631,7 @@ If no static IP is passed via the kernel cmdline, the guest init falls back to D
 
 ### Port Forwarding
 
-Use `-p HOST:GUEST` to forward host ports to guest ports. An optional `/tcp` or `/udp` suffix specifies the protocol (default: tcp):
+Use `-p HOST:GUEST` to forward host ports to guest ports. An optional `/tcp` or `/udp` suffix specifies the protocol (default: tcp). Ports need a network: `-p` with `--network none`, or with no `--network` while `default_network_mode` is `none`, is refused with exit code 125.
 
 ```bash
 chvm run -d --name web -p 8080:80 -p 8443:443 alpine:latest sleep 3600

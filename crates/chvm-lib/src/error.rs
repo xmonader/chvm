@@ -62,6 +62,10 @@ pub enum ChvmError {
     #[error("Invalid rootfs: {0}")]
     InvalidRootfs(String),
 
+    /// Options that cannot be used together.
+    #[error("{0}")]
+    Usage(String),
+
     #[error("{0}")]
     Other(String),
 }

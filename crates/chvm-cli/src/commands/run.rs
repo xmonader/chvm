@@ -45,6 +45,7 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
     let stdio = opts.stdio;
 
     // Create VM
+    manager.check_publish(&opts)?;
     announce_pull(manager, &args.vm);
     let state = manager.create(opts).await?;
     // In the foreground, the guest reports this.

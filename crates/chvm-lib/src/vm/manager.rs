@@ -307,6 +307,7 @@ impl VmManager {
         }
 
         network::validate_port_forwards(&opts.port_forwards)?;
+        self.check_publish(&opts)?;
 
         let mut vm_id = self.unused_vm_id();
         let mut name = opts.name.clone().unwrap_or_else(|| vm_id.clone());
@@ -373,6 +374,31 @@ impl VmManager {
         self.state_store.create(&state)?;
         info!(vm_id = %state.id, "VM created");
         Ok(state)
+    }
+
+    /// Refuse published ports for a VM without a network, where they would do
+    /// nothing. `create` does this too; calling it first spares a message about
+    /// pulling the image.
+    pub fn check_publish(&self, opts: &CreateOptions) -> Result<()> {
+        if opts.port_forwards.is_empty() || self.network_mode(opts) != NetworkMode::None {
+            return Ok(());
+        }
+        Err(ChvmError::Usage(match opts.network_mode {
+            Some(_) => "-p/--publish cannot be used with --network none: \
+                        a VM without a network has no port to forward to"
+                .into(),
+            None => format!(
+                "-p/--publish needs a network, but default_network_mode in {} is \"none\": \
+                 add --network tap, or leave out -p",
+                self.paths.config_file.display()
+            ),
+        }))
+    }
+
+    /// The network mode asked for, or else the configured one.
+    fn network_mode(&self, opts: &CreateOptions) -> NetworkMode {
+        opts.network_mode
+            .unwrap_or_else(|| self.config.default_network_mode.parse().unwrap_or_default())
     }
 
     /// The program that a VM which has never been started is to run, if it does
@@ -922,9 +948,7 @@ impl VmManager {
         image_config: Option<oci::ImageConfig>,
         vm_dir: &Path,
     ) -> Result<VmConfig> {
-        let net_mode = opts
-            .network_mode
-            .unwrap_or_else(|| self.config.default_network_mode.parse().unwrap_or_default());
+        let net_mode = self.network_mode(opts);
         if net_mode != NetworkMode::Mycelium && !opts.mycelium_peers.is_empty() {
             return Err(ChvmError::ConfigError(format!(
                 "--mycelium-peers needs --network mycelium, but the network mode is {net_mode}"
@@ -3033,6 +3057,30 @@ mod tests {
         opts.port_forwards = vec!["80:80".parse().unwrap(), "80:81".parse().unwrap()];
         let err = manager.create(opts).await.unwrap_err();
         assert!(err.to_string().contains("published twice"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn create_refuses_published_ports_without_a_network() {
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.port_forwards = vec!["8080:80".parse().unwrap()];
+
+        // The flag wins over the config.
+        manager.config.default_network_mode = "none".into();
+        opts.network_mode = Some(NetworkMode::Tap);
+        manager.check_publish(&opts).unwrap();
+
+        opts.network_mode = Some(NetworkMode::None);
+        let err = manager.check_publish(&opts).unwrap_err().to_string();
+        assert!(err.contains("--network none"), "{err}");
+
+        // From the config, which the message has to name.
+        opts.network_mode = None;
+        let err = manager.create(opts).await.unwrap_err();
+        assert!(matches!(err, ChvmError::Usage(_)), "{err}");
+        let err = err.to_string();
+        assert!(err.contains("default_network_mode"), "{err}");
+        assert!(err.contains("config.json"), "{err}");
+        assert_eq!(vm_dirs(&manager), 0);
     }
 
     #[tokio::test]
