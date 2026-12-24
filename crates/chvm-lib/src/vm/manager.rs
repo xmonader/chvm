@@ -269,24 +269,25 @@ impl VmManager {
                 Ok(cached)
             }
             Err(registry_err) => {
-                // Registry pull failed — try local container runtimes (docker, podman)
-                if let Some(runtime) = oci::docker_import::find_local_runtime(image_ref) {
-                    info!(
-                        image = image_ref,
-                        runtime = runtime,
-                        "Registry pull failed, importing from local {runtime}"
-                    );
-                    let result = oci::docker_import::import_from_local(
-                        runtime,
-                        image_ref,
-                        &self.paths.images,
-                    )
-                    .map_err(|e| ChvmError::OciError(format!("{runtime} import failed: {e}")))?;
-                    let cached = self.image_cache.add(&result)?;
-                    Ok(cached)
-                } else {
-                    Err(ChvmError::OciError(registry_err.to_string()))
-                }
+                // Images built locally are not in any registry.
+                let runtime = Some(&registry_err)
+                    .filter(|e| is_not_available(e))
+                    .and_then(|_| oci::docker_import::find_local_runtime(image_ref));
+                let Some(runtime) = runtime else {
+                    return Err(ChvmError::OciError(format!("{registry_err:#}")));
+                };
+                info!(
+                    image = image_ref,
+                    runtime = runtime,
+                    "Not available from the registry, importing from local {runtime}"
+                );
+                let result = oci::docker_import::import_from_local(
+                    runtime,
+                    image_ref,
+                    &self.paths.images,
+                )
+                .map_err(|e| ChvmError::OciError(format!("{runtime} import failed: {e:#}")))?;
+                self.image_cache.add(&result)
             }
         }
     }
@@ -1656,6 +1657,32 @@ fn signal_vmm(pid: i32, api_socket: &str, signal: Signal) {
 
 fn volume_tag(index: usize) -> String {
     format!("mount{index}")
+}
+
+/// Whether a pull failed because the registry does not have the image or does
+/// not let us have it; registries often do not tell which. After anything else,
+/// in particular a failed verification, using a local image of the same name
+/// would hide that something is wrong.
+fn is_not_available(error: &anyhow::Error) -> bool {
+    use oci_distribution::errors::{OciDistributionError as E, OciErrorCode as Code};
+    let is_absent = |code: &Code| {
+        matches!(
+            code,
+            Code::Unauthorized | Code::Denied | Code::ManifestUnknown | Code::NameUnknown
+        )
+    };
+    match error.chain().find_map(|cause| cause.downcast_ref::<E>()) {
+        Some(E::RegistryError { envelope, .. }) => {
+            envelope.errors.iter().any(|e| is_absent(&e.code))
+        }
+        Some(E::ServerError { code, .. }) => matches!(code, 401 | 403 | 404),
+        Some(
+            E::AuthenticationFailure(_)
+            | E::UnauthorizedError { .. }
+            | E::ImageManifestNotFoundError(_),
+        ) => true,
+        _ => false,
+    }
 }
 
 /// Kernel parameters for the guest's network, each with a space before it.
@@ -3270,6 +3297,36 @@ mod tests {
         opts.name = Some("vm2".into());
         let err = manager.create(opts).await.unwrap_err().to_string();
         assert!(err.contains("not a bootable kernel"), "{err}");
+    }
+
+    #[test]
+    fn only_an_unavailable_image_is_taken_from_a_local_runtime() {
+        use oci_distribution::errors::OciDistributionError as E;
+        let registry_error = |code: &str| {
+            let envelope = format!(r#"{{"errors":[{{"code":"{code}"}}]}}"#);
+            E::RegistryError {
+                envelope: serde_json::from_str(&envelope).unwrap(),
+                url: String::new(),
+            }
+        };
+        let server_error = |code| E::ServerError {
+            code,
+            url: String::new(),
+            message: String::new(),
+        };
+        let not_available = |e: E| is_not_available(&anyhow::Error::from(e).context("pull"));
+
+        assert!(not_available(registry_error("MANIFEST_UNKNOWN")));
+        assert!(not_available(registry_error("DENIED")));
+        assert!(not_available(E::UnauthorizedError { url: "".into() }));
+        assert!(not_available(server_error(404)));
+        assert!(!not_available(registry_error("TOOMANYREQUESTS")));
+        assert!(!not_available(server_error(503)));
+        assert!(!not_available(E::IoError(
+            std::io::ErrorKind::TimedOut.into()
+        )));
+        let mismatch = anyhow::anyhow!("digest mismatch").context("manifest verification failed");
+        assert!(!is_not_available(&mismatch));
     }
 
     #[test]
