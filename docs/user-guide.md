@@ -102,7 +102,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | Option                               | Default        | Description                                          |
 | ------------------------------------ | -------------- | ---------------------------------------------------- |
 | `--name <NAME>`                      | auto-generated | VM name                                              |
-| `--cpus <N>`                         | 1              | Number of vCPUs                                      |
+| `--cpus <N>`                         | 1              | Number of vCPUs, at most the CPUs of the host        |
 | `--memory <SIZE>`                    | 512            | Memory in MB, or with a suffix: `512m`, `1g`         |
 | `--storage <TYPE>`                   | virtiofs       | Storage backend: `block` or `virtiofs`               |
 | `--disk-size <SIZE>`                 |                | Root disk size, `block` only (`2G`, `1536M`)         |

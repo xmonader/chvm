@@ -39,5 +39,7 @@ rc=0
 output=$(run_fg --rm --memory 16 --name "${TEST_PREFIX}-tiny" alpine:latest true 2>&1) || rc=$?
 assert_eq "Too little memory for the kernel is refused" 125 "$rc"
 assert_contains "The error names the minimum" "needs at least" "$output"
+assert_failure "More vCPUs than the host has CPUs are refused" \
+    "$CHVM" create --network none --cpus 100000 --name "${TEST_PREFIX}-cpus" alpine:latest
 
 test_end

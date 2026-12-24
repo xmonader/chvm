@@ -957,6 +957,7 @@ impl VmManager {
         if let Some(user) = &vm_config.init.user {
             validate_user(user)?;
         }
+        check_vcpus(vm_config.vcpu, online_cpus())?;
         check_memory(&vm_config)?;
         hypervisor::cmdline::check_length(&expected_cmdline(&vm_config))?;
         Ok(vm_config)
@@ -1468,6 +1469,27 @@ fn validate_storage_options(storage_backend: &str, opts: &CreateOptions) -> Resu
             "invalid storage backend: {other}"
         ))),
     }
+}
+
+/// More vCPUs than CPUs can never run at the same time. The guest would only
+/// get slower, with vCPUs that wait for others which are not running.
+fn check_vcpus(vcpu: u32, host_cpus: u32) -> Result<()> {
+    if vcpu > host_cpus {
+        return Err(ChvmError::ConfigError(format!(
+            "{vcpu} vCPUs are more than this host has CPUs ({host_cpus})"
+        )));
+    }
+    Ok(())
+}
+
+/// The CPUs of the host, whether this process may use them or not.
+fn online_cpus() -> u32 {
+    // SAFETY: sysconf(3) has no preconditions.
+    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    u32::try_from(cpus)
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(u32::MAX)
 }
 
 /// Refuse less memory than the kernel needs to be loaded.
@@ -3259,6 +3281,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_vm_has_at_most_the_cpus_of_the_host() {
+        check_vcpus(4, 4).unwrap();
+        let (_tmp, mut manager, mut opts) = creatable();
+        opts.vcpu = Some(online_cpus() + 1);
+        let err = manager.create(opts).await.unwrap_err().to_string();
+        assert!(err.contains("more than this host has"), "{err}");
+    }
+
+    #[tokio::test]
     async fn memory_that_does_not_fit_the_kernel_is_refused() {
         let (tmp, mut manager, mut opts) = creatable();
         let kernel = tmp.path().join("vmlinux");
@@ -3306,13 +3337,14 @@ mod tests {
         let (tmp, mut manager, mut opts) = creatable();
         let kernel = opts.kernel_path.take();
         manager.config.kernel_path = kernel.clone();
-        manager.config.default_vcpu = 3;
+        let vcpu = online_cpus().min(3);
+        manager.config.default_vcpu = vcpu;
         manager.config.default_memory_mb = 1024;
         manager.config.default_network_mode = "none".into();
         opts.network_mode = None;
         let vm = manager.create(opts).await.unwrap().vm_config;
         assert_eq!(Some(vm.kernel.path), kernel);
-        assert_eq!((vm.vcpu, vm.memory_mb), (3, 1024));
+        assert_eq!((vm.vcpu, vm.memory_mb), (vcpu, 1024));
         assert_eq!(vm.network.mode, NetworkMode::None);
 
         let mut opts = create_options(&tmp.path().join("vmlinux"), &tmp.path().join("rootfs"));
