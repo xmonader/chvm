@@ -4,7 +4,7 @@ use std::process::Command;
 
 use crate::cli::DoctorArgs;
 use chvm_lib::config::Config;
-use chvm_lib::hypervisor::process::find_ch_binary;
+use chvm_lib::hypervisor::process::{find_ch_binary, is_vmm};
 use chvm_lib::network::exec::{
     device_exists, ebtables_available, list_rules, remove_device, remove_rule, Removal,
 };
@@ -224,14 +224,7 @@ fn is_running(state: &RuntimeState, dry_run: bool) -> bool {
 }
 
 fn vmm_alive(state: &RuntimeState) -> bool {
-    let Some(socket) = state.vm_config.api_socket_path() else {
-        return false;
-    };
-    state.vmm_pid > 0
-        && std::fs::read(format!("/proc/{}/cmdline", state.vmm_pid)).is_ok_and(|raw| {
-            let cmdline = String::from_utf8_lossy(&raw);
-            cmdline.contains("cloud-hypervisor") && cmdline.contains(&socket)
-        })
+    (state.vm_config.api_socket_path()).is_some_and(|socket| is_vmm(state.vmm_pid, &socket))
 }
 
 fn vm_ip(state: &RuntimeState) -> Option<&str> {
