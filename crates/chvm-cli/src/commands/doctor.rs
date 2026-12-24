@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -15,6 +16,7 @@ use chvm_lib::network::rules::{stale_ips, tap_device_name};
 use chvm_lib::network::{teardown_owned, TeardownOutcome};
 use chvm_lib::paths::Paths;
 use chvm_lib::permissions::is_root;
+use chvm_lib::storage::block::{remove_unreferenced_base_image, unreferenced_base_images};
 use chvm_lib::storage::image::find_chvm_init;
 use chvm_lib::storage::overlay::qemu_img;
 use chvm_lib::storage::virtiofs::find_virtiofsd_path;
@@ -387,6 +389,9 @@ async fn gc_cleanup(dry_run: bool) -> anyhow::Result<()> {
         eprintln!("Warning: Network cleanup incomplete: {e}");
     }
     gc_orphaned_virtiofsd(&mut store, &scope, &vms_dir, dry_run);
+    if let Err(e) = gc_base_images(&base_dir, dry_run) {
+        eprintln!("Warning: Base image cleanup incomplete: {e:#}");
+    }
 
     // Reconcile ownership: under sudo/doas, root-owned files accumulate in the
     // user's data dir and lock out non-root read commands. Hand them
@@ -602,6 +607,31 @@ fn gc_orphaned_virtiofsd(store: &mut StateStore, scope: &GcScope, vms_dir: &Path
     if found == 0 {
         println!("No orphaned virtiofsd found");
     }
+}
+
+/// Delete shared base images that no VM's disk refers to. They only save time:
+/// the next VM of the same image builds its base again.
+fn gc_base_images(data_dir: &Path, dry_run: bool) -> anyhow::Result<()> {
+    let mut found = false;
+    for base in unreferenced_base_images(data_dir)? {
+        // The files are sparse.
+        let bytes = std::fs::metadata(&base).map_or(0, |m| m.blocks() * 512);
+        // False if a VM started to use it meanwhile.
+        if !dry_run && !remove_unreferenced_base_image(data_dir, &base)? {
+            continue;
+        }
+        found = true;
+        let verb = if dry_run { "Would remove" } else { "Removed" };
+        println!(
+            "{verb} unused base image {} ({}MB)",
+            base.display(),
+            bytes / 1_048_576
+        );
+    }
+    if !found {
+        println!("No unused base images found");
+    }
+    Ok(())
 }
 
 /// VM whose virtiofsd has this command line: the component below `vms_dir` in
