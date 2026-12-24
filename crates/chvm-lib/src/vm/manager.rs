@@ -323,6 +323,15 @@ impl VmManager {
         self.state_store.ensure_all_readable()?;
         self.state_store.ensure_distinct(&vm_id, &name)?;
 
+        if let Some(digest) = &image_digest {
+            self.image_cache = oci::ImageCache::new(&self.paths.images)?;
+            if self.image_cache.get(digest).is_err() {
+                return Err(ChvmError::ImageNotFound(format!(
+                    "{image_ref} (it was removed while the VM was being created)"
+                )));
+            }
+        }
+
         let state = RuntimeState {
             id: vm_id,
             name,
@@ -784,7 +793,11 @@ impl VmManager {
     }
 
     pub fn remove_image(&mut self, image: &str) -> Result<oci::RemovedImage> {
+        // No VM may be created from the image between the check and the removal.
+        let _global = self.state_store.global_lock()?;
+        self.state_store.reload()?;
         self.state_store.ensure_all_readable()?;
+        self.image_cache = oci::ImageCache::new(&self.paths.images)?;
         let cached = self.image_cache.get(image)?;
         let dependents: Vec<String> = self
             .state_store
@@ -2241,17 +2254,13 @@ mod tests {
         assert!(err.contains("unsupported ELF machine"));
     }
 
-    #[test]
-    fn remove_image_rejects_digest_still_referenced_by_vm() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let paths = crate::paths::Paths::new(temp_dir.path().join("chvm"));
-        paths.ensure_dirs().unwrap();
-        let config = Config::default();
-        let mut manager = test_manager(config, paths.clone()).unwrap();
-
+    /// Put an image with an extracted rootfs into the cache.
+    fn add_image(manager: &mut VmManager) -> &'static str {
         let digest = "sha256:123456";
-        let digest_key = crate::oci::registry::sanitize_digest(digest);
-        let image_dir = paths.images.join(&digest_key);
+        let image_dir = manager
+            .paths
+            .images
+            .join(crate::oci::registry::sanitize_digest(digest));
         std::fs::create_dir_all(&image_dir).unwrap();
         let layer_path = image_dir.join("layer.tar.gz");
         std::fs::write(&layer_path, b"layer").unwrap();
@@ -2265,13 +2274,49 @@ mod tests {
                 cache_dir: image_dir,
             })
             .unwrap();
+        digest
+    }
 
+    #[test]
+    fn remove_image_sees_vms_created_by_other_processes() {
+        let (_tmp, mut manager, _) = creatable();
+        let digest = add_image(&mut manager);
+        let mut other = test_manager(Config::default(), manager.paths.clone()).unwrap();
         let mut state = make_state("vm123", "web");
         state.image_digest = Some(digest.to_string());
-        manager.state_store.create(&state).unwrap();
+        other.state_store.create(&state).unwrap();
 
         let result = manager.remove_image("ubuntu:24.04");
         assert!(matches!(result, Err(ChvmError::ImageInUse(_))));
+
+        // Nor is anything removed while it is unknown what a VM uses.
+        let state_file = manager.paths.vm_dir("vm123").join("state.json");
+        std::fs::write(state_file, b"{").unwrap();
+        assert!(manager.remove_image("ubuntu:24.04").is_err());
+        assert!(manager.image_cache.get(digest).is_ok());
+    }
+
+    #[tokio::test]
+    async fn create_notices_an_image_removed_meanwhile() {
+        let (tmp, mut manager, mut opts) = creatable();
+        let digest = add_image(&mut manager);
+        // What this process has loaded says that the rootfs is ready.
+        let index = manager.paths.images.join("index.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+        for image in json["images"].as_object_mut().unwrap().values_mut() {
+            image["rootfs_path"] = tmp.path().join("rootfs").to_string_lossy().into();
+        }
+        std::fs::write(&index, json.to_string()).unwrap();
+        let mut stale = test_manager(Config::default(), manager.paths.clone()).unwrap();
+        manager.remove_image(digest).unwrap();
+        std::fs::create_dir_all(tmp.path().join("rootfs/bin")).unwrap();
+
+        opts.rootfs_path = None;
+        opts.image_ref = Some("ubuntu:24.04".into());
+        let result = stale.create(opts).await;
+        assert!(matches!(result, Err(ChvmError::ImageNotFound(_))));
+        assert!(stale.list().is_empty());
     }
 
     // FSM transition helper tests
