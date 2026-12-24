@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::stat::Mode;
 
+/// Directories that only their owner (and root) may enter. They hold root
+/// filesystems of images and guests, whose setuid programs any other user of
+/// the host could run, and the environment and output of VMs.
+const PRIVATE_DIRS: &[&str] = &["images", "base-images", "vms"];
+
 /// Standard directory layout for CHVM data.
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -61,6 +66,9 @@ impl Paths {
             // invoking user so a later non-root `chvm list/logs` isn't locked
             // out of its own state by root-owned files.
             chown_to_invoker(dir);
+        }
+        for name in PRIVATE_DIRS {
+            make_private(&self.base.join(name))?;
         }
         Ok(())
     }
@@ -138,6 +146,30 @@ pub fn chown_data_dir_to_invoker(base: &Path) {
         return;
     };
     walk_data_dir(base, &mut |_, fd| chown_fd(fd, uid, gid));
+}
+
+/// Close `dir` to other users, also one from an older chvm. Without root this
+/// is best effort: a reader of somebody else's data dir cannot change it.
+fn make_private(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (fd, kind) = match open_nofollow(None, dir.as_os_str()) {
+        Err(nix::errno::Errno::ENOENT) => return Ok(()),
+        result => result?,
+    };
+    if !kind.is_dir() {
+        // Moved elsewhere by the user, whose choice of permissions it is.
+        tracing::debug!(dir = %dir.display(), "Not a directory, leaving its permissions alone");
+        return Ok(());
+    }
+    if kind.mode & 0o7777 == 0o700 {
+        return Ok(());
+    }
+    // fchmod does not work on O_PATH descriptors.
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+        Err(e) if crate::permissions::is_root() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Change the owner of the exact inode behind `fd`. Going through the
@@ -320,6 +352,33 @@ mod tests {
         assert!(paths.cache.exists());
         assert!(paths.logs.exists());
         assert!(paths.kernels.exists());
+    }
+
+    #[test]
+    fn guest_filesystems_are_closed_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths::new(tmp.path().join("chvm"));
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        // As older versions created them.
+        for name in PRIVATE_DIRS {
+            let dir = paths.base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        paths.ensure_dirs().unwrap();
+        for name in PRIVATE_DIRS {
+            assert_eq!(mode(&paths.base.join(name)), 0o700, "{name}");
+        }
+
+        // The target of a symlink is not ours to change.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir(&paths.images).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &paths.images).unwrap();
+        paths.ensure_dirs().unwrap();
+        assert_eq!(mode(&elsewhere), 0o755);
     }
 
     #[test]
