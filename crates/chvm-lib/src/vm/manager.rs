@@ -210,6 +210,8 @@ impl VmManager {
             return Ok(false);
         };
         let Some(mut state) = self.state_store.reload_vm(vm_id)? else {
+            // Removed meanwhile, and locking it has made the file again.
+            self.state_store.remove_lock_files(vm_id);
             return Ok(false);
         };
         if state.start_in_progress {
