@@ -28,6 +28,7 @@ fn main() {
     }
 
     signal::install_panic_hook();
+    signal::announce_exit_key();
     println!("[init] CHVM guest init starting...");
 
     // Set PATH early

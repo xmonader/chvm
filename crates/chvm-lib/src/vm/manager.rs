@@ -8,6 +8,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::Config;
 use crate::kernel::KernelManager;
 
+use crate::console::exit_code;
 use crate::error::{ChvmError, Result};
 use crate::hypervisor;
 use crate::hypervisor::process::{find_vmms, is_vmm};
@@ -26,9 +27,12 @@ pub use crate::vm::store::StateStore;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Stopping and removing wait for a start that is still in progress.
 const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long `stop` lets the guest shut down by default. The guest itself gives
-/// its workload 10 seconds and everything else another 4.
+/// How long `stop` lets the guest shut down by default.
 pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(20);
+/// The guest is told to be done within the time given to `stop`. This is how
+/// much longer it may take, on a busy host or with much data to sync, before it
+/// is forced.
+const STOP_MARGIN: Duration = Duration::from_secs(2);
 /// How long the guest may take to acknowledge a shutdown request.
 const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the VMM may take to exit after it has agreed to, or on SIGTERM.
@@ -382,6 +386,8 @@ impl VmManager {
         }
 
         info!(vm_id = %state.id, "Starting VM");
+        // Whatever becomes of this start, it is no longer the last run's.
+        state.exit_code = None;
 
         let vm_dir = self.paths.vm_dir(&state.id);
         if let Err(e) = self.launch(&mut state, &vm_dir).await {
@@ -453,7 +459,6 @@ impl VmManager {
         // A completed start cancels any stop request recorded by an earlier
         // stop that never finished (e.g. chvm crashed mid-stop).
         state.stop_requested = false;
-        state.exit_code = None;
         self.transition(state, VmState::Running, "started");
         state.started_at = Some(Utc::now());
         self.state_store.save(state)
@@ -1363,23 +1368,10 @@ pub(crate) fn exit_outcome(
     }
 }
 
-/// The exit code in the console log of a run that has ended.
-pub(crate) fn read_exit_code(log: &Path) -> Option<i32> {
-    use std::io::{Read, Seek, SeekFrom};
-    // It is the last thing the guest writes, and the log can be huge.
-    const TAIL: u64 = 64 * 1024;
-    let mut log = std::fs::File::open(log).ok()?;
-    let len = log.metadata().ok()?.len();
-    log.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
-    let mut tail = Vec::new();
-    log.read_to_end(&mut tail).ok()?;
-    crate::console::parse_exit_code(&tail)
-}
-
 /// Apply the status of a VM whose VMM is gone to `state`, in memory only.
 fn apply_exit(state: &mut RuntimeState) {
     let log = state.vm_config.log_path.as_deref();
-    state.exit_code = log.and_then(|log| read_exit_code(Path::new(log)));
+    state.exit_code = log.and_then(|log| exit_code::read(Path::new(log)));
     let (to, reason) = exit_outcome(state.stop_requested, state.vmm_pid, state.exit_code);
     if fsm::transition_allowed(state.status, to) {
         state.record_transition(to, &reason);
@@ -1787,8 +1779,8 @@ async fn terminate_vmm(state: &RuntimeState, timeout: Duration) -> Result<bool> 
     // The workload gets SIGTERM and the filesystems are synced.
     if !timeout.is_zero() {
         let ack_timeout = timeout.min(GUEST_ACK_TIMEOUT);
-        match crate::vsock::request_guest_shutdown(Path::new(&vsock), ack_timeout).await {
-            Ok(()) if gone_within(timeout).await => return Ok(true),
+        match crate::vsock::request_guest_shutdown(Path::new(&vsock), timeout, ack_timeout).await {
+            Ok(()) if gone_within(timeout + STOP_MARGIN).await => return Ok(true),
             Ok(()) => warn!(vm_id = %state.id, "Guest did not power off in time, forcing it"),
             Err(e) => warn!(vm_id = %state.id, error = %e, "Cannot stop the guest gracefully"),
         }
@@ -2884,11 +2876,13 @@ mod tests {
         // The network of an earlier run cannot be removed.
         let mut state = created.clone();
         state.status = VmState::Stopped;
+        state.exit_code = Some(3);
         state.network_ownership = Some(stuck_ownership("192.168.200.2/24"));
         manager.state_store.save(&state).unwrap();
         manager.start("vm").await.unwrap_err();
         let failed = manager.state_store.load_state(&created.id).unwrap();
         assert_eq!(failed.status, VmState::Failed);
+        assert_eq!(failed.exit_code, None);
         assert!(failed.network_ownership.is_some());
         let reason = &failed.transitions.last().unwrap().reason;
         assert!(reason.contains("not this VM's TAP device"), "{reason}");
@@ -3130,11 +3124,22 @@ mod tests {
         for (id, log, status, code) in [
             (
                 "ok",
-                &b"hi\xff\nCHVM_EXIT_CODE=0\n"[..],
+                &b"CHVM_EXIT_KEY=0123456789abcdef\nhi\xff\nCHVM_EXIT_CODE=0123456789abcdef:0\n"[..],
                 VmState::Stopped,
                 Some(0),
             ),
-            ("bad", b"CHVM_EXIT_CODE=3\r\n", VmState::Stopped, Some(3)),
+            (
+                "bad",
+                b"CHVM_EXIT_KEY=0123456789abcdef\r\nCHVM_EXIT_CODE=0123456789abcdef:3\r\n",
+                VmState::Stopped,
+                Some(3),
+            ),
+            (
+                "forged",
+                b"CHVM_EXIT_KEY=0123456789abcdef\nCHVM_EXIT_CODE=0\nKernel panic\n",
+                VmState::Failed,
+                None,
+            ),
             ("crash", b"Kernel panic\n", VmState::Failed, None),
         ] {
             let mut state = dead_running_state(&tmp, id, id);
@@ -3152,7 +3157,7 @@ mod tests {
         let mut created = make_state("new", "new");
         created.status = VmState::Created;
         manager.state_store.create(&created).unwrap();
-        assert_eq!(manager.prune().await.unwrap().len(), 3);
+        assert_eq!(manager.prune().await.unwrap().len(), 4);
         assert_eq!(manager.list().len(), 1);
     }
 

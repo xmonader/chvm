@@ -24,12 +24,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::console::exit_code;
 use crate::error::{ChvmError, Result};
 use crate::hypervisor::process::is_vmm;
 use crate::oci::{CachedImage, ImageCache};
 use crate::paths::{create_private_dir, set_dir_access, Paths};
 use crate::permissions::{access_group, read_denied, set_access};
-use crate::vm::manager::{exit_outcome, read_exit_code};
+use crate::vm::manager::exit_outcome;
 use crate::vm::state::{
     MountConfig, NetworkMode, NetworkState, PortForward, RootfsType, RuntimeState,
     TransitionRecord, VmState,
@@ -453,7 +454,7 @@ impl Published {
         if vm.status != VmState::Running || !vmm_is_gone(&vm) {
             return vm;
         }
-        vm.exit_code = read_exit_code(&self.layout.log(&vm.id));
+        vm.exit_code = exit_code::read(&self.layout.log(&vm.id));
         vm.status = exit_outcome(vm.stop_requested, vm.vmm_pid, vm.exit_code).0;
         vm.status_since = None;
         if let Some(network) = &mut vm.network_state {
@@ -562,7 +563,8 @@ mod tests {
         assert_eq!(published.vm("abc").unwrap().status, VmState::Failed);
 
         let log = paths.vm_dir("abc").join("console.log");
-        std::fs::write(log, "bye\nCHVM_EXIT_CODE=3\n").unwrap();
+        let output = "CHVM_EXIT_KEY=0123456789abcdef\nbye\nCHVM_EXIT_CODE=0123456789abcdef:3\n";
+        std::fs::write(log, output).unwrap();
         store.save(&state).unwrap();
         let seen = published.vm("abc").unwrap();
         assert_eq!((seen.status, seen.exit_code), (VmState::Stopped, Some(3)));

@@ -5,16 +5,15 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+use chvm_lib::console::exit_code::{is_marker, may_become_marker};
 use chvm_lib::vm::state::RuntimeState;
 use chvm_lib::vm::VmManager;
 
-/// The line guest init reports the exit code with. It is meant for chvm.
-const EXIT_MARKER: &[u8] = b"CHVM_EXIT_CODE=";
 /// Most to read at once, so that a huge log is not held in memory.
 const CHUNK: u64 = 1024 * 1024;
 
 /// A console log, read from its beginning in raw bytes and without the exit
-/// marker. Continues with the new log if the VM is started again.
+/// markers. Continues with the new log if the VM is started again.
 pub struct ConsoleLog {
     path: PathBuf,
     file: Option<File>,
@@ -76,7 +75,7 @@ impl ConsoleLog {
     }
 }
 
-/// Drops lines consisting of the exit marker. Everything else passes at once,
+/// Drops lines consisting of an exit marker. Everything else passes at once,
 /// including unfinished lines such as prompts, unless they may still turn out
 /// to be a marker.
 #[derive(Default)]
@@ -108,40 +107,24 @@ impl MarkerFilter {
     }
 }
 
-fn is_marker(line: &[u8]) -> bool {
-    line.strip_prefix(EXIT_MARKER).is_some_and(|value| {
-        let value = value.trim_ascii_end();
-        !value.is_empty() && value.iter().all(u8::is_ascii_digit)
-    })
-}
-
-fn may_become_marker(start: &[u8]) -> bool {
-    match start.strip_prefix(EXIT_MARKER) {
-        Some(value) => {
-            let digits = value.strip_suffix(b"\r").unwrap_or(value);
-            digits.len() <= 3 && digits.iter().all(u8::is_ascii_digit)
-        }
-        None => EXIT_MARKER.starts_with(start),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_marker_lines_are_dropped_however_the_log_is_cut() {
-        let log = b"boot\xff\r\nCHVM_EXIT\nx CHVM_EXIT_CODE=1\nCHVM_EXIT_CODE=12x\n\n\
-                    CHVM_EXIT_CODE=0\r\n[init] off\nCHVM_EXIT_CODE=7\n$ ";
-        let expected = b"boot\xff\r\nCHVM_EXIT\nx CHVM_EXIT_CODE=1\nCHVM_EXIT_CODE=12x\n\n\
-                         [init] off\n$ ";
+        let code = "CHVM_EXIT_CODE=0123456789abcdef:0";
+        let near = format!("CHVM_EXIT\nx {code}\n{code}0x\nCHVM_EXIT_CODE=12\n{code}-\n\n");
+        let key = "CHVM_EXIT_KEY=0123456789abcdef";
+        let log = format!("boot\r\n{key}\r\n{near}{code}\r\n[init] off\n{code}\n$ ");
+        let (log, expected) = (log.as_bytes(), format!("boot\r\n{near}[init] off\n$ "));
         for size in 1..log.len() {
             let mut filter = MarkerFilter::default();
             let mut output = Vec::new();
             for chunk in log.chunks(size) {
                 filter.push(chunk, &mut output);
             }
-            assert_eq!(output, expected, "chunks of {size}");
+            assert_eq!(output, expected.as_bytes(), "chunks of {size}");
         }
     }
 
@@ -151,8 +134,9 @@ mod tests {
         let mut output = Vec::new();
         filter.push(b"login: ", &mut output);
         assert_eq!(output, b"login: ");
-        filter.push(b"CHVM_EXIT_CODE=1\n", &mut output);
-        assert_eq!(output, b"login: CHVM_EXIT_CODE=1\n");
+        let marker = b"CHVM_EXIT_CODE=0123456789abcdef:1\n";
+        filter.push(marker, &mut output);
+        assert_eq!(output, [b"login: ", &marker[..]].concat());
     }
 
     #[test]
