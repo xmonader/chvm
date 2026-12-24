@@ -172,22 +172,24 @@ Communicates with Cloud Hypervisor via its REST API over a Unix domain socket. U
 4. `/usr/local/bin/cloud-hypervisor`
 5. `/usr/bin/cloud-hypervisor`
 
-**Launch arguments** assembled for Cloud Hypervisor:
+**Launch.** The command line of Cloud Hypervisor, which every user of the host can read, only says where its sockets and logs are:
 
 ```
-cloud-hypervisor
-  --api-socket <vm_dir>/api.sock
-  --cpus boot=<N>
-  --memory size=<M>M,shared=on
-  --kernel <kernel_path>
-  --cmdline "<kernel cmdline>"
-  --disk path=<rootfs.qcow2>,image_type=qcow2,backing_files=on  # block backend
-  --console file=<vm_dir>/boot/console.log
-  --serial pty
-  --net tap=<tap_device>,mac=<mac>
-  --vsock cid=<cid>,socket=<vm_dir>/vsock.sock
-  --fs tag=mount0,socket=<sock>         # virtiofs root and volume mounts
-  --log-file <vm_dir>/cloud-hypervisor.log
+cloud-hypervisor --api-socket <vm_dir>/api.sock --log-file <vm_dir>/cloud-hypervisor.log
+```
+
+The VM is then described and booted over the API socket, which only root can use (`PUT /api/v1/vm.create`, then `vm.boot`). The kernel command line, with the command and the environment, is part of that description:
+
+```
+payload  { kernel, cmdline }
+cpus     { boot_vcpus, max_vcpus }
+memory   { size, shared: true }
+disks    [ { path, image_type: "Qcow2", backing_files: true } ]   # block backend
+fs       [ { tag, socket } ]                                      # virtiofs root and volume mounts
+net      [ { tap, mac } ]
+console  { mode: "File", file: <vm_dir>/boot/console.log }
+serial   { mode: "Pty" }
+vsock    { cid, socket: <vm_dir>/vsock.sock }
 ```
 
 Cloud Hypervisor runs in its own session, so `Ctrl+C` in the terminal does not reach it. Its PID is persisted before anything else, then the launcher waits until `vm.info` reports the state `Running`. If the process exits first, or 30 seconds pass, it is killed and the end of its output is part of the error.

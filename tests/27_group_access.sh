@@ -22,6 +22,12 @@ mode() { stat -c %a "$1"; }
 for dir in images base-images vms kernels "vms/$id"; do
     assert_eq "$dir is closed to others" 700 "$(mode "$CHVM_HOME/$dir")"
 done
+# Every user of the host can read the command lines of its processes.
+processes=$(ps -ww -eo args= | grep -F -- "$CHVM_HOME/" || true)
+assert_contains "cloud-hypervisor is in the process list" "--api-socket $vm_dir/api.sock" "$processes"
+assert_failure "No process shows the command or the environment" \
+    grep -qE -- "--cmdline|chvm\.(env|cmd)=|$SECRET" <<< "$processes"
+
 assert_eq "The state is only for root" 600 "$(mode "$vm_dir/state.json")"
 for socket in api.sock vsock.sock; do
     if [ -S "$vm_dir/$socket" ]; then
