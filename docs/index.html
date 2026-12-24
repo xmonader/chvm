@@ -40,7 +40,7 @@ U=https://github.com/xmonader/chvm/releases/download/v0.1.1
 curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &amp;&amp;
 sha256sum -c SHA256SUMS &amp;&amp; tar xzf $V.tar.gz &amp;&amp;
 sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
-sudo chvm setup &amp;&amp; chvm doctor</code></pre>
+sudo chvm setup &amp;&amp; sudo chvm doctor</code></pre>
     </div>
     <p class="small">x86_64 Linux with KVM and Cloud Hypervisor 52 or later. <a href="#install">What these lines do, and building from source</a>.</p>
   </div>
@@ -85,7 +85,7 @@ U=https://github.com/xmonader/chvm/releases/download/v0.1.1
 curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &amp;&amp;
 sha256sum -c SHA256SUMS &amp;&amp; tar xzf $V.tar.gz &amp;&amp;
 sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
-sudo chvm setup &amp;&amp; chvm doctor</code></pre>
+sudo chvm setup &amp;&amp; sudo chvm doctor</code></pre>
         </div>
         <p>Bash completion is optional. Files for zsh and fish are in <code>completions/</code> too.</p>
         <div class="term code">
@@ -104,7 +104,7 @@ sudo chvm setup &amp;&amp; chvm doctor</code></pre>
 cd chvm
 make build
 make install
-sudo chvm setup &amp;&amp; chvm doctor</code></pre>
+sudo chvm setup &amp;&amp; sudo chvm doctor</code></pre>
       </div>
     </div>
 
