@@ -95,7 +95,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize paths and config
     let paths = Paths::resolve();
-    paths.ensure_dirs()?;
+    if chvm_lib::permissions::is_root() {
+        paths.ensure_dirs()?;
+    }
 
     let config = Config::load(&paths.config_file)?;
     let mut manager = VmManager::new(config, paths)?;

@@ -44,6 +44,7 @@ pub async fn execute(args: &DoctorArgs) -> anyhow::Result<()> {
 
     let paths = Paths::resolve();
     let (config, config_check) = match Config::load(&paths.config_file) {
+        Ok(config) if hidden(&paths.config_file) => (config, needs_root(&paths.config_file)),
         Ok(config) if paths.config_file.exists() => (
             config,
             Good(format!("OK ({})", paths.config_file.display())),
@@ -174,12 +175,27 @@ fn lists_readonly(help: &str) -> bool {
     help.split_whitespace().any(|word| word == "--readonly")
 }
 
+/// Whether the data directory keeps this user from even seeing `path`.
+fn hidden(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+}
+
+fn needs_root(path: &Path) -> Check {
+    Warn(format!(
+        "NOT CHECKED ({} can only be read by root; use: sudo chvm doctor)",
+        path.display()
+    ))
+}
+
 fn check_kernel(config: &Config, paths: &Paths) -> Check {
     let default = paths.kernels.join("vmlinux");
     let (path, configured) = match &config.kernel_path {
         Some(path) => (Path::new(path), true),
         None => (default.as_path(), false),
     };
+    if hidden(path) {
+        return needs_root(path);
+    }
     if configured || path.exists() {
         return match validate_bootable_kernel(path) {
             Ok(_) => {
@@ -268,11 +284,11 @@ fn check_kvm() -> Check {
 }
 
 fn check_data_dir(paths: &Paths) -> Check {
-    Good(if paths.base.exists() {
-        format!("OK ({})", paths.base.display())
-    } else {
-        format!("Will be created at {}", paths.base.display())
-    })
+    match paths.check() {
+        Err(e) => Fail(format!("NOT SAFE\n{e}")),
+        Ok(()) if paths.base.exists() => Good(format!("OK ({})", paths.base.display())),
+        Ok(()) => Good(format!("Will be created at {}", paths.base.display())),
+    }
 }
 
 /// Settings of the host that are not wrong, but good to know about.
@@ -383,15 +399,6 @@ async fn gc_cleanup(dry_run: bool) -> anyhow::Result<()> {
     gc_orphaned_virtiofsd(&mut store, &scope, &vms_dir, dry_run);
     if let Err(e) = gc_base_images(&base_dir, dry_run) {
         eprintln!("Warning: Base image cleanup incomplete: {e:#}");
-    }
-
-    // Reconcile ownership: under sudo/doas, root-owned files accumulate in the
-    // user's data dir and lock out non-root read commands. Hand them
-    // back to the invoking user (no-op when not running under sudo/doas).
-    if !dry_run && chvm_lib::paths::invoker_ids().is_some() {
-        print!("Reconciling data directory ownership ... ");
-        chvm_lib::paths::chown_data_dir_to_invoker(&base_dir);
-        println!("done");
     }
 
     Ok(())
@@ -661,23 +668,23 @@ mod tests {
 
     #[test]
     fn a_virtiofsd_belongs_to_the_vm_it_has_its_socket_in() {
-        let vms = Path::new("/home/u/.chvm/vms");
+        let vms = Path::new("/var/lib/chvm/vms");
         let id = |cmdline: &str| virtiofsd_vm_id(cmdline.as_bytes(), vms);
         for path in ["storage/virtiofsd.sock", "mount-0/storage/virtiofsd.sock"] {
             assert_eq!(
                 id(&format!(
-                    "virtiofsd\0--socket-path=/home/u/.chvm/vms/abc123/{path}\0--shared-dir=/x\0"
+                    "virtiofsd\0--socket-path=/var/lib/chvm/vms/abc123/{path}\0--shared-dir=/x\0"
                 )),
                 Some("abc123".into())
             );
         }
         for foreign in [
             "virtiofsd\0--socket-path=/run/other.sock\0",
-            "virtiofsd\0--socket-path=/run/other.sock\0--shared-dir=/home/u/.chvm/vms/abc123/x\0",
-            "virtiofsd\0--socket-path=/backup/home/u/.chvm/vms/abc123/v.sock\0",
-            "virtiofsd\0--socket-path=/home/u/.chvm/vms/.locks/x\0",
-            "virtiofsd\0--socket-path=/home/u/.chvm/vms/my.sock\0",
-            "virtiofsd\0--shared-dir=/home/u/.chvm/vms/\0",
+            "virtiofsd\0--socket-path=/run/other.sock\0--shared-dir=/var/lib/chvm/vms/abc123/x\0",
+            "virtiofsd\0--socket-path=/backup/var/lib/chvm/vms/abc123/v.sock\0",
+            "virtiofsd\0--socket-path=/var/lib/chvm/vms/.locks/x\0",
+            "virtiofsd\0--socket-path=/var/lib/chvm/vms/my.sock\0",
+            "virtiofsd\0--shared-dir=/var/lib/chvm/vms/\0",
         ] {
             assert_eq!(id(foreign), None, "{foreign}");
         }

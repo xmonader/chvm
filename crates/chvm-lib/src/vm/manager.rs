@@ -1970,7 +1970,7 @@ mod tests {
     #[test]
     fn allocate_bridge_ip_uses_existing_state_assignments() {
         let tmp = tempfile::tempdir().unwrap();
-        let paths = Paths::new(tmp.path().join(".chvm"));
+        let paths = Paths::new(tmp.path().join("chvm"));
         paths.ensure_dirs().unwrap();
 
         let config = Config::default();
@@ -2006,7 +2006,7 @@ mod tests {
     #[test]
     fn allocate_bridge_ip_reuses_existing_ip_for_same_vm_if_still_free() {
         let tmp = tempfile::tempdir().unwrap();
-        let paths = Paths::new(tmp.path().join(".chvm"));
+        let paths = Paths::new(tmp.path().join("chvm"));
         paths.ensure_dirs().unwrap();
 
         let config = Config::default();

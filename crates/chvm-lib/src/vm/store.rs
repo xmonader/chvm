@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -171,10 +172,13 @@ impl StateStore {
     pub fn create(&mut self, state: &RuntimeState) -> Result<()> {
         let _lock = self.state_lock(&state.id)?;
         let vm_dir = self.vm_dir(&state.id);
-        std::fs::create_dir(&vm_dir).map_err(|e| match e.kind() {
-            ErrorKind::AlreadyExists => ChvmError::VmAlreadyExists(state.id.clone()),
-            _ => e.into(),
-        })?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&vm_dir)
+            .map_err(|e| match e.kind() {
+                ErrorKind::AlreadyExists => ChvmError::VmAlreadyExists(state.id.clone()),
+                _ => e.into(),
+            })?;
         if let Err(e) = self.write(state) {
             let _ = std::fs::remove_dir_all(&vm_dir);
             return Err(e);
@@ -195,9 +199,6 @@ impl StateStore {
     fn write(&mut self, state: &RuntimeState) -> Result<()> {
         let data = serde_json::to_string_pretty(state)?;
         atomic_write(&self.state_path(&state.id), data.as_bytes())?;
-        // Keep the VM dir owned by the invoking user (under sudo/doas) so
-        // non-root inspection commands aren't locked out.
-        crate::paths::chown_tree_to_invoker(&self.vm_dir(&state.id));
         self.states.insert(state.id.clone(), state.clone());
         Ok(())
     }

@@ -356,15 +356,12 @@ impl ImageCache {
         let path = self.index_path();
         let data = serde_json::to_string_pretty(&self.index)?;
         atomic_write(&path, data.as_bytes())?;
-        // Under sudo/doas keep the index readable by the invoking user so a
-        // non-root `chvm images/list` isn't locked out.
-        crate::paths::chown_to_invoker(&path);
         Ok(())
     }
 
-    /// Directory of the image stored under `digest_key`. The index belongs to
-    /// the invoking user, so a key may name anything, but only a directory of
-    /// this cache is ever written to or deleted as root.
+    /// Directory of the image stored under `digest_key`. Whatever a damaged or
+    /// edited index has for a key, only a directory of this cache is ever
+    /// written to or deleted.
     fn image_dir(&self, digest_key: &str) -> Result<PathBuf> {
         let mut components = Path::new(digest_key).components();
         match (components.next(), components.next()) {
