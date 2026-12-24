@@ -81,6 +81,8 @@ pub mod host_ports;
 pub mod mycelium;
 pub mod mycelium_host;
 #[cfg(test)]
+mod mycelium_host_netns_tests;
+#[cfg(test)]
 mod netns_tests;
 pub mod ownership;
 pub mod ports;
