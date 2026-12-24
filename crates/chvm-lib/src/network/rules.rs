@@ -582,30 +582,33 @@ impl ListedRule {
         }
     }
 
-    /// Guest address if this rule has the shape of an untagged rule from a
-    /// chvm that predates ownership tracking.
+    /// Guest address if this rule is exactly like an untagged one from a chvm
+    /// that predates ownership tracking. Any further condition means that
+    /// somebody else wrote it, for example to publish a VM's port themselves.
     pub fn legacy_guest_ip(&self) -> Option<&str> {
-        if self.program != Program::Iptables
-            || self.table != "nat"
-            || self.spec.iter().any(|t| t == "--comment")
-        {
+        if self.program != Program::Iptables || self.table != "nat" {
             return None;
         }
-        match (self.chain.as_str(), value_of(&self.spec, "-j")?) {
-            ("PREROUTING" | "OUTPUT", "DNAT") => {
-                value_of(&self.spec, "--to-destination").and_then(|d| d.split(':').next())
+        let mut flags: Vec<&str> = self
+            .spec
+            .iter()
+            .map(String::as_str)
+            .filter(|t| t.starts_with(['-', '!']))
+            .collect();
+        flags.sort_unstable();
+        // `iptables -S` prints host addresses with an explicit /32.
+        let dest = value_of(&self.spec, "-d").map(|d| d.strip_suffix("/32").unwrap_or(d));
+        let target = value_of(&self.spec, "-j")?;
+        match (self.chain.as_str(), target, flags.as_slice()) {
+            ("PREROUTING", "DNAT", ["--dport", "--to-destination", "-j", "-m", "-p"]) => {}
+            ("OUTPUT", "DNAT", ["--dport", "--to-destination", "-d", "-j", "-m", "-p"])
+                if dest == Some("127.0.0.1") => {}
+            ("POSTROUTING", "MASQUERADE", ["--dport", "-d", "-j", "-m", "-p"]) => {
+                return dest.filter(|ip| !ip.contains('/'));
             }
-            // `iptables -S` prints host addresses with an explicit /32.
-            ("POSTROUTING", "MASQUERADE") => {
-                let dest = value_of(&self.spec, "-d")?;
-                match dest.split_once('/') {
-                    None => Some(dest),
-                    Some((ip, "32")) => Some(ip),
-                    Some(_) => None,
-                }
-            }
-            _ => None,
+            _ => return None,
         }
+        value_of(&self.spec, "--to-destination").and_then(|d| d.split(':').next())
     }
 }
 
@@ -820,6 +823,17 @@ mod tests {
             ip_of("-A POSTROUTING -d 192.168.200.3/32 -p tcp -m tcp --dport 80 -j MASQUERADE"),
             expected
         );
+        // Somebody's own forwards to a VM, more specific than chvm's were.
+        for foreign in [
+            "-A PREROUTING -i eth0 -p tcp -m tcp --dport 80 -j DNAT --to-destination 192.168.200.3:80",
+            "-A PREROUTING -d 10.0.0.1/32 -p tcp -m tcp --dport 80 -j DNAT --to-destination 192.168.200.3:80",
+            "-A PREROUTING -p tcp -m tcp ! --dport 80 -j DNAT --to-destination 192.168.200.3:80",
+            "-A OUTPUT -d 10.0.0.1/32 -p tcp -m tcp --dport 80 -j DNAT --to-destination 192.168.200.3:80",
+            "-A POSTROUTING -s 10.0.0.0/8 -d 192.168.200.3/32 -p tcp -m tcp --dport 80 -j MASQUERADE",
+            "-A POSTROUTING -d 192.168.200.3/32 -j MASQUERADE",
+        ] {
+            assert_eq!(ip_of(foreign), None, "{foreign}");
+        }
         // The subnet-wide rule and foreign rules are not per-VM rules.
         assert_eq!(
             ip_of("-A POSTROUTING -s 192.168.200.0/24 ! -o chvm0 -j MASQUERADE"),
