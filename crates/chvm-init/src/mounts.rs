@@ -47,21 +47,20 @@ pub fn mount_essential() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Mount the virtiofs volumes. One that fails is only warned about.
-pub fn mount_volumes(volumes: &[VolumeMount]) {
+/// Mount the virtiofs volumes, stopping at the first one that fails.
+pub fn mount_volumes(volumes: &[VolumeMount]) -> Result<(), String> {
     for VolumeMount { tag, target } in volumes {
         println!("[init] Mounting volume {tag} at {target}");
-        if let Err(e) = std::fs::create_dir_all(target) {
-            eprintln!("[init] Warning: Failed to create mount target {target}: {e}");
-        }
-        if let Err(e) = mount(
+        std::fs::create_dir_all(target)
+            .map_err(|e| format!("Failed to create mount target {target}: {e}"))?;
+        mount(
             Some(tag.as_str()),
             target.as_str(),
             Some("virtiofs"),
             MsFlags::empty(),
             None::<&str>,
-        ) {
-            eprintln!("[init] Warning: Failed to mount volume {tag} at {target}: {e}");
-        }
+        )
+        .map_err(|e| format!("Failed to mount volume {tag} at {target}: {e}"))?;
     }
+    Ok(())
 }
