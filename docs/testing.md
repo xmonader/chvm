@@ -106,6 +106,7 @@ tests/
   26_storage_quota.sh      # --storage-quota keeps its data
   27_group_access.sh       # permissions, and what the chvm group and others can see
   28_stdio.sh              # stdin, stdout, stderr and terminals of run and exec, logs
+  29_disks.sh              # Data disks: persistence, one VM at a time, :ro, removal
 ```
 
 The beginning of each file says what it covers.

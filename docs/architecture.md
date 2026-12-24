@@ -100,6 +100,7 @@ chvm-lib/src/
   lib.rs            # Module declarations
   config.rs         # Global Config (from /var/lib/chvm/config.json)
   error.rs          # ChvmError enum with thiserror
+  disk.rs           # Data disks: names, mount paths, creation and listing
   paths.rs          # Directory layout (/var/lib/chvm/*), its permissions and safety
   permissions.rs    # Root and `chvm` group: checks, file access
   public.rs         # Summaries of VMs and images for the `chvm` group
@@ -110,6 +111,7 @@ chvm-lib/src/
     store.rs        # State files on disk and their locks
     builder.rs      # VmBuilder: merges CLI args + image config + defaults
     manager.rs      # VmManager: create, start, stop, rm, list, exec, attach
+    manager/disks.rs # Which VM holds which data disk
     command.rs      # Whether the command of a new VM exists in its image
     cleanup.rs      # Release virtiofsd processes and mounts of a VM
   hypervisor/
@@ -170,6 +172,7 @@ The guest init process. Compiled statically with musl (`x86_64-unknown-linux-mus
 chvm-init/src/
   main.rs            # Boot sequence orchestration
   cmdline_parser.rs  # Parse base64-encoded config from /proc/cmdline
+  disks.rs           # Mount data disks and volumes in order, unmount the disks
   devices.rs         # Create /dev nodes (null, zero, random, etc.)
   exec_handler.rs    # Handle requests over vsock: exec, shell, input, shutdown
   helpers.rs         # Shared utilities (binary lookup, env setup, modules)
@@ -368,6 +371,8 @@ There is no daemon, so chvm processes coordinate through files:
 - `vms/.locks/<id>.lock` is held for a whole start, stop or remove. A second operation on the VM waits up to 30 seconds (stop and rm: 90), then fails.
 - `vms/.locks/state-<id>.lock` is held while the state file is written or deleted.
 - `vms/.global.lock` is held while a VM is created or an image removed, `vms/.network-allocation.lock` while an address and host ports are handed out.
+
+A data disk has no lock of its own. Before a VM with disks is started, chvm takes `.global.lock`, checks that no VM which shares one has a cloud-hypervisor or is being started (its op lock is held), and writes `start_in_progress` to its own state: that record is the reservation. `disk rm` and `create` hold the same lock, so a disk cannot disappear from under a new VM.
 
 Reading needs no lock: `state.json` is replaced atomically. The lock files stay in place.
 

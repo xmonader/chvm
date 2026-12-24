@@ -83,6 +83,8 @@ Kernel cmdline: root=/dev/vda rw
 
 **Volumes** (`-v`) are independent of the backend: a `virtiofsd` per volume serves the host directory itself, so guest writes end up on the host.
 
+**Data disks** (`--disk`) are independent of it too. Each is an ext4 image of its own in `disks/`, which outlives VMs, given to the guest as a virtio-blk device after the root disk. The device's serial number is the disk's name, and the guest finds it by that, not by the order of devices. One starting or running VM holds a disk at a time.
+
 ### Networking
 
 **TAP (default):** Each VM gets a TAP device attached to a Linux bridge (`chvm0`, subnet `192.168.200.0/24`). The host acts as the gateway at `192.168.200.1`. NAT masquerading provides internet access. DNS is taken from the host.
@@ -135,6 +137,7 @@ console=ttyS0 console=hvc0 root=/dev/vda rw init=/chvm-init panic=1
   chvm.dns=192.168.1.1
   chvm.mycelium_peer=tcp://188.40.132.242:9651,tcp://136.243.47.186:9651
   chvm.mounts_b64=<base64(mount0=/mnt/data)>
+  chvm.mounts_b64=<base64(disk:rw:pgdata=/var/lib/data)>
 ```
 
 This avoids needing a secondary config file or network-based configuration. The line is limited to 2047 bytes, and it is visible in the host's process list, including the values of environment variables.
@@ -378,6 +381,7 @@ All VM state is on disk as JSON + files:
       layer-0-<hash>.tar.gz     # Raw downloaded layers
       layer-1-<hash>.tar.gz
   base-images/                   # ext4 bases of --rootfs directories
+  disks/                         # Data disks: <name>.img
   bin/                           # Optional: chvm-init, mycelium, busybox
   public/                        # Copies for the chvm group, see security.md
   vms/
