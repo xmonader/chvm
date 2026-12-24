@@ -11,6 +11,7 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 - **Registry authentication** -- `chvm login`/`chvm logout` with credentials stored in `~/.docker/config.json`
 - **Copy-on-write disks** -- Per-VM qcow2 overlays over an immutable per-image base: instant disk creation, grow-only resize
 - **TAP networking** -- Bridge-based networking with NAT, port forwarding, and DNS
+- **LAN networking** -- Opt-in: a VM on an existing bridge of the host, with its own address from DHCP or `--ip`
 - **Mycelium networking** -- Opt-in peer-to-peer IPv6 overlay network with automatic binary injection
 - **Volume mounts** -- Share host directories with VMs via virtiofs, read-write or read-only
 - **Exec & attach** -- Execute commands or get an interactive shell via vsock
@@ -256,6 +257,9 @@ sudo chvm run -d --name myc1 --network mycelium \
 # Ask the guest for its mycelium IPv6 address and health
 sudo chvm inspect myc1 --check-mycelium-health \
   | jq '.network_state | {mycelium_ip, mycelium_health}'
+
+# On your own network, through a bridge of the host that you set up
+sudo chvm run -d --name lan1 --network lan --bridge br0 alpine:latest sleep 3600
 
 # No networking
 sudo chvm run -d --network none alpine:latest sleep 3600

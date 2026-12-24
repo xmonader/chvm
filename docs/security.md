@@ -55,6 +55,7 @@ Each VM is a hardware-isolated microVM: dedicated kernel, dedicated memory, virt
 - With the block backend, the host filesystem is visible only via explicitly requested mounts (`-v`). The default virtiofs backend additionally shares the VM's own root filesystem, an overlay below `/var/lib/chvm/vms/`.
 - A guest writes to a volume **as root on the host**, and can create setuid files there. Share only directories made for it, and use `:ro` where the guest need not write. `:ro` is enforced by virtiofsd on the host, so not even a compromised guest kernel gets around it.
 - TAP networking places the VM on a private bridge with NAT; `-p` port forwards and the mycelium overlay are the only inbound paths from other machines, both created explicitly per VM.
+- [LAN mode](#lan-mode), chosen explicitly, puts the VM on your network instead, without that protection.
 
 ### Network isolation
 
@@ -80,6 +81,33 @@ What chvm does **not** provide (and you should not expect):
 - No limit on the disk space a guest uses, unless you set `--storage-quota` (virtiofs) or `--disk-size` (block), and none for volumes.
 - No multi-tenant scheduling or quota accounting — chvm is one host, one operator model.
 
+### LAN mode
+
+`--network lan` takes the VM out of the isolation described above, on purpose: it is a machine on your network.
+
+- The VM reaches the whole LAN and everything behind its router, the host, and the other VMs on the bridge. Services of the host are reachable at any address it has on that network, over IPv6 too.
+- Everyone on the LAN reaches every port of the VM. chvm does not filter incoming traffic, and the host's `FORWARD` rules do not apply to it (where `br_netfilter` is active, chvm accepts the VM's frames ahead of them).
+- Run only what you would plug into that network.
+
+chvm filters what the VM sends, on its own TAP device only, with `ebtables`; no rule concerns another port of the bridge:
+
+| Dropped | Against |
+| ------- | ------- |
+| A source MAC address, or an ARP sender MAC address, that is not the VM's | Impersonating other machines, filling the bridge's address table |
+| VLAN-tagged frames | Reaching other VLANs |
+| Frames to `01:80:c2:00:00:0x`; BPDU guard and root block on the port | Taking part in spanning tree, LACP, 802.1X, LLDP |
+| IPv4 from UDP port 67 | Serving DHCP |
+| IPv6 router advertisements and redirects, and from UDP port 547 | Redirecting other machines' IPv6 traffic, serving DHCPv6 |
+| With `--ip`: ARP and IPv4 from any other address | Using addresses it was not given |
+
+What it does **not** stop:
+
+- **With DHCP, the VM's IPv4 address is not pinned.** The host does not know the lease, so the VM can claim the address of another machine, including the gateway (ARP spoofing). Use `--ip` where that matters.
+- **IPv6 addresses are never pinned**, with DHCP or `--ip`. The VM can use any, and answer neighbor discovery for those of others.
+- Floods, and protocols other than these (for example, a rogue PPPoE server, mDNS or LLMNR answers).
+- A DHCP client in the guest may ask for many leases with made-up identifiers inside its requests.
+- Without `ebtables`, nothing is filtered; the VM starts with a warning.
+
 ## Supply chain
 
 - OCI images are pulled from the configured registries over HTTPS. The manifest, the config and every layer, also from the cache, are checked against their sha256 or sha512 digest, and an image named with a digest (`image@sha256:...`) is checked against that. A tag is only as trustworthy as the registry.
@@ -94,7 +122,7 @@ What chvm does **not** provide (and you should not expect):
 - **Images are unpacked with their owners and setuid bits.** A setuid-root program of an image is also one on the host. Only the permissions of the data directory keep users from running it: do not open `images/` or `vms/`.
 - **Environment variables are not secret in the guest.** Values of `-e`, and the command, are on the guest's kernel command line: every process in the guest can read them in `/proc/cmdline`. Pass what only some of them may know in a file on a volume.
 - **What you type is in the host's process list.** Every user of the host can read the command line of a running program. That includes `chvm` itself, which stays alive for a foreground `run` or `exec`, and `sudo`, which also logs it. So do not write a secret as `-e NAME=VALUE` or as an argument of the command: put it in a file that only you can read (mode 0600) and pass `--env-file`. `-e NAME`, which takes the value from chvm's environment, also keeps it off the command line, but `sudo` and `doas` usually remove the variable. The processes chvm starts, among them `cloud-hypervisor`, are told neither the command nor the environment on their command line.
-- **There is no IPv6 networking.** chvm assigns no IPv6 addresses, and blocks IPv6 between guests and the host, including link-local. A mycelium daemon on the host therefore does not discover guests on `chvm0` by itself; they peer over IPv4. A bridge that already existed when you upgraded chvm is closed at the next VM start.
+- **There is no IPv6 networking** in TAP and mycelium mode. chvm assigns no IPv6 addresses, and blocks IPv6 between guests and the host, including link-local. A mycelium daemon on the host therefore does not discover guests on `chvm0` by itself; they peer over IPv4. A bridge that already existed when you upgraded chvm is closed at the next VM start.
 - **The mycelium overlay is not filtered.** It is IPv6 that only exists inside the guest and reaches its peers encrypted over IPv4: whatever a VM serves on its mycelium address can be reached by everyone on that network.
 - **With `net.bridge.bridge-nf-call-iptables=1`**, which Docker usually sets, guests cannot reach each other's published ports. Isolation is not weakened.
 - **Without `ebtables`**, VMs start with a warning, and a guest can use the addresses of others, also in frames tagged with VLAN id 0. The host stays closed to IPv6, which needs no `ebtables`. `chvm doctor` reports a missing `ebtables` and `br_netfilter` setting.
