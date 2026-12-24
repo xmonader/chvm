@@ -36,6 +36,26 @@ chvm lets you pull OCI container images and run them as hardware-isolated virtua
 
 ## Installation
 
+### From a Release
+
+For x86_64 Linux. Download, verify and install the latest release:
+
+```bash
+V=chvm-0.1.1-x86_64-linux-musl
+U=https://github.com/xmonader/chvm/releases/download/v0.1.1
+curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &&
+sha256sum -c SHA256SUMS && tar xzf $V.tar.gz &&
+sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
+```
+
+Both binaries must belong to root, which `sudo install` sees to. The tarball also has bash, zsh and fish completions in `completions/`; for bash:
+
+```bash
+sudo install -D -m 0644 $V/completions/chvm.bash /usr/local/share/bash-completion/completions/chvm
+```
+
+Then go on with [System Setup](#system-setup).
+
 ### From Source
 
 ```bash
