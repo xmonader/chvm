@@ -114,6 +114,8 @@
     {id:"concepts",    file:"concepts.md",     title:"Concepts",     emoji:"💡"},
     {id:"architecture",file:"architecture.md", title:"Architecture", emoji:"🏗️"},
     {id:"components",   file:"components.md",   title:"Components",   emoji:"🧩"},
+    {id:"security",    file:"security.md",     title:"Security",     emoji:"🔒"},
+    {id:"upgrading",   file:"upgrading.md",    title:"Upgrading",    emoji:"⬆️"},
     {id:"testing",     file:"testing.md",      title:"Testing",      emoji:"🧪"}
   ];
 
@@ -169,11 +171,23 @@
     });
   }
 
+  // The guides link to each other as "file.md#anchor", which works on GitHub.
+  function fixLinks(){
+    content.querySelectorAll("h4").forEach(function(h){ if (!h.id) h.id = slug(h.textContent); });
+    content.querySelectorAll("a[href]").forEach(function(a){
+      var m = /^([\w-]+\.md)?(?:#(.+))?$/.exec(a.getAttribute("href"));
+      if (!m || !(m[1] || m[2])) return;
+      var d = m[1] ? DOCS.filter(function(d){return d.file===m[1];})[0] : currentDoc();
+      if (d) a.setAttribute("href", "#" + d.id + (m[2] ? "--" + m[2] : ""));
+    });
+  }
+
   function render(md){
     marked.setOptions({gfm:true, breaks:false});
     content.innerHTML = marked.parse(md);
     highlight();
     buildToc();
+    fixLinks();
   }
 
   function load(){

@@ -7,7 +7,7 @@ This tutorial walks you through setting up chvm and running your first microVMs.
 You need a Linux system with:
 
 - KVM support (check with `ls /dev/kvm`)
-- Rust toolchain (for building from source)
+- Rust toolchain and a C compiler for musl, such as `musl-tools` on Debian/Ubuntu (for building from source)
 - Root access (via `sudo` or `doas`)
 
 ## Step 1: Build chvm
@@ -18,23 +18,22 @@ Clone and build the project:
 git clone https://github.com/xmonader/chvm.git
 cd chvm
 
-# Install musl target (one-time)
-rustup target add x86_64-unknown-linux-musl
-
 # Build everything (host CLI + statically-linked guest init)
 make build
 ```
 
-Install the binaries and shell completions:
+With `rustup`, the pinned toolchain and its musl target are installed on the first build.
+
+Install the binaries and shell completions. Run this as your own user; it asks for root only to copy files:
 
 ```bash
 make install
 ```
 
-This places `chvm` in `~/.cargo/bin/`, `chvm-init` in `~/.chvm/bin/`, and installs bash tab completions. After installation, restart your shell or run:
+This places `chvm` and `chvm-init` in `/usr/local/bin/` and bash tab completions in `/usr/local/share/bash-completion/`. After installation, restart your shell or run:
 
 ```bash
-source ~/.local/share/bash-completion/completions/chvm
+source <(COMPLETE=bash chvm)
 ```
 
 You can now tab-complete commands, flags, and VM names/IDs.
@@ -52,11 +51,12 @@ You should see output like:
 ```
 CHVM Doctor - System Check
 
-Cloud Hypervisor: OK (cloud-hypervisor) - cloud-hypervisor v50.0.0
+Cloud Hypervisor: OK (cloud-hypervisor) - cloud-hypervisor v52.0.0
 virtiofsd: OK
 Kernel: OK (/home/user/.chvm/kernels/vmlinux) - 63MB
 mkfs.ext4: OK
 iptables: OK
+ebtables: OK
 ip command: OK
 /dev/kvm: OK
 Data directory: OK (/home/user/.chvm)
@@ -64,13 +64,12 @@ Data directory: OK (/home/user/.chvm)
 All checks passed! CHVM is ready to use.
 ```
 
-If Cloud Hypervisor is missing, install it:
+The kernel is missing at first; that is the next step. If Cloud Hypervisor is missing, install version 52 or later:
 
 ```bash
 # Download the latest release
-wget https://github.com/cloud-hypervisor/cloud-hypervisor/releases/latest/download/cloud-hypervisor
-chmod +x cloud-hypervisor
-sudo mv cloud-hypervisor /usr/local/bin/
+wget https://github.com/cloud-hypervisor/cloud-hypervisor/releases/latest/download/cloud-hypervisor-static
+sudo install -m 0755 cloud-hypervisor-static /usr/local/bin/cloud-hypervisor
 ```
 
 ## Step 3: Setup Kernel
@@ -78,19 +77,21 @@ sudo mv cloud-hypervisor /usr/local/bin/
 chvm needs a Linux kernel binary to boot VMs. The easiest way is to extract one from your running host:
 
 ```bash
-sudo chvm kernel extract-host
+sudo chvm setup
 ```
+
+This also creates the data directory `~/.chvm` and makes the kernel the default one.
 
 Verify it's available:
 
 ```bash
-chvm kernel list
+sudo chvm kernel list
 ```
 
 You should see `vmlinux-host` listed. Check its capabilities:
 
 ```bash
-chvm kernel check
+sudo chvm kernel check
 ```
 
 ## Step 4: Pull an Image
@@ -104,7 +105,7 @@ sudo chvm pull alpine:latest
 This downloads the OCI image layers and caches them locally. Verify:
 
 ```bash
-chvm images
+sudo chvm images
 ```
 
 ## Step 5: Run Your First VM
@@ -115,11 +116,13 @@ Run a simple foreground command:
 sudo chvm run --rm alpine:latest echo "Hello from a microVM!"
 ```
 
-The `--rm` flag removes the VM after it exits. You should see:
+The `--rm` flag removes the VM after it exits. After the ID of the VM and possibly some boot messages, you should see:
 
 ```
 Hello from a microVM!
 ```
+
+`chvm run` exits with the exit code of the command, here 0. Options of chvm go before the image name; everything after it belongs to the command.
 
 That command:
 1. Created a VM from the Alpine image
@@ -142,7 +145,7 @@ Check it's running:
 sudo chvm list
 ```
 
-You should see your VM with status `running`.
+You should see your VM with status `running`. There is no need to wait before the next step: `exec` and `attach` wait for the guest to finish booting.
 
 ## Step 7: Execute Commands
 
@@ -208,7 +211,7 @@ sudo chvm logs tutorial-vm
 
 ## Step 10: Stop and Clean Up
 
-Stop the VM:
+Stop the VM. The command in the guest gets SIGTERM and a chance to finish:
 
 ```bash
 sudo chvm stop tutorial-vm
@@ -236,7 +239,7 @@ Run a VM with port forwards:
 sudo chvm run -d --name web -p 8080:80 alpine:latest sleep 3600
 ```
 
-Port 8080 on the host now forwards to port 80 in the VM. If you start a web server inside the VM, it's accessible at `http://localhost:8080`.
+Port 8080 on the host, on all its addresses, now forwards to port 80 in the VM. If you start a web server inside the VM, it's accessible at `http://localhost:8080`.
 
 ### Volume Mounts
 
@@ -252,6 +255,8 @@ sudo chvm run --rm -v /tmp/shared:/mnt/data alpine:latest cat /mnt/data/greeting
 ```
 
 Output: `hello from host`
+
+What the guest writes to `/mnt/data` changes the files on the host. Append `:ro` to the volume to prevent that.
 
 ### Custom Resources
 
@@ -289,7 +294,7 @@ sudo chvm exec vm2 hostname
 
 # Clean up all at once
 sudo chvm stop vm1 && sudo chvm stop vm2 && sudo chvm stop vm3
-sudo chvm prune
+sudo chvm prune    # removes all stopped and failed VMs, after asking
 ```
 
 ### Using a Local Rootfs
@@ -298,7 +303,9 @@ You can use a local directory as the rootfs instead of pulling an OCI image:
 
 ```bash
 # Use a debootstrap rootfs, a custom Alpine rootfs, etc.
-sudo chvm run --rm --rootfs /path/to/my/rootfs -- /bin/sh -c "echo custom rootfs"
+sudo chvm run --rm --rootfs /path/to/my/rootfs alpine:latest /bin/sh -c "echo custom rootfs"
 ```
+
+An image name is still required, but ignored.
 
 The directory must contain standard Linux filesystem structure (`/bin`, `/usr`, `/lib`, `/etc`).

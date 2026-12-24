@@ -1,0 +1,40 @@
+# cargo-deny configuration: `make deny` (cargo deny check).
+
+[graph]
+# chvm only runs on Linux.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2016-0007", reason = "jwt is unmaintained; pulled in by oci-distribution, goes away with a move to oci-client" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, no known vulnerability; replacing it touches the VM state format" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Exactly what the dependency tree needs; an entry nothing uses is reported.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own path dependencies carry no version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

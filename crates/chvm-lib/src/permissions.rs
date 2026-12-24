@@ -2,9 +2,9 @@
 //!
 //! chvm manipulates `/dev/kvm`, TAP devices, and iptables, so mutating
 //! operations require root (euid 0). Read-only operations (`list`,
-//! `inspect`, `logs`, `stats`, `images`, `events`, `console`) are also
-//! available to members of the `chvm` group, created by `chvm setup`, so
-//! operators can observe VMs without full root.
+//! `inspect`, `logs`, `stats`, `images`, `events`) are also open to members
+//! of the `chvm` group, created by `chvm setup`. The `console` is not one of
+//! them: it takes input.
 
 /// Group granted read-only access to chvm state.
 pub const ACCESS_GROUP: &str = "chvm";
