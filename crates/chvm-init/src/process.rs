@@ -162,6 +162,24 @@ pub fn signal_child(pid: i32, signal: i32, group: bool) -> bool {
     unsafe { libc::kill(target, signal) == 0 }
 }
 
+/// Whether SIGHUP, as when a terminal is closed, is the way to end a process:
+/// it runs on a terminal and ignores SIGTERM, as interactive shells do. Others
+/// may take SIGHUP for something else, or not finish their work on SIGTERM.
+pub fn needs_hangup(pid: i32) -> bool {
+    let read = |file| std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+    let ignored = (read("status").lines())
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .unwrap_or(0);
+    // After the name, which can contain anything: state, parent, group,
+    // session, and the controlling terminal or 0.
+    let stat = read("stat");
+    let terminal = (stat.rsplit(')').next())
+        .and_then(|fields| fields.split_whitespace().nth(4))
+        .is_some_and(|terminal| terminal != "0");
+    terminal && ignored & (1 << (libc::SIGTERM - 1)) != 0
+}
+
 /// Whether a tracked child is still running.
 pub fn is_running(pid: i32) -> bool {
     lock_children()
@@ -615,5 +633,33 @@ pub mod tests {
     fn run_captured_returns_code_and_stderr() {
         let (code, stderr) = run_captured(&mut sh("echo oops >&2; exit 4")).unwrap();
         assert_eq!((code, stderr.as_str()), (4, "oops\n"));
+    }
+
+    #[test]
+    fn only_a_process_on_a_terminal_that_ignores_sigterm_needs_a_hangup() {
+        for (script, terminal, expected) in [
+            ("trap '' TERM; echo; exec sleep 30", true, true),
+            ("trap '' TERM; echo; exec sleep 30", false, false),
+            (
+                "trap 'exit 3' TERM; echo; while :; do sleep 0.1; done",
+                true,
+                false,
+            ),
+            ("echo; exec sleep 30", true, false),
+        ] {
+            let (_master, slave) = crate::pty::open().unwrap();
+            let mut cmd = sh(script);
+            cmd.stdin(slave).stdout(Stdio::piped());
+            crate::pty::new_session(&mut cmd, terminal);
+            let mut child = spawn(&mut cmd, Kind::Normal).unwrap();
+            // The line comes once the signal is set up.
+            let mut line = [0];
+            (child.child.stdout.as_mut().unwrap())
+                .read_exact(&mut line)
+                .unwrap();
+            assert_eq!(needs_hangup(child.pid()), expected, "{script} {terminal}");
+            signal_child(child.pid(), libc::SIGKILL, true);
+            child.wait();
+        }
     }
 }

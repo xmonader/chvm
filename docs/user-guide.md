@@ -246,7 +246,7 @@ chvm stop [-t SECONDS] <CONTAINER>...
 | ---------------------- | ------- | ------------------------------------------------------------- |
 | `-t, --time <SECONDS>` | 20      | How long each guest may take to shut down; `0` forces it at once |
 
-The guest is asked to shut down: the command gets SIGTERM, and SIGKILL if it is still running after three quarters of `--time` (or 5 seconds before its end, if that is later). The rest of the time is for ending other processes, syncing the filesystems and powering off. If the VM is still running 2 seconds after `--time`, or the guest does not answer, the hypervisor is shut down, which is like cutting the power.
+The guest is asked to shut down: the command gets SIGTERM (also SIGHUP if it has a terminal and ignores SIGTERM, as an interactive shell does), and SIGKILL if it is still running after three quarters of `--time` (or 5 seconds before its end, if that is later). The rest of the time is for ending other processes, syncing the filesystems and powering off. If the VM is still running 2 seconds after `--time`, or the guest does not answer, the hypervisor is shut down, which is like cutting the power.
 
 ---
 

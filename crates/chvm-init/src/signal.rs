@@ -85,8 +85,8 @@ pub fn run_workload(mut cmd: Command) -> std::io::Result<i32> {
     Ok(child.wait())
 }
 
-/// Shut the VM down within `grace` on behalf of the host: SIGTERM the workload,
-/// and SIGKILL it if it takes too long. A repeated request can only shorten the
+/// Shut the VM down within `grace` on behalf of the host: SIGTERM the workload
+/// (and SIGHUP an interactive shell), and SIGKILL it if it takes too long. A repeated request can only shorten the
 /// time. The main thread then sees it exit and powers
 /// off as it always does, so the workload's real status is what gets recorded.
 pub fn shutdown_workload(grace: Duration) {
@@ -108,6 +108,9 @@ pub fn shutdown_workload(grace: Duration) {
     };
 
     process::signal_child(pid, libc::SIGTERM, false);
+    if process::needs_hangup(pid) {
+        process::signal_child(pid, libc::SIGHUP, false);
+    }
     // A stopped process only acts on SIGTERM once it is continued.
     process::signal_child(pid, libc::SIGCONT, false);
     while process::is_running(pid) {

@@ -278,7 +278,7 @@ command <--pipe or PTY--- chvm-init <--vsock port 1024--- chvm run -i
 
 `chvm stop` gets less gentle step by step, and moves on as soon as the hypervisor has exited:
 
-1. Ask the guest over vsock port 1024 to shut down (up to 3 seconds for the acknowledgement). `chvm-init` sends SIGTERM to the command, and SIGKILL when most of the `--time` is used up, then powers off as usual.
+1. Ask the guest over vsock port 1024 to shut down (up to 3 seconds for the acknowledgement). `chvm-init` sends SIGTERM to the command (also SIGHUP if it has a terminal and ignores SIGTERM, as an interactive shell does), and SIGKILL when most of the `--time` is used up, then powers off as usual.
 2. Wait for the hypervisor to exit, for `--time` seconds (default 20).
 3. `vmm.shutdown` through the API (5 seconds). The guest gets no more notice, but the hypervisor closes its disk images.
 4. SIGTERM to the hypervisor (3 seconds), then SIGKILL (5 seconds).
