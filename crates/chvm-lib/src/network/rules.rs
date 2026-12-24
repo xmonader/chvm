@@ -94,51 +94,72 @@ impl RuleCommand {
     /// recorded for `vm_id`.
     ///
     /// State files are handed back to the invoking (non-root) user, while
-    /// teardown runs as root. A record is therefore untrusted: it must be a
-    /// delete, carry this VM's tag (or TAP), and use only known match flags;
-    /// in particular never `--modprobe=<program>`, which iptables executes.
+    /// teardown runs as root. A record is therefore untrusted: it must delete
+    /// from a table chvm uses, carry this VM's tag (or TAP), and otherwise
+    /// consist only of known flags with one value each. That keeps out
+    /// `--modprobe=<program>`, which iptables executes, and rule numbers,
+    /// which would delete another rule whatever tag the record carries.
     pub fn parse_owned_delete(record: &str, vm_id: &str) -> Option<Self> {
-        const ALLOWED_FLAGS: &[&str] = &[
-            "-w",
-            "--concurrent",
-            "-t",
-            "-D",
-            "-p",
-            "-m",
-            "-s",
-            "-d",
-            "-i",
-            "-o",
-            "-j",
-            "--dport",
-            "--dst-type",
-            "--ctstate",
-            "--comment",
-            "--to-destination",
-            "--ip-src",
-            "--ip-proto",
-            "--ip-dport",
-            "--arp-ip-src",
-        ];
-
         let mut tokens = record.split_whitespace().map(String::from);
         let program = Program::from_name(&tokens.next()?)?;
         let args: Vec<String> = tokens.collect();
 
-        let op = program.lock_args().len() + 2;
-        if args.get(op).map(String::as_str) != Some("-D")
-            || args
-                .iter()
-                .any(|a| a.starts_with('-') && !ALLOWED_FLAGS.contains(&a.as_str()))
+        let rest = strip_all(&args, program.lock_args())?;
+        let [t, table, op, chain, spec @ ..] = rest else {
+            return None;
+        };
+        let known_table = matches!(table.as_str(), "nat" | "filter");
+        if t != "-t" || !known_table || op != "-D" || chain.starts_with('-') || !is_rule_spec(spec)
         {
             return None;
         }
         let owned = match program {
-            Program::Iptables => has_pair(&args, "--comment", &vm_tag(vm_id)),
-            Program::Ebtables => has_pair(&args, "-i", &tap_device_name(vm_id)),
+            Program::Iptables => has_pair(spec, "--comment", &vm_tag(vm_id)),
+            Program::Ebtables => has_pair(spec, "-i", &tap_device_name(vm_id)),
         };
         owned.then_some(Self { program, args })
     }
+}
+
+fn strip_all<'a>(args: &'a [String], prefix: &[&str]) -> Option<&'a [String]> {
+    let (start, rest) = args.split_at_checked(prefix.len())?;
+    (start == prefix).then_some(rest)
+}
+
+/// Whether `spec` is a sequence of `[!] <flag> [!] <value>` with only flags,
+/// extensions and targets that chvm uses in per-VM rules.
+fn is_rule_spec(mut spec: &[String]) -> bool {
+    let skip_negation = |spec: &mut &[String]| {
+        if let Some(rest) = spec.strip_prefix(&["!".to_string()]) {
+            *spec = rest;
+        }
+    };
+    while !spec.is_empty() {
+        skip_negation(&mut spec);
+        let Some((flag, rest)) = spec.split_first() else {
+            return false;
+        };
+        spec = rest;
+        skip_negation(&mut spec);
+        let Some((value, rest)) = spec.split_first() else {
+            return false;
+        };
+        spec = rest;
+        let known = match flag.as_str() {
+            "-m" => matches!(value.as_str(), "comment" | "addrtype" | "conntrack"),
+            "-j" => matches!(value.as_str(), "ACCEPT" | "DROP" | "DNAT" | "MASQUERADE"),
+            "-p" => matches!(value.as_str(), "tcp" | "udp" | "ARP" | "IPv4"),
+            "-s" | "-d" | "-i" | "-o" | "--dport" | "--dst-type" | "--ctstate" | "--comment"
+            | "--to-destination" | "--ip-src" | "--ip-proto" | "--ip-dport" | "--arp-ip-src" => {
+                !value.starts_with(['-', '!'])
+            }
+            _ => false,
+        };
+        if !known {
+            return false;
+        }
+    }
+    true
 }
 
 fn value_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -694,6 +715,14 @@ mod tests {
             "iptables -w 30 -t nat -A OUTPUT -m comment --comment chvm:0123456789ab -j DROP",
             "iptables -w 30 -t nat -D OUTPUT -j DROP",
             "iptables -w 30 -t nat -D OUTPUT --modprobe=/tmp/x -m comment --comment chvm:0123456789ab",
+            // iptables would delete rule 1, whatever that is.
+            "iptables -w 30 -t nat -D PREROUTING 1 -m comment --comment chvm:0123456789ab",
+            "iptables -w 30 -t nat -D PREROUTING -m comment --comment chvm:0123456789ab 1",
+            "iptables -w 30 -t raw -D PREROUTING -m comment --comment chvm:0123456789ab -j DROP",
+            "iptables -w 30 -t nat -D PREROUTING -m ../x -m comment --comment chvm:0123456789ab",
+            "iptables -t nat -D PREROUTING -m comment --comment chvm:0123456789ab -j DROP",
+            "ebtables --concurrent -t nat -D PREROUTING 1:9 -i tap-01234567",
+            "iptables",
             "",
         ] {
             assert_eq!(RuleCommand::parse_owned_delete(record, VM), None, "{record}");
