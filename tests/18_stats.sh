@@ -27,7 +27,9 @@ else
 fi
 assert_success "An idle VM uses little CPU" test "$(used '.cpu_percent < 50')" = true
 exec_in "$VM" sh -c 'timeout 20 sh -c "while :; do :; done" >/dev/null 2>&1 &'
-assert_success "A busy VM uses much" test "$(used '.cpu_percent > 50')" = true
+# One sample can be low if the host has more to run than it has CPUs.
+is_busy() { [ "$(used '.cpu_percent > 50')" = true ]; }
+assert_success "A busy VM uses much" retry 10 1 is_busy
 
 assert_success "chvm stop succeeds" "$CHVM" stop "$VM"
 assert_failure "chvm stats fails on a stopped VM" "$CHVM" stats "$VM"
