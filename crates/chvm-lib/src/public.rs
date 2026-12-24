@@ -213,6 +213,10 @@ impl Layout {
     fn log(&self, vm_id: &str) -> PathBuf {
         self.logs.join(format!("{vm_id}.log"))
     }
+
+    fn temp_log(&self, vm_id: &str) -> PathBuf {
+        self.logs.join(format!(".{vm_id}"))
+    }
 }
 
 /// Root's side. What root does never depends on it, so a failure is only logged.
@@ -263,7 +267,7 @@ impl Publisher {
             return Ok(());
         }
         // Replaced at once, for those following it.
-        let temp = self.layout.logs.join(format!(".{vm_id}"));
+        let temp = self.layout.temp_log(vm_id);
         remove_if_exists(&temp)?;
         match std::fs::hard_link(&private, &temp) {
             // The administrator has moved vms/ to another disk.
@@ -280,7 +284,12 @@ impl Publisher {
     }
 
     pub fn forget_vm(&self, vm_id: &str) {
-        for path in [self.layout.vm(vm_id), self.layout.log(vm_id)] {
+        // The summary last: as long as it is there, the next chvm finishes this.
+        for path in [
+            self.layout.temp_log(vm_id),
+            self.layout.log(vm_id),
+            self.layout.vm(vm_id),
+        ] {
             if let Err(e) = remove_if_exists(&path) {
                 warn!(path = %path.display(), error = %e, "Failed to remove what the chvm group sees of a removed VM");
             }

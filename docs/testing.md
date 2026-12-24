@@ -25,7 +25,7 @@ bash tests/run_tests.sh
 The runner:
 1. Builds the workspace in release mode with the musl target, unless `CHVM` names a binary
 2. Re-runs itself as root
-3. Creates a private `CHVM_HOME` below `/var/tmp` and copies a guest kernel into it. The VMs, images and kernels in your `~/.chvm` are not touched
+3. Creates a private `CHVM_HOME` below `/var/tmp` and copies a guest kernel into it. The VMs, images and kernels in `/var/lib/chvm` are not touched
 4. Runs each numbered suite in order
 5. Looks for VMs, processes and mounts that the suites left behind. Each counts as a failure
 6. Deletes the private `CHVM_HOME` and displays the results. The exit code is 1 if anything failed
@@ -51,7 +51,7 @@ The suites cannot be run directly, only through the runner.
 | Variable           | Description |
 | ------------------ | ----------- |
 | `CHVM`             | Test this binary, with the `chvm-init` next to it, instead of building one |
-| `CHVM_TEST_KERNEL` | Guest kernel. Default: your default chvm kernel, or else the host's |
+| `CHVM_TEST_KERNEL` | Guest kernel. Default: that of `/var/lib/chvm`, or else the host's |
 | `CHVM_TEST_TMPDIR` | Where to create the private `CHVM_HOME` (default: `/var/tmp`) |
 | `TIMEOUT`          | Seconds to wait for a VM to change its state (default: 60) |
 
@@ -89,6 +89,7 @@ tests/
   24_published_ports.sh    # Traffic through ports, port conflicts
   25_restart_resources.sh  # Restarts leak no TAPs, rules or processes
   26_storage_quota.sh      # --storage-quota keeps its data
+  27_group_access.sh       # permissions, and what the chvm group and others can see
 ```
 
 The beginning of each file says what it covers.
