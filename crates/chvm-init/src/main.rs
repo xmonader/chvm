@@ -81,6 +81,15 @@ fn main() {
         signal::poweroff(signal::EXIT_INIT_FAILED);
     }
 
+    // Mount additional volumes (needs virtiofs module loaded). Without one of
+    // them, the workload's data would silently go to the rootfs instead. For
+    // the same reason this comes before the exec server: the host takes a VM
+    // for started as soon as that answers.
+    if let Err(e) = mounts::mount_volumes(&config.mounts) {
+        eprintln!("[init] Fatal: {e}");
+        signal::poweroff(signal::EXIT_INIT_FAILED);
+    }
+
     // Start vsock servers in background threads BEFORE configuring the
     // network. The exec/shell servers only depend on the vsock module (loaded
     // above), not on eth0. Binding them first guarantees chvm exec/attach can
@@ -98,9 +107,6 @@ fn main() {
     if let Err(e) = network::setup_network() {
         eprintln!("[init] Warning: Failed to setup network: {e}");
     }
-
-    // Mount additional volumes (needs virtiofs module loaded)
-    mounts::mount_volumes(&config.mounts);
 
     // Setup and spawn mycelium if configured
     match mycelium::setup_mycelium() {

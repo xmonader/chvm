@@ -31,9 +31,3 @@ futures = { workspace = true }
 which = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
-
-[lints.rust]
-# tokio >= 1.53.3 deprecates AsyncFd::new (RUSTSEC-2026-0386). console/mod.rs
-# hands it an owned File, which is the sound case. Remove this once that call
-# is `unsafe { AsyncFd::register(pty) }`.
-deprecated = "allow"

@@ -1,6 +1,9 @@
 use crate::cli::SetupArgs;
 use chvm_lib::paths::Paths;
 
+/// What scripts/build-kernel.sh builds by default.
+const BUILT_KERNEL_VERSION: &str = "6.12.123";
+
 pub fn execute(args: &SetupArgs) -> anyhow::Result<()> {
     let paths = Paths::resolve();
 
@@ -39,7 +42,7 @@ pub fn execute(args: &SetupArgs) -> anyhow::Result<()> {
             println!("\nSetup complete! Run 'chvm doctor' to verify.");
             println!("\nFor best performance, build a custom kernel:");
             println!("  bash scripts/build-kernel.sh");
-            println!("  chvm kernel set-default vmlinux-chvm-6.6.70");
+            println!("  chvm kernel set-default vmlinux-chvm-{BUILT_KERNEL_VERSION}");
         }
         "kernel" => {
             paths.ensure_dirs()?;
@@ -97,5 +100,15 @@ fn setup_access_group(paths: &Paths) {
         println!("  sudo usermod -aG {group} <user>");
     } else {
         eprintln!("  Warning: could not configure the '{group}' access group (needs root)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_suggested_kernel_is_the_one_the_script_builds() {
+        let script = include_str!("../../../../scripts/build-kernel.sh");
+        let line = format!("DEFAULT_KERNEL_VERSION={}", super::BUILT_KERNEL_VERSION);
+        assert!(script.lines().any(|l| l == line));
     }
 }

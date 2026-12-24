@@ -115,7 +115,8 @@ impl StorageBackend for VirtioFsBackend {
         // Start virtiofsd
         let socket_path = storage_dir.join("virtiofsd.sock");
         let virtiofsd_bin = find_virtiofsd_path(self.virtiofsd_bin.as_deref())?;
-        let pid = launch_virtiofsd(&virtiofsd_bin, &merged_dir, false, &socket_path).await?;
+        let pid =
+            launch_virtiofsd(&virtiofsd_bin, &merged_dir, ROOTFS_OPTIONS, &socket_path).await?;
 
         mounts.keep();
         Ok(StorageResult {
@@ -178,13 +179,16 @@ pub async fn prepare_volume(
 ) -> anyhow::Result<PreparedVolume> {
     let source = validate_volume_source(source)?;
     let virtiofsd_bin = find_virtiofsd_path(virtiofsd_bin)?;
-    if read_only {
+    let options: &[&str] = if read_only {
         require_readonly_support(&virtiofsd_bin)?;
-    }
+        &["--readonly"]
+    } else {
+        &[]
+    };
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let virtiofsd_pid = launch_virtiofsd(&virtiofsd_bin, &source, read_only, socket_path).await?;
+    let virtiofsd_pid = launch_virtiofsd(&virtiofsd_bin, &source, options, socket_path).await?;
     Ok(PreparedVolume {
         source,
         socket_path: socket_path.to_path_buf(),
@@ -222,7 +226,11 @@ fn help_lists_readonly(help: &str) -> bool {
     help.split_whitespace().any(|word| word == "--readonly")
 }
 
-fn virtiofsd_args(shared_dir: &Path, read_only: bool, socket_path: &Path) -> Vec<OsString> {
+/// Guests see the file capabilities of the image's programs (such as `ping`)
+/// only with extended attributes.
+const ROOTFS_OPTIONS: &[&str] = &["--xattr"];
+
+fn virtiofsd_args(shared_dir: &Path, options: &[&str], socket_path: &Path) -> Vec<OsString> {
     let option = |name: &str, path: &Path| {
         let mut arg = OsString::from(name);
         arg.push(path);
@@ -233,9 +241,7 @@ fn virtiofsd_args(shared_dir: &Path, read_only: bool, socket_path: &Path) -> Vec
         option("--shared-dir=", shared_dir),
         "--cache=auto".into(),
     ];
-    if read_only {
-        args.push("--readonly".into());
-    }
+    args.extend(options.iter().map(OsString::from));
     args
 }
 
@@ -247,7 +253,7 @@ fn virtiofsd_args(shared_dir: &Path, read_only: bool, socket_path: &Path) -> Vec
 async fn launch_virtiofsd(
     virtiofsd_bin: &str,
     shared_dir: &Path,
-    read_only: bool,
+    options: &[&str],
     socket_path: &Path,
 ) -> anyhow::Result<i32> {
     // SIGKILL leaves the socket behind, and a stale one looks ready.
@@ -267,7 +273,7 @@ async fn launch_virtiofsd(
 
     let mut command = Command::new(virtiofsd_bin);
     command
-        .args(virtiofsd_args(shared_dir, read_only, socket_path))
+        .args(virtiofsd_args(shared_dir, options, socket_path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
@@ -603,7 +609,7 @@ mod tests {
         std::fs::write(dir.path().join("virtiofsd.log"), b"previous run\n").unwrap();
         let bin = fake_virtiofsd(dir.path(), "echo 'bad shared dir' >&2; exit 3");
 
-        let err = launch_virtiofsd(&bin, dir.path(), false, &socket)
+        let err = launch_virtiofsd(&bin, dir.path(), &[], &socket)
             .await
             .unwrap_err()
             .to_string();
@@ -622,7 +628,7 @@ mod tests {
             r#"[ "$1" = --help ] && exit; : > "$sock"; echo 'sandbox failed' >&2; exit 1"#,
         );
 
-        let err = launch_virtiofsd(&bin, dir.path(), false, &socket)
+        let err = launch_virtiofsd(&bin, dir.path(), &[], &socket)
             .await
             .unwrap_err();
 
@@ -638,7 +644,7 @@ mod tests {
             r#"[ "$1" = --help ] && exit; : > "$sock"; sleep 60"#,
         );
 
-        let pid = launch_virtiofsd(&bin, dir.path(), false, &socket)
+        let pid = launch_virtiofsd(&bin, dir.path(), &[], &socket)
             .await
             .unwrap();
         let session = nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(pid)));
@@ -648,13 +654,12 @@ mod tests {
     }
 
     #[test]
-    fn readonly_flag_is_passed_only_for_read_only_shares() {
-        let args = |read_only| virtiofsd_args(Path::new("/srv"), read_only, Path::new("/s.sock"));
-        assert_eq!(
-            args(false),
-            ["--socket-path=/s.sock", "--shared-dir=/srv", "--cache=auto"]
-        );
-        assert_eq!(args(true).last().unwrap(), "--readonly");
+    fn options_follow_the_common_arguments() {
+        let args = |options| virtiofsd_args(Path::new("/srv"), options, Path::new("/s.sock"));
+        let common = ["--socket-path=/s.sock", "--shared-dir=/srv", "--cache=auto"];
+        assert_eq!(args(&[]), common);
+        assert_eq!(args(ROOTFS_OPTIONS)[..3], common);
+        assert_eq!(args(ROOTFS_OPTIONS)[3..], ["--xattr"]);
     }
 
     #[test]

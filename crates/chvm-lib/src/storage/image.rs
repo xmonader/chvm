@@ -672,6 +672,10 @@ fn tree_usage(root: &Path) -> std::io::Result<TreeUsage> {
     Ok(usage)
 }
 
+/// Serializes the tests that change `CHVM_INIT_BIN`.
+#[cfg(test)]
+pub(super) static INIT_BIN_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
