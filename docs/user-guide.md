@@ -107,7 +107,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--storage <TYPE>`                   | virtiofs       | Storage backend: `block` or `virtiofs`               |
 | `--disk-size <SIZE>`                 |                | Root disk size, `block` only (`2G`, `1536M`)         |
 | `--storage-quota <SIZE>`             |                | Limit on what the guest can write to its root filesystem, `virtiofs` only |
-| `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, or `none`           |
+| `--network <MODE>`                   | tap            | Network mode: `tap`, `mycelium`, `mycelium-host`, or `none` |
 | `-p, --publish <HOST:GUEST[/PROTO]>` |                | Port forward, optional `/tcp` or `/udp` (repeatable); not without a network |
 | `-e, --env <NAME[=VALUE]>`           |                | Environment variable (repeatable), see [below](#environment-of-the-command) |
 | `--env-file <FILE>`                  |                | File of environment variables (repeatable), see [below](#environment-of-the-command) |
@@ -122,6 +122,7 @@ All options of chvm must come **before** the image. Everything after the image i
 | `--rm`                               | false          | Remove VM when it exits                              |
 | `--rootfs <DIR>`                     |                | Use local rootfs directory; `<IMAGE>` is still required, but ignored |
 | `--mycelium-peers <ADDR>`            | from config    | Mycelium peer addresses (repeatable), only with `--network mycelium` |
+| `--mycelium-expose <PORT>`           | none           | What the overlay may connect to: `PORT`, `PORT/udp` or `all` (repeatable), only with `--network mycelium-host` |
 
 `--memory` must have room for the guest's kernel: at least 45 MB for the custom kernel, and about 82 MB for one extracted from an Ubuntu host. Less is refused with the exact minimum. The workload needs memory on top of that.
 
@@ -650,7 +651,7 @@ While the VM runs, its `cloud-hypervisor` process holds the port, so a program t
 
 ### Mycelium Networking
 
-[Mycelium](https://github.com/threefoldtech/mycelium) provides a peer-to-peer IPv6 overlay network. Each VM gets a globally-unique IPv6 address derived from a generated key pair. It is only used with `--network mycelium`, or if the config makes it the default.
+[Mycelium](https://github.com/threefoldtech/mycelium) provides a peer-to-peer IPv6 overlay network. With `--network mycelium`, described here, every VM runs a node of its own; to use the node of the host instead, see [Mycelium Through the Host](#mycelium-through-the-host). Each VM gets a globally-unique IPv6 address derived from a generated key pair. It is only used with `--network mycelium`, or if the config makes it the default.
 
 > **Note:** With the default public peers, every service that listens on the VM's mycelium address can be reached by anyone on that network. chvm does not filter it.
 
@@ -714,6 +715,52 @@ MYC2_IP=$(chvm inspect myc2 --check-mycelium-health | jq -r '.network_state.myce
 # Ping from myc1 to myc2
 chvm exec myc1 ping -6 -c 4 "$MYC2_IP"
 ```
+
+### Mycelium Through the Host
+
+If the host already runs a mycelium node, a VM can use it instead of running its own: `--network mycelium-host`. The VM gets the usual network (`eth0`, NAT, `-p`) and a second NIC, `eth1`, with one address out of the /64 that the host's node owns. The guest needs no mycelium binary, no key and no peers.
+
+```bash
+sudo chvm run -d --name web --network mycelium-host --mycelium-expose 80 nginx:alpine
+sudo chvm inspect web | jq -r .network_state.mycelium_ip
+```
+
+#### What the host needs
+
+- A running mycelium node with a TUN device (not `--no-tun`). chvm finds it by the address the TUN holds, a /7 in `400::/7`. With several such nodes, name the one to use in `config.json`: `"mycelium_interface": "mycelium"`.
+- `ip6tables`. Without it, VMs of this mode do not start.
+- IPv6 forwarding, `net.ipv6.conf.all.forwarding=1`. **chvm does not switch it on.** It changes the whole host: the host stops accepting router advertisements, and so can lose its IPv6 address and default route, unless `accept_ra` is 2 on the uplink; and it routes between all its interfaces unless a firewall says otherwise. To switch it on (replace `eth0` with the interface of your IPv6 default route, `ip -6 route show default`):
+
+  ```bash
+  sudo sysctl -w net.ipv6.conf.eth0.accept_ra=2
+  sudo sysctl -w net.ipv6.conf.all.forwarding=1
+  ```
+
+  Put both into a file in `/etc/sysctl.d/` to keep them after a reboot.
+
+`chvm doctor` says whether the mode is usable, and why not.
+
+#### Who can reach whom
+
+From the VM, everything in `400::/7` except the host itself can be reached through `eth1`. From the overlay, **nothing can reach the VM** unless you say so, apart from replies to connections it made:
+
+| Option | The overlay can connect to |
+| ------ | -------------------------- |
+| (none) | nothing, not even ping |
+| `--mycelium-expose 80 --mycelium-expose 53/udp` | TCP port 80 and UDP port 53 |
+| `--mycelium-expose all` | every port, and ping |
+
+`-p` stays IPv4 only. The host cannot connect to a VM's mycelium address, and VMs of one host cannot reach each other over mycelium, not even exposed ports.
+
+#### Address
+
+The address is derived from the VM's ID and the node's /64, so it stays the same over stop and start. If the host's node gets another key, its /64 changes: a running VM keeps the old address, which no longer works (`chvm inspect --check-mycelium-health` says `unhealthy`), and gets one in the new /64 when it is started again.
+
+The guest reaches `400::/7` only; this mode does not give it IPv6 access to anything else.
+
+#### Checksums
+
+`eth1` takes packets whose checksum is not finished, as virtio network devices usually can. It has to: mycelium (seen with 0.7.9) merges what it receives into large packets with a wrong partial checksum, which does no harm as long as nobody computes the rest. So a capture in the guest shows wrong checksums, and a guest that forwards what arrives on `eth1` on to another machine or network may pass on corrupt packets.
 
 ### No Networking
 
@@ -800,12 +847,13 @@ All fields are optional. Command-line options take precedence over them. A file 
 | ----- | ------- | ----------- |
 | `default_vcpu` | `1` | Number of vCPUs |
 | `default_memory_mb` | `512` | Memory in MB |
-| `default_network_mode` | `"tap"` | `tap`, `mycelium` or `none` |
+| `default_network_mode` | `"tap"` | `tap`, `mycelium`, `mycelium-host` or `none` |
 | `default_storage_backend` | `"virtiofs"` | `virtiofs` or `block` |
 | `default_block_disk_size_mb` | `null` | Default for `--disk-size`, in MB |
 | `default_virtiofs_quota_mb` | `null` | Default for `--storage-quota`, in MB |
 | `default_bridge` | `"chvm0"` | Name of the bridge, up to 15 characters |
 | `default_mycelium_peers` | two public peers | Peers for `--network mycelium` without `--mycelium-peers` |
+| `mycelium_interface` | `null` | TUN device of the host's mycelium node, for `mycelium-host` on a host with several |
 | `kernel_path` | `null` | Kernel to boot instead of the default one |
 | `virtiofsd_bin` | `null` | virtiofsd to use instead of the one found |
 | `cloud_hypervisor_bin` | `null` | Cloud Hypervisor to use instead of the one found; `CHVM_CH_BIN` takes precedence |

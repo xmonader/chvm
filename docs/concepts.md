@@ -95,6 +95,8 @@ A VM gets the first address that no other active VM has. VMs are isolated: they 
 
 **Mycelium (opt-in):** Extends TAP networking with a peer-to-peer IPv6 overlay. The `mycelium` binary is injected into the guest and started by chvm-init. Each VM gets a globally-unique IPv6 address.
 
+**Mycelium through the host (opt-in):** TAP networking plus a second, routed NIC with one address of the /64 that the host's mycelium node owns. The node delivers that /64 to the host, which routes single addresses of it to VMs and filters them. No mycelium in the guest.
+
 **None:** No network configuration. vsock (exec/attach) still works.
 
 **Port forwarding:** iptables DNAT rules forward host ports to guest ports. Supports TCP (default) and UDP (`-p 5353:53/udp`).

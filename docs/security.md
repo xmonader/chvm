@@ -54,7 +54,7 @@ Each VM is a hardware-isolated microVM: dedicated kernel, dedicated memory, virt
 - The host is reachable only through virtio devices and the network interface chvm configured. Services on the host that listen on all IPv4 addresses are reachable for guests, at `192.168.200.1` or any other IPv4 address of the host. Over IPv6 they are not.
 - With the block backend, the host filesystem is visible only via explicitly requested mounts (`-v`). The default virtiofs backend additionally shares the VM's own root filesystem, an overlay below `/var/lib/chvm/vms/`.
 - A guest writes to a volume **as root on the host**, and can create setuid files there. Share only directories made for it, and use `:ro` where the guest need not write. `:ro` is enforced by virtiofsd on the host, so not even a compromised guest kernel gets around it.
-- TAP networking places the VM on a private bridge with NAT; `-p` port forwards and the mycelium overlay are the only inbound paths from other machines, both created explicitly per VM.
+- TAP networking places the VM on a private bridge with NAT; `-p` port forwards, the mycelium overlay and `--mycelium-expose` are the only inbound paths from other machines, each created explicitly per VM.
 
 ### Network isolation
 
@@ -72,6 +72,24 @@ The rules for the default bridge, in the order a packet meets them. The full tab
 So a guest can reach the internet, the host, and what the host can reach, including your local network. Another machine can reach a guest only through published ports, even if it routes the guest subnet through this host. A guest can reach another one only through its published ports, at the host's address.
 
 A published port listens on all addresses of the host. A port that a program of the host listens on is refused. Each rule is tagged with its VM, and stopping a VM removes exactly its rules.
+
+### Mycelium through the host
+
+`--network mycelium-host` adds a second NIC to the VM, on a TAP of its own (`tap6-…`) that is routed, not bridged. The first NIC and its rules are as above. It opens this:
+
+- The VM can send to everyone on the mycelium network, with an address that identifies this host's node. Whatever it does there looks like it comes from your host's /64.
+- What `--mycelium-expose` names can be reached by everyone on that network. Nothing else can.
+- The host must have IPv6 forwarding on. chvm does not switch it on, but its effect is not limited to VMs: between other interfaces, only your firewall keeps the host from routing.
+
+| Where, on the VM's second TAP | Rule |
+| ----------------------------- | ---- |
+| Host side | No address but `fe80::1`; takes no router advertisements or redirects; answers no ARP request |
+| `iptables` raw PREROUTING | Drops all IPv4 |
+| `ip6tables` raw PREROUTING | Drops what has another MAC or IPv6 source than the VM's. Accepts neighbour discovery for `fe80::1`. Drops what is for any address of the host, outside `400::/7` or inside the host node's own /64 |
+| `ip6tables` INPUT | Neighbour discovery for `fe80::1`, nothing else: no service of the host, by any of its addresses |
+| `ip6tables` FORWARD | From the VM: only to the node's TUN. To the VM: only from that TUN, replies and exposed ports |
+
+Each rule is tagged with its VM and removed when it stops. The rules are inserted at the top of their chains at start; software that later inserts an `ACCEPT` above them, or a firewall reload that drops them, weakens or breaks this until the VM is started again. A reload that drops them leaves the VM's link filtered by nothing but the host's own rules. Frames other than IPv4 and IPv6 reach no service through the host's IP stack, but programs that read raw frames from all interfaces see them. A mycelium node looks for peers on every link, so the guest can see the host node's discovery messages; it cannot connect to it.
 
 What chvm does **not** provide (and you should not expect):
 
@@ -94,8 +112,8 @@ What chvm does **not** provide (and you should not expect):
 - **Images are unpacked with their owners and setuid bits.** A setuid-root program of an image is also one on the host. Only the permissions of the data directory keep users from running it: do not open `images/` or `vms/`.
 - **Environment variables are not secret in the guest.** Values of `-e`, and the command, are on the guest's kernel command line: every process in the guest can read them in `/proc/cmdline`. Pass what only some of them may know in a file on a volume.
 - **What you type is in the host's process list.** Every user of the host can read the command line of a running program. That includes `chvm` itself, which stays alive for a foreground `run` or `exec`, and `sudo`, which also logs it. So do not write a secret as `-e NAME=VALUE` or as an argument of the command: put it in a file that only you can read (mode 0600) and pass `--env-file`. `-e NAME`, which takes the value from chvm's environment, also keeps it off the command line, but `sudo` and `doas` usually remove the variable. The processes chvm starts, among them `cloud-hypervisor`, are told neither the command nor the environment on their command line.
-- **There is no IPv6 networking.** chvm assigns no IPv6 addresses, and blocks IPv6 between guests and the host, including link-local. A mycelium daemon on the host therefore does not discover guests on `chvm0` by itself; they peer over IPv4. A bridge that already existed when you upgraded chvm is closed at the next VM start.
-- **The mycelium overlay is not filtered.** It is IPv6 that only exists inside the guest and reaches its peers encrypted over IPv4: whatever a VM serves on its mycelium address can be reached by everyone on that network.
+- **There is no IPv6 networking** but the mycelium address of `--network mycelium-host`. On the bridge, chvm assigns no IPv6 addresses, and blocks IPv6 between guests and the host, including link-local. A mycelium daemon on the host therefore does not discover guests on `chvm0` by itself; they peer over IPv4. A bridge that already existed when you upgraded chvm is closed at the next VM start.
+- **The overlay of `--network mycelium` is not filtered** (that of `mycelium-host` is). It is IPv6 that only exists inside the guest and reaches its peers encrypted over IPv4: whatever a VM serves on its mycelium address can be reached by everyone on that network.
 - **With `net.bridge.bridge-nf-call-iptables=1`**, which Docker usually sets, guests cannot reach each other's published ports. Isolation is not weakened.
 - **Without `ebtables`**, VMs start with a warning, and a guest can use the addresses of others, also in frames tagged with VLAN id 0. The host stays closed to IPv6, which needs no `ebtables`. `chvm doctor` reports a missing `ebtables` and `br_netfilter` setting.
 - **Early versions changed the owner of host files.** If you have used a chvm that kept its data in `~/.chvm`, check the host: see [Upgrading](upgrading.md).
