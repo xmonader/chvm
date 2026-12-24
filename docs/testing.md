@@ -52,6 +52,8 @@ The suites cannot be run directly, only through the runner.
 | ------------------ | ----------- |
 | `CHVM`             | Test this binary, with the `chvm-init` next to it, instead of building one |
 | `CHVM_TEST_KERNEL` | Guest kernel. Default: that of `/var/lib/chvm`, or else the host's |
+| `CHVM_TEST_VIRTIOFSD` | Use this `virtiofsd` instead of the installed one |
+| `CHVM_MYCELIUM_BIN` | Put this `mycelium` into guests instead of the installed one |
 | `CHVM_TEST_TMPDIR` | Where to create the private `CHVM_HOME` (default: `/var/tmp`) |
 | `TIMEOUT`          | Seconds to wait for a VM to change its state (default: 60) |
 

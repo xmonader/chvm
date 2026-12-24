@@ -17,7 +17,11 @@ fi
 VM="${TEST_PREFIX}-quota"
 if ! output=$("$CHVM" create --network tap --name "$VM" --storage virtiofs --storage-quota 1G \
         alpine:latest sleep 3600 2>&1); then
-    fail "Create a VM with a storage quota" "$output"
+    if [[ "$output" == *"unavailable for the selected kernel"* ]]; then
+        skip "Storage quota tests" "The guest kernel cannot boot from virtiofs"
+    else
+        fail "Create a VM with a storage quota" "$output"
+    fi
     test_end
 fi
 if ! output=$("$CHVM" start "$VM" 2>&1); then

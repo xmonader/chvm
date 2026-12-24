@@ -16,6 +16,8 @@
 #                     building one
 #   CHVM_TEST_KERNEL  guest kernel; default: your default chvm kernel, else one
 #                     extracted from the host
+#   CHVM_TEST_VIRTIOFSD  virtiofsd to use instead of the installed one
+#   CHVM_MYCELIUM_BIN  mycelium binary to put into guests, as for chvm itself
 #   CHVM_TEST_TMPDIR  where to create the CHVM_HOME (default: /var/tmp)
 set -euo pipefail
 
@@ -68,6 +70,8 @@ if [ "$(id -u)" -ne 0 ]; then
         CHVM="$CHVM" \
         CHVM_TEST_KERNEL="${CHVM_TEST_KERNEL:-}" \
         CHVM_TEST_TMPDIR="${CHVM_TEST_TMPDIR:-}" \
+        CHVM_TEST_VIRTIOFSD="${CHVM_TEST_VIRTIOFSD:-}" \
+        ${CHVM_MYCELIUM_BIN:+CHVM_MYCELIUM_BIN="$CHVM_MYCELIUM_BIN"} \
         TIMEOUT="${TIMEOUT:-60}" \
         bash "$SCRIPT_DIR/run_tests.sh" "$@"
 fi
@@ -107,6 +111,10 @@ fi
 CHVM_HOME="$(mktemp -d "${CHVM_TEST_TMPDIR:-/var/tmp}/chvm-test.XXXXXX")"
 export CHVM_HOME
 touch "$CHVM_HOME/.chvm-test-home"
+if [ -n "${CHVM_TEST_VIRTIOFSD:-}" ]; then
+    jq -n --arg path "$(realpath -e -- "$CHVM_TEST_VIRTIOFSD")" \
+        '{ virtiofsd_bin: $path }' > "$CHVM_HOME/config.json"
+fi
 
 LEFTOVERS=0
 

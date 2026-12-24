@@ -211,6 +211,17 @@ retry() {
     return 1
 }
 
+# free_port PORT [PROTOCOL]: the first port from PORT on that nothing on this
+# host uses. Print it.
+free_port() {
+    local port="$1" flag=-t
+    [ "${2:-tcp}" = tcp ] || flag=-u
+    while [ -n "$(ss -Han "$flag" "sport = :$port")" ]; do
+        port=$((port + 1))
+    done
+    echo "$port"
+}
+
 # --- VM helpers ---
 
 # Network mode of the VMs that run_fg and start_vm create. Not chvm's default,
@@ -314,7 +325,8 @@ cleanup_all() {
 # Path of the virtiofsd that chvm would use, in its search order.
 find_virtiofsd() {
     local candidate
-    for candidate in virtiofsd /usr/libexec/virtiofsd /usr/lib/virtiofsd \
+    for candidate in ${CHVM_TEST_VIRTIOFSD:+"$CHVM_TEST_VIRTIOFSD"} \
+        virtiofsd /usr/libexec/virtiofsd /usr/lib/virtiofsd \
         /usr/lib/qemu/virtiofsd /usr/local/bin/virtiofsd /usr/bin/virtiofsd; do
         if command -v "$candidate" 2>/dev/null; then
             return 0
@@ -334,7 +346,8 @@ require_virtiofsd() {
 # Whether chvm would find a mycelium binary to inject.
 find_mycelium() {
     local candidate
-    for candidate in "$(dirname "$CHVM")/mycelium" "$CHVM_HOME/bin/mycelium" \
+    for candidate in ${CHVM_MYCELIUM_BIN:+"$CHVM_MYCELIUM_BIN"} \
+        "$(dirname "$CHVM")/mycelium" "$CHVM_HOME/bin/mycelium" \
         /usr/local/lib/chvm/mycelium /usr/local/bin/mycelium /usr/lib/chvm/mycelium \
         /usr/bin/mycelium; do
         if [ -x "$candidate" ]; then

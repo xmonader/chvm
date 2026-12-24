@@ -30,7 +30,8 @@ setup_nginx() {
 
 PF_VM="${TEST_PREFIX}-nginx-pf"
 
-require_vm "$PF_VM" -p 28080:80 alpine:latest sleep 3600
+PORT=$(free_port 28080)
+require_vm "$PF_VM" -p "$PORT:80" alpine:latest sleep 3600
 pass "Port-forward VM started"
 
 # Install and start nginx
@@ -58,10 +59,10 @@ fi
 
 # Test: iptables DNAT rule was created for port forward
 ipt_output=$(iptables -w -t nat -S 2>&1) || true
-if echo "$ipt_output" | grep -q -- "--dport 28080 .*--to-destination $tap_ip:80"; then
-    pass "iptables DNAT rule exists for port 28080"
+if echo "$ipt_output" | grep -q -- "--dport $PORT .*--to-destination $tap_ip:80"; then
+    pass "iptables DNAT rule exists for port $PORT"
 else
-    fail "iptables DNAT rule exists for port 28080" "Rule not found"
+    fail "iptables DNAT rule exists for port $PORT" "Rule not found"
 fi
 
 # Test: access nginx via exec from inside the VM (verifies nginx actually serves)

@@ -7,9 +7,13 @@ test_start "27 — Group Access"
 
 VM="${TEST_PREFIX}-group"
 SECRET="s3cret-$$"
-require_vm "$VM" -p 18027:80 -e "TOKEN=$SECRET" alpine:latest \
+PORT=$(free_port 18027)
+require_vm "$VM" -p "$PORT:80" -e "TOKEN=$SECRET" alpine:latest \
     sh -c 'echo log-marker; sleep 3600' "$SECRET"
 id=$(vm_field "$VM" .id)
+# The VM counts as running before its command does.
+has_marker() { "$CHVM" logs "$VM" 2>/dev/null | grep -q log-marker; }
+assert_success "The command has written its output" retry 30 1 has_marker
 vm_dir="$CHVM_HOME/vms/$id"
 summary="$CHVM_HOME/public/vms/$id.json"
 
@@ -54,7 +58,7 @@ as_stranger() { setpriv --reuid=65534 --regid=65534 --clear-groups "$@"; }
 
 assert_output "A member can list VMs" "$VM" as_member "$bindir/chvm" list
 assert_output "A member can list IDs" "$id" as_member "$bindir/chvm" list -q
-assert_output "A member sees published ports" "18027->80/tcp" as_member "$bindir/chvm" list
+assert_output "A member sees published ports" "$PORT->80/tcp" as_member "$bindir/chvm" list
 assert_output "A member can list images" "alpine" as_member "$bindir/chvm" images
 assert_output "A member can see events" "running" as_member "$bindir/chvm" events "$VM"
 assert_output "A member can read logs" "log-marker" as_member "$bindir/chvm" logs "$VM"

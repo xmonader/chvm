@@ -11,7 +11,8 @@ assert_output "doctor --gc reports no crashed VMs when none exist" "No crashed V
 # --- Leftovers that belong to a stopped VM are removed ---
 
 VM="${TEST_PREFIX}-gc-owned"
-if start_vm "$VM" -p 59999:80 alpine:latest sleep 3600; then
+PORT=$(free_port 59000)
+if start_vm "$VM" -p "$PORT:80" alpine:latest sleep 3600; then
     tap=$(vm_field "$VM" .network_state.tap_device)
     ip=$(vm_ip "$VM")
     id=$(vm_field "$VM" .id)
@@ -22,7 +23,7 @@ if start_vm "$VM" -p 59999:80 alpine:latest sleep 3600; then
     else
         # Recreate what an interrupted stop would leave behind: chvm tags its
         # rules with the ID of the VM.
-        rule=(PREROUTING -p tcp --dport 59999
+        rule=(PREROUTING -p tcp --dport "$PORT"
             -m comment --comment "chvm:$id" -j DNAT --to-destination "$ip:80")
         on_exit ip link delete "$tap"
         on_exit iptables -w -t nat -D "${rule[@]}"

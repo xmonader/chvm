@@ -10,7 +10,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 
 test_start "24 — Published Ports"
 
-PORT=28081
+PORT=$(free_port 28081)
 FIRST="${TEST_PREFIX}-web1"
 SECOND="${TEST_PREFIX}-web2"
 

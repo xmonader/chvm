@@ -30,7 +30,7 @@ if ! command -v iptables-save >/dev/null; then
     test_end
 fi
 
-ARGS=(-p 28082:80)
+ARGS=(-p "$(free_port 28082):80")
 if find_virtiofsd >/dev/null; then
     make_volume VOLUME
     ARGS+=(-v "$VOLUME:/data")

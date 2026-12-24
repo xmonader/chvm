@@ -20,7 +20,8 @@ setup_redis() {
 
 PF_VM="${TEST_PREFIX}-redis-pf"
 
-require_vm "$PF_VM" -p 26379:6379 alpine:latest sleep 3600
+PORT=$(free_port 26379)
+require_vm "$PF_VM" -p "$PORT:6379" alpine:latest sleep 3600
 pass "Port-forward VM started"
 
 # Install and start redis
@@ -79,10 +80,10 @@ fi
 
 # Test: iptables DNAT rule was created
 ipt_output=$(iptables -w -t nat -S 2>&1) || true
-if echo "$ipt_output" | grep -q -- "--dport 26379 .*--to-destination $tap_ip:6379"; then
-    pass "iptables DNAT rule exists for port 26379"
+if echo "$ipt_output" | grep -q -- "--dport $PORT .*--to-destination $tap_ip:6379"; then
+    pass "iptables DNAT rule exists for port $PORT"
 else
-    fail "iptables DNAT rule exists for port 26379" "Rule not found"
+    fail "iptables DNAT rule exists for port $PORT" "Rule not found"
 fi
 
 cleanup_vm "$PF_VM"
