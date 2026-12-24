@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Context;
+use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
 use crate::oci::root_dir::RootDir;
@@ -287,6 +288,48 @@ pub(crate) fn try_inject_guest_bootstrap(
     inject_host_kernel_modules(&root)
 }
 
+/// Identifies the content that [`try_inject_guest_bootstrap`] would inject now,
+/// for caching its result. Fails if a mandatory binary is missing.
+pub(crate) fn guest_bootstrap_key(inject_mycelium: bool) -> anyhow::Result<String> {
+    let mut helpers = vec![Some(find_helper(&CHVM_INIT, &[])?)];
+    helpers.push(match inject_mycelium {
+        true => Some(find_helper(&MYCELIUM, &[])?),
+        false => None,
+    });
+    helpers.push(find_helper(&BUSYBOX, &[]).ok());
+    bootstrap_key_of(&helpers, host_modules_dir().as_deref())
+}
+
+fn bootstrap_key_of(
+    helpers: &[Option<Helper>],
+    modules_dir: Option<&Path>,
+) -> anyhow::Result<String> {
+    let mut parts = Vec::new();
+    for helper in helpers {
+        parts.push(match helper {
+            Some(helper) => {
+                let mut hasher = Sha256::new();
+                std::io::copy(&mut &helper.file, &mut hasher)
+                    .with_context(|| format!("cannot read {}", helper.path.display()))?;
+                hasher.finalize().to_vec()
+            }
+            None => Vec::new(),
+        });
+    }
+    for module in KERNEL_MODULES {
+        // An unreadable module is not injected.
+        let content = modules_dir.and_then(|dir| read_kernel_module(&dir.join(module)).ok()?);
+        parts.push(content.map_or(Vec::new(), |c| Sha256::digest(c).to_vec()));
+    }
+    let mut key = Sha256::new();
+    for part in parts {
+        key.update([part.len() as u8]);
+        key.update(part);
+    }
+    let key = key.finalize();
+    Ok(key[..8].iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// Inject one helper binary into a rootfs tree at `dest_rel`.
 ///
 /// `search_paths` and `home_suffix` (relative to the invoking user's home) add
@@ -318,6 +361,13 @@ pub(crate) fn try_inject_binary(
         dest_rel,
         &find_helper(&spec, &extra)?,
     )
+}
+
+/// The chvm-init that guests would get now, for checking the installation. A
+/// normal user learns what root would accept when they run chvm with sudo.
+pub fn find_chvm_init() -> anyhow::Result<PathBuf> {
+    let uids = helper_owners().unwrap_or_else(|| vec![0, nix::unistd::getuid().as_raw()]);
+    Ok(find_helper_owned_by(&CHVM_INIT, &[], Some(&uids))?.path)
 }
 
 /// A host binary that gets copied into guests.
@@ -362,20 +412,27 @@ fn open_rootfs(rootfs_path: &Path) -> anyhow::Result<RootDir> {
 }
 
 fn find_helper(spec: &HelperSpec, extra: &[PathBuf]) -> anyhow::Result<Helper> {
-    let trusted_uids = helper_owners();
+    find_helper_owned_by(spec, extra, helper_owners().as_deref())
+}
+
+fn find_helper_owned_by(
+    spec: &HelperSpec,
+    extra: &[PathBuf],
+    trusted_uids: Option<&[u32]>,
+) -> anyhow::Result<Helper> {
     if let Some((var, path)) = spec
         .env
         .and_then(|var| std::env::var_os(var).map(|path| (var, PathBuf::from(path))))
     {
         anyhow::ensure!(path.is_absolute(), "{var} must be an absolute path");
-        return open_helper(&path, trusted_uids.as_deref())
+        return open_helper(&path, trusted_uids)
             .with_context(|| format!("cannot use {} from {var}", spec.name));
     }
 
     let exe = std::env::current_exe().ok();
     let mut candidates = helper_candidates(spec, exe.as_deref(), &Paths::resolve().base);
     candidates.extend_from_slice(extra);
-    find_helper_in(spec.name, &candidates, trusted_uids.as_deref())
+    find_helper_in(spec.name, &candidates, trusted_uids)
 }
 
 /// Fixed locations of a helper, most specific first. Never the current
@@ -510,29 +567,23 @@ fn inject_busybox_ip_tools(root: &RootDir, busybox: &Helper) -> anyhow::Result<(
 }
 
 fn inject_host_kernel_modules(root: &RootDir) -> anyhow::Result<()> {
-    let uname = Command::new("uname").arg("-r").output().ok();
-    let version = uname
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-
-    if version.is_empty() {
-        debug!("Could not determine kernel version, skipping module injection");
-        return Ok(());
+    match host_modules_dir() {
+        Some(dir) => inject_kernel_modules(root, &dir),
+        None => {
+            info!("Host kernel has no modules (built-in drivers?), skipping module injection");
+            Ok(())
+        }
     }
+}
 
-    // Check if the host kernel has modules at all. Custom-built kernels
-    // with CONFIG_MODULES=n won't have a /lib/modules/<version>/ directory,
-    // and all drivers are built-in -- no injection needed.
-    let modules_dir = format!("/lib/modules/{version}/kernel");
-    let mod_base = Path::new(&modules_dir);
-    if !mod_base.exists() {
-        info!(
-            version = %version,
-            "No kernel modules directory found (custom kernel with built-in drivers?), skipping module injection"
-        );
-        return Ok(());
-    }
-    inject_kernel_modules(root, mod_base)
+/// Modules of the running kernel. A custom kernel with CONFIG_MODULES=n has no
+/// such directory, and needs no injection.
+fn host_modules_dir() -> Option<PathBuf> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let dir = Path::new("/lib/modules")
+        .join(release.trim())
+        .join("kernel");
+    dir.exists().then_some(dir)
 }
 
 fn inject_kernel_modules(root: &RootDir, mod_base: &Path) -> anyhow::Result<()> {
@@ -736,6 +787,28 @@ mod tests {
         let root = open_rootfs(&f.rootfs).unwrap();
         inject_helper(&root, "chvm-init", &helper(&f, "chvm-init")).unwrap();
         assert!(f.rootfs.join("chvm-init").is_file());
+    }
+
+    #[test]
+    fn the_bootstrap_key_follows_the_content() {
+        let f = fixture();
+        let module = f.host.join(KERNEL_MODULES[0]);
+        std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+        let key = |init: &[u8], busybox: Option<&[u8]>, vsock: &[u8]| {
+            let open = |name: &str, content: &[u8]| {
+                let path = f.helpers.join(name);
+                std::fs::write(&path, content).unwrap();
+                open_helper(&path, None).unwrap()
+            };
+            std::fs::write(&module, vsock).unwrap();
+            let helpers = [Some(open("i", init)), busybox.map(|b| open("b", b))];
+            bootstrap_key_of(&helpers, Some(&f.host)).unwrap()
+        };
+        let original = key(b"1", Some(b"b"), b"m");
+        assert_eq!(key(b"1", Some(b"b"), b"m"), original);
+        assert_ne!(key(b"2", Some(b"b"), b"m"), original);
+        assert_ne!(key(b"1", None, b"m"), original);
+        assert_ne!(key(b"1", Some(b"b"), b"n"), original);
     }
 
     #[test]
