@@ -394,6 +394,8 @@ impl VmManager {
         }
 
         info!(vm_id = %state.id, "Starting VM");
+        // Whatever becomes of this start, it is no longer the last run's.
+        state.exit_code = None;
 
         let vm_dir = self.paths.vm_dir(&state.id);
         if let Err(e) = self.launch(&mut state, &vm_dir).await {
@@ -466,7 +468,6 @@ impl VmManager {
         // A completed start cancels any stop request recorded by an earlier
         // stop that never finished (e.g. chvm crashed mid-stop).
         state.stop_requested = false;
-        state.exit_code = None;
         self.transition(state, VmState::Running, "started");
         state.started_at = Some(Utc::now());
         self.state_store.save(state)
@@ -2978,11 +2979,13 @@ mod tests {
         // The network of an earlier run cannot be removed.
         let mut state = created.clone();
         state.status = VmState::Stopped;
+        state.exit_code = Some(3);
         state.network_ownership = Some(stuck_ownership("192.168.200.2/24"));
         manager.state_store.save(&state).unwrap();
         manager.start("vm").await.unwrap_err();
         let failed = manager.state_store.load_state(&created.id).unwrap();
         assert_eq!(failed.status, VmState::Failed);
+        assert_eq!(failed.exit_code, None);
         assert!(failed.network_ownership.is_some());
         let reason = &failed.transitions.last().unwrap().reason;
         assert!(reason.contains("not this VM's TAP device"), "{reason}");
