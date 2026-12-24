@@ -170,6 +170,19 @@ mod tests {
         !found.is_empty()
     }
 
+    /// Whether nothing listens on the port once a moment has passed. A program
+    /// that another test starts just now has a copy of the sockets we closed,
+    /// until it calls exec.
+    fn becomes_free(port: u16, protocol: &str) -> bool {
+        (0..100).any(|_| {
+            let free = !in_use(port, protocol);
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            free
+        })
+    }
+
     fn tcp_on(address: &str) -> (TcpListener, u16) {
         let listener = TcpListener::bind(address).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -184,7 +197,7 @@ mod tests {
             assert!(in_use(port, ""), "{address}");
             assert!(!in_use(port, "udp"), "{address}");
             drop(listener);
-            assert!(!in_use(port, "tcp"), "{address}");
+            assert!(becomes_free(port, "tcp"), "{address}");
 
             let socket = UdpSocket::bind(address).unwrap();
             let port = socket.local_addr().unwrap().port();
@@ -235,12 +248,13 @@ mod tests {
         // The side that closes first ends up in TIME_WAIT.
         drop((listener, server));
         drop(client);
-        assert!(!in_use(port, "tcp"));
+        assert!(becomes_free(port, "tcp"));
     }
 
     #[test]
     fn held_ports_are_refused_to_others() {
         let port = tcp_on("0.0.0.0:0").1;
+        assert!(becomes_free(port, "tcp"));
         let forward = |protocol: &str| PortForward {
             host_port: port,
             guest_port: 80,
@@ -253,7 +267,7 @@ mod tests {
         assert!(in_use(port, "tcp") && in_use(port, "udp"));
         assert!(hold_ports(&[forward("tcp")]).0.is_empty());
         drop(held);
-        assert!(!in_use(port, "tcp") && !in_use(port, "udp"));
+        assert!(becomes_free(port, "tcp") && becomes_free(port, "udp"));
     }
 
     #[test]
