@@ -22,13 +22,13 @@ pub struct ExecRequest {
 }
 
 /// Asks the guest to shut down, sent on [`VSOCK_PORT_EXEC`] in place of an
-/// [`ExecRequest`]. The guest answers with a [`FRAME_SHUTDOWN_ACK`] frame. A
-/// guest init that predates this request rejects it for lacking `cmd` and
-/// answers with [`FRAME_ERROR`].
+/// [`ExecRequest`]. The guest answers with a [`FRAME_SHUTDOWN_ACK`] frame.
 /// NOTE: Keep in sync with Request in chvm-init/src/exec_handler.rs
 #[derive(Debug, Serialize)]
 pub struct ShutdownRequest {
     pub shutdown: bool,
+    /// Time for all of it: ending the processes, syncing and powering off.
+    pub grace_ms: u64,
 }
 
 /// Exec response framing (guest -> host).

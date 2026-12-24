@@ -26,9 +26,12 @@ pub use crate::vm::store::StateStore;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Stopping and removing wait for a start that is still in progress.
 const STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long `stop` lets the guest shut down by default. The guest itself gives
-/// its workload 10 seconds and everything else another 4.
+/// How long `stop` lets the guest shut down by default.
 pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(20);
+/// The guest is told to be done within the time given to `stop`. This is how
+/// much longer it may take, on a busy host or with much data to sync, before it
+/// is forced.
+const STOP_MARGIN: Duration = Duration::from_secs(2);
 /// How long the guest may take to acknowledge a shutdown request.
 const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the VMM may take to exit after it has agreed to, or on SIGTERM.
@@ -1830,8 +1833,8 @@ async fn terminate_vmm(state: &RuntimeState, timeout: Duration) -> Result<bool> 
     // The workload gets SIGTERM and the filesystems are synced.
     if !timeout.is_zero() {
         let ack_timeout = timeout.min(GUEST_ACK_TIMEOUT);
-        match crate::vsock::request_guest_shutdown(Path::new(&vsock), ack_timeout).await {
-            Ok(()) if gone_within(timeout).await => return Ok(true),
+        match crate::vsock::request_guest_shutdown(Path::new(&vsock), timeout, ack_timeout).await {
+            Ok(()) if gone_within(timeout + STOP_MARGIN).await => return Ok(true),
             Ok(()) => warn!(vm_id = %state.id, "Guest did not power off in time, forcing it"),
             Err(e) => warn!(vm_id = %state.id, error = %e, "Cannot stop the guest gracefully"),
         }

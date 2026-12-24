@@ -15,21 +15,52 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SIGTERM_TIMEOUT: Duration = Duration::from_secs(3);
 const SIGKILL_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long the workload may take to exit after a shutdown request. The host's
-/// own deadline for the VM to disappear must be longer than this plus
-/// SIGTERM_TIMEOUT and SIGKILL_TIMEOUT.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// The most that is set aside of the time given by a shutdown request for what
+/// follows the workload: ending all other processes and syncing.
+const MAX_SHUTDOWN_RESERVE: Duration = Duration::from_secs(5);
+/// Far more than the host asks for, and safe to add to the clock.
+const MAX_SHUTDOWN_GRACE: Duration = Duration::from_secs(7 * 86400);
+
+/// Deadlines set by a shutdown request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shutdown {
+    /// When the workload gets killed.
+    kill_at: Instant,
+    /// When the VM should be off.
+    off_at: Instant,
+}
+
+impl Shutdown {
+    fn new(now: Instant, grace: Duration) -> Self {
+        let grace = grace.min(MAX_SHUTDOWN_GRACE);
+        let reserve = (grace / 4).min(MAX_SHUTDOWN_RESERVE);
+        Self {
+            kill_at: now + (grace - reserve),
+            off_at: now + grace,
+        }
+    }
+}
+
+/// How long the processes besides the workload may take to exit after SIGTERM
+/// and after SIGKILL, if the VM should be off in `remaining`.
+fn child_timeouts(remaining: Option<Duration>) -> (Duration, Duration) {
+    let remaining = remaining.unwrap_or(Duration::MAX);
+    (
+        SIGTERM_TIMEOUT.min(remaining / 2),
+        SIGKILL_TIMEOUT.min(remaining / 4),
+    )
+}
 
 /// The main workload, as seen by a shutdown request.
 struct Workload {
     pid: Option<i32>,
-    shutdown_requested: bool,
+    shutdown: Option<Shutdown>,
 }
 
 fn workload() -> MutexGuard<'static, Workload> {
     static WORKLOAD: Mutex<Workload> = Mutex::new(Workload {
         pid: None,
-        shutdown_requested: false,
+        shutdown: None,
     });
     WORKLOAD.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -38,7 +69,7 @@ fn workload() -> MutexGuard<'static, Workload> {
 pub fn run_workload(cmd: &mut Command) -> std::io::Result<i32> {
     let child = {
         let mut workload = workload();
-        if workload.shutdown_requested {
+        if workload.shutdown.is_some() {
             drop(workload);
             // The thread that took the request is powering off.
             park();
@@ -50,20 +81,21 @@ pub fn run_workload(cmd: &mut Command) -> std::io::Result<i32> {
     Ok(child.wait())
 }
 
-#[cfg(test)]
-pub fn workload_started() -> bool {
-    workload().pid.is_some()
-}
-
-/// Shut the VM down on behalf of the host: SIGTERM the workload, SIGKILL it if
-/// it outlives the grace period. The main thread then sees it exit and powers
+/// Shut the VM down within `grace` on behalf of the host: SIGTERM the workload,
+/// and SIGKILL it if it takes too long. A repeated request can only shorten the
+/// time. The main thread then sees it exit and powers
 /// off as it always does, so the workload's real status is what gets recorded.
-pub fn shutdown_workload() {
+pub fn shutdown_workload(grace: Duration) {
+    let shutdown = Shutdown::new(Instant::now(), grace);
     let pid = {
         let mut workload = workload();
-        if std::mem::replace(&mut workload.shutdown_requested, true) {
+        if let Some(earlier) = &mut workload.shutdown {
+            if shutdown.off_at < earlier.off_at {
+                *earlier = shutdown;
+            }
             return;
         }
+        workload.shutdown = Some(shutdown);
         workload.pid
     };
     let Some(pid) = pid else {
@@ -74,9 +106,11 @@ pub fn shutdown_workload() {
     process::signal_child(pid, libc::SIGTERM, false);
     // A stopped process only acts on SIGTERM once it is continued.
     process::signal_child(pid, libc::SIGCONT, false);
-    let deadline = Instant::now() + SHUTDOWN_GRACE;
     while process::is_running(pid) {
-        if Instant::now() >= deadline {
+        if workload()
+            .shutdown
+            .is_some_and(|s| Instant::now() >= s.kill_at)
+        {
             println!("[init] Workload ignored SIGTERM, killing it");
             process::signal_child(pid, libc::SIGKILL, false);
             return;
@@ -174,21 +208,24 @@ fn wait_for_children(timeout: Duration) -> bool {
 }
 
 /// Kill interactive shells, send SIGTERM to everything else, wait up to 3s,
-/// then SIGKILL stragglers.
+/// then SIGKILL stragglers. Hurries if the host wants the VM off sooner.
 fn terminate_all_children() {
+    let shutdown = workload().shutdown;
+    let remaining = shutdown.map(|s| s.off_at.saturating_duration_since(Instant::now()));
+    let (sigterm_timeout, sigkill_timeout) = child_timeouts(remaining);
     process::close_for_shutdown();
 
     println!("[init] Sending SIGTERM to all child processes...");
     let _ = nix::sys::signal::kill(Pid::from_raw(-1), Signal::SIGTERM);
 
-    if wait_for_children(SIGTERM_TIMEOUT) {
+    if wait_for_children(sigterm_timeout) {
         return;
     }
 
     println!("[init] Sending SIGKILL to remaining child processes...");
     let _ = nix::sys::signal::kill(Pid::from_raw(-1), Signal::SIGKILL);
 
-    wait_for_children(SIGKILL_TIMEOUT);
+    wait_for_children(sigkill_timeout);
 }
 
 /// Exit code reported when init itself fails before running the workload, as
@@ -290,6 +327,22 @@ mod tests {
         assert_eq!(exit_marker(0), "CHVM_EXIT_CODE=0\n");
         assert_eq!(exit_marker(143), "CHVM_EXIT_CODE=143\n");
         assert_eq!(exit_marker(-1), "CHVM_EXIT_CODE=255\n");
+    }
+
+    #[test]
+    fn shutdown_fits_into_the_time_given() {
+        let now = Instant::now();
+        for (grace_ms, kill_ms) in [(0, 0), (1000, 750), (5000, 3750), (60_000, 55_000)] {
+            let shutdown = Shutdown::new(now, Duration::from_millis(grace_ms));
+            assert_eq!(shutdown.kill_at, now + Duration::from_millis(kill_ms));
+            assert_eq!(shutdown.off_at, now + Duration::from_millis(grace_ms));
+            let reserve = shutdown.off_at - shutdown.kill_at;
+            let (term, kill) = child_timeouts(Some(reserve));
+            assert!(term + kill <= reserve);
+        }
+        // Does not overflow.
+        Shutdown::new(now, Duration::from_millis(u64::MAX));
+        assert_eq!(child_timeouts(None), (SIGTERM_TIMEOUT, SIGKILL_TIMEOUT));
     }
 
     /// Only one thread should win the shutdown guard.

@@ -10,8 +10,7 @@ use serde::Deserialize;
 use crate::process::{self, Kind, PumpEnd, Stream};
 
 /// One line of JSON from the host: either a command to run, or
-/// `{"shutdown":true}`. An init that predates the shutdown request rejects it
-/// for lacking `cmd`, which the host reports as an error.
+/// `{"shutdown":true,"grace_ms":20000}`.
 ///
 /// NOTE: Keep in sync with ExecRequest and ShutdownRequest in
 /// chvm-lib/src/vsock/protocol.rs
@@ -20,11 +19,17 @@ use crate::process::{self, Kind, PumpEnd, Stream};
 struct Request {
     #[serde(default)]
     shutdown: bool,
+    #[serde(default = "default_grace_ms")]
+    grace_ms: u64,
     cmd: Option<Vec<String>>,
     #[serde(default)]
     env: Vec<String>,
     #[serde(default)]
     working_dir: Option<String>,
+}
+
+fn default_grace_ms() -> u64 {
+    20_000
 }
 
 // Exec response framing: [1 byte type][4 bytes big-endian u32 length][payload].
@@ -95,7 +100,7 @@ pub fn handle_exec(conn: OwnedFd, overloaded: bool) {
         println!("[init] Shutdown requested by the host");
         let _ = send_frame(&mut conn, FRAME_SHUTDOWN_ACK, &[]);
         drop(conn);
-        crate::signal::shutdown_workload();
+        crate::signal::shutdown_workload(Duration::from_millis(req.grace_ms));
         return;
     }
     if overloaded {
@@ -258,18 +263,31 @@ mod tests {
 
     /// The only test that may touch the global workload state.
     #[test]
-    fn shutdown_is_acknowledged_and_terminates_the_workload() {
+    fn shutdown_terminates_the_workload_and_kills_it_in_time() {
         crate::process::tests::start_reaper();
-        let workload = std::thread::spawn(|| {
-            crate::signal::run_workload(Command::new("/bin/sleep").arg("30")).unwrap()
+        let (output, stdout) = UnixStream::pair().unwrap();
+        let mut output = BufReader::new(output).lines();
+        let workload = std::thread::spawn(move || {
+            let script = "trap 'echo term' TERM; echo ready; while :; do sleep 0.05; done";
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]).stdout(OwnedFd::from(stdout));
+            crate::signal::run_workload(&mut cmd).unwrap()
         });
-        while !crate::signal::workload_started() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert_eq!(output.next().unwrap().unwrap(), "ready");
+
         // Honoured even when the server is overloaded.
-        let (mut host, handler) = request(r#"{"shutdown":true}"#, true);
+        let (mut host, first) = request(r#"{"shutdown":true}"#, true);
         assert_eq!(read_frames(&mut host), [(FRAME_SHUTDOWN_ACK, vec![])]);
-        assert_eq!(workload.join().unwrap(), 128 + libc::SIGTERM);
-        handler.join().unwrap();
+        assert_eq!(output.next().unwrap().unwrap(), "term");
+        assert!(!workload.is_finished());
+
+        // A later request shortens the time.
+        let start = Instant::now();
+        let (mut host, second) = request(r#"{"shutdown":true,"grace_ms":400}"#, true);
+        assert_eq!(read_frames(&mut host), [(FRAME_SHUTDOWN_ACK, vec![])]);
+        assert_eq!(workload.join().unwrap(), 128 + libc::SIGKILL);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        first.join().unwrap();
+        second.join().unwrap();
     }
 }

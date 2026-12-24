@@ -240,19 +240,26 @@ async fn capture_output(mut guest: impl AsyncRead + Unpin) -> Result<(i32, Strin
 /// Ask the guest to shut down gracefully.
 ///
 /// Returns `Ok` as soon as the guest has acknowledged the request. It then
-/// sends SIGTERM to the workload, SIGKILL after 10 seconds, ends all other
-/// processes (up to 4 more seconds), syncs its filesystems and powers off. The
-/// caller waits for the VMM to exit, and should allow at least 15 seconds
-/// before resorting to force.
+/// sends SIGTERM to the workload, and SIGKILL in time to also end all other
+/// processes, sync its filesystems and power off within `grace`. The caller
+/// waits for the VMM to exit.
 ///
 /// Everything here, including waiting for a guest that is still booting, is
 /// bounded by `timeout`. Fails if the guest cannot be reached or does not
-/// answer in that time, or if its init is too old to know the request.
-/// Repeating the request is harmless.
-pub async fn request_guest_shutdown(vsock_socket: &Path, timeout: Duration) -> Result<()> {
+/// answer in that time. Repeating the request can only shorten the time the
+/// guest takes.
+pub async fn request_guest_shutdown(
+    vsock_socket: &Path,
+    grace: Duration,
+    timeout: Duration,
+) -> Result<()> {
+    let request = ShutdownRequest {
+        shutdown: true,
+        grace_ms: grace.as_millis().try_into().unwrap_or(u64::MAX),
+    };
     let exchange = async {
         let mut stream = connect_vsock(vsock_socket, VSOCK_PORT_EXEC, timeout).await?;
-        send_request(&mut stream, &ShutdownRequest { shutdown: true }).await?;
+        send_request(&mut stream, &request).await?;
         read_frame(&mut stream).await
     };
     let (kind, payload) = tokio::time::timeout(timeout, exchange)
@@ -262,7 +269,7 @@ pub async fn request_guest_shutdown(vsock_socket: &Path, timeout: Duration) -> R
         return Ok(());
     }
     Err(ChvmError::VsockError(format!(
-        "guest does not support graceful shutdown: {}",
+        "guest refused to shut down: {}",
         String::from_utf8_lossy(&payload)
     )))
 }
@@ -570,13 +577,14 @@ mod tests {
                     byte => request.push(byte),
                 }
             }
-            assert_eq!(request, br#"{"shutdown":true}"#);
+            assert_eq!(request, br#"{"shutdown":true,"grace_ms":1500}"#);
             match reply {
                 Some(bytes) => conn.write_all(&bytes).await.unwrap(),
                 None => std::future::pending().await,
             }
         });
-        request_guest_shutdown(&vmm.socket, Duration::from_millis(500)).await
+        let grace = Duration::from_millis(1500);
+        request_guest_shutdown(&vmm.socket, grace, Duration::from_millis(500)).await
     }
 
     #[tokio::test]
@@ -584,9 +592,9 @@ mod tests {
         assert!(shutdown_against(Some(frame(FRAME_SHUTDOWN_ACK, b"")))
             .await
             .is_ok());
-        let old_guest = frame(FRAME_ERROR, b"invalid request: missing field `cmd`");
-        let err = shutdown_against(Some(old_guest)).await.unwrap_err();
-        assert!(err.to_string().contains("does not support"), "{err}");
+        let refusal = frame(FRAME_ERROR, b"invalid request");
+        let err = shutdown_against(Some(refusal)).await.unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
         assert!(shutdown_against(Some(vec![])).await.is_err());
         let err = shutdown_against(None).await.unwrap_err();
         assert!(err.to_string().contains("did not answer"), "{err}");
