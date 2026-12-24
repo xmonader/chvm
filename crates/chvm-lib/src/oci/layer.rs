@@ -18,6 +18,11 @@ const WHITEOUT_PREFIX: &[u8] = b".wh.";
 const WHITEOUT_META_PREFIX: &[u8] = b".wh..wh.";
 const OPAQUE_WHITEOUT: &[u8] = b".wh..wh..opq";
 
+/// The one extended attribute taken from layers, as in Docker. Others could
+/// have a meaning on the host, like those overlayfs keeps in `trusted.*`.
+const CAPABILITY_XATTR: &std::ffi::CStr = c"security.capability";
+const CAPABILITY_PAX_KEY: &[u8] = b"SCHILY.xattr.security.capability";
+
 /// Extract OCI image layers to a destination directory, handling whiteouts.
 ///
 /// Any entry that cannot be extracted is an error, which leaves a partial tree
@@ -178,7 +183,12 @@ impl Layer<'_> {
         }
         // The parent is resolved and the name is free or a real directory, so
         // unpacking to this path cannot follow a symlink.
+        let capability = file_capability(entry)?.filter(|_| kind.is_file());
         entry.unpack(at.proc_path())?;
+        // Last, because a change of owner clears it. Only root may set it.
+        if let Some(value) = capability.filter(|_| crate::permissions::is_root()) {
+            set_capability(&at, &value).context("failed to set file capabilities")?;
+        }
         Ok(())
     }
 
@@ -231,6 +241,39 @@ impl Layer<'_> {
             })?;
         }
         Ok(())
+    }
+}
+
+fn file_capability(entry: &mut Entry<impl Read>) -> anyhow::Result<Option<Vec<u8>>> {
+    for extension in entry.pax_extensions()?.into_iter().flatten() {
+        let extension = extension?;
+        if extension.key_bytes() == CAPABILITY_PAX_KEY {
+            return Ok(Some(extension.value_bytes().to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+fn set_capability(at: &Location, value: &[u8]) -> io::Result<()> {
+    let path = std::ffi::CString::new(at.proc_path().into_os_string().into_encoded_bytes())?;
+    // SAFETY: both strings are NUL-terminated and `value` is valid for its
+    // length during the call, which does not follow a final symlink.
+    let result = unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            CAPABILITY_XATTR.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    match nix::errno::Errno::result(result) {
+        Ok(_) => Ok(()),
+        Err(nix::errno::Errno::ENOTSUP) => {
+            warn!(name = ?at.name, "Filesystem cannot store file capabilities");
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -684,5 +727,62 @@ mod tests {
             .bytes();
         let err = f.extract(vec![layer]).unwrap_err();
         assert!(format!("{err:#}").contains("metadata is too large"));
+    }
+
+    /// Runs itself in a new user namespace to be root there.
+    #[test]
+    #[ignore = "needs unprivileged user namespaces"]
+    fn file_capabilities_are_kept_and_other_attributes_are_not() {
+        const CHILD_MARKER: &str = "CHVM_XATTR_TEST_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let status = std::process::Command::new("unshare")
+                .arg("-Ur")
+                .arg(std::env::current_exe().unwrap())
+                .args(["file_capabilities_are_kept", "--ignored"])
+                .env(CHILD_MARKER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        // cap_net_bind_service=ep, version 2.
+        let mut value = vec![0; 20];
+        value[..6].copy_from_slice(&[1, 0, 0, 2, 0, 4]);
+        let mut pax = Vec::new();
+        for (key, value) in [
+            ("SCHILY.xattr.user.other", &b"x"[..]),
+            ("SCHILY.xattr.security.capability", &value),
+        ] {
+            let len = 3 + key.len() + 1 + value.len() + 1;
+            assert!((10..100).contains(&len));
+            pax.extend(format!("{len} {key}=").bytes());
+            pax.extend(value);
+            pax.push(b'\n');
+        }
+        let f = Fixture::new();
+        f.extract(vec![Tar::new()
+            .entry(EntryType::XHeader, "pax", "", 0o644, &pax)
+            .file("server", "x")
+            .bytes()])
+            .unwrap();
+
+        let path = f.rootfs.join("server").into_os_string();
+        let path = std::ffi::CString::new(path.into_encoded_bytes()).unwrap();
+        let get = |name: &std::ffi::CStr| {
+            let mut buf = [0u8; 64];
+            // SAFETY: the strings are NUL-terminated and the size is right.
+            let n = unsafe {
+                libc::getxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            usize::try_from(n).ok().map(|n| buf[..n].to_vec())
+        };
+        // The permitted set; the namespace may turn the version into 3.
+        assert_eq!(get(CAPABILITY_XATTR).unwrap()[4..8], [0, 4, 0, 0]);
+        assert_eq!(get(c"user.other"), None);
     }
 }
