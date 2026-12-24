@@ -5,6 +5,7 @@
 //! vms/.locks/<id>.lock     held for a whole lifecycle operation (op_lock)
 //! vms/.locks/state-<id>.lock   held while state.json is written or removed
 //! vms/.global.lock         held while a VM is created or an image is removed
+//! vms/.new-<id>/           a VM being created
 //! vms/.trash-<id>/         a VM being deleted
 //! ```
 //!
@@ -28,6 +29,7 @@ use crate::vm::state::{RuntimeState, VmState};
 const OP_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SHARED_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 const TRASH_PREFIX: &str = ".trash-";
+const NEW_PREFIX: &str = ".new-";
 
 /// StateStore manages VM state persistence on disk.
 pub struct StateStore {
@@ -171,18 +173,25 @@ impl StateStore {
         Ok(state)
     }
 
-    /// Store a new VM. Fails if its directory exists.
+    /// Store a new VM. Fails if its directory exists. The directory appears
+    /// only with the state in it. The caller holds the global lock.
     pub fn create(&mut self, state: &RuntimeState) -> Result<()> {
+        // Creations are serialized, so these are left from interrupted ones.
+        self.remove_dirs(NEW_PREFIX);
         let _lock = self.state_lock(&state.id)?;
         let vm_dir = self.vm_dir(&state.id);
-        std::fs::create_dir(&vm_dir).map_err(|e| match e.kind() {
-            ErrorKind::AlreadyExists => ChvmError::VmAlreadyExists(state.id.clone()),
-            _ => e.into(),
-        })?;
-        if let Err(e) = self.write(state) {
-            let _ = std::fs::remove_dir_all(&vm_dir);
-            return Err(e);
+        if vm_dir.try_exists()? {
+            return Err(ChvmError::VmAlreadyExists(state.id.clone()));
         }
+        let new_dir = self.state_dir.join(format!("{NEW_PREFIX}{}", state.id));
+        std::fs::create_dir(&new_dir)?;
+        let result = write_state(&new_dir, state)
+            .and_then(|()| std::fs::rename(&new_dir, &vm_dir).map_err(Into::into));
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&new_dir);
+            return result;
+        }
+        self.states.insert(state.id.clone(), state.clone());
         Ok(())
     }
 
@@ -197,11 +206,7 @@ impl StateStore {
     }
 
     fn write(&mut self, state: &RuntimeState) -> Result<()> {
-        let data = serde_json::to_string_pretty(state)?;
-        atomic_write(&self.state_path(&state.id), data.as_bytes())?;
-        // Keep the VM dir owned by the invoking user (under sudo/doas) so
-        // non-root inspection commands aren't locked out.
-        crate::paths::chown_tree_to_invoker(&self.vm_dir(&state.id));
+        write_state(&self.vm_dir(&state.id), state)?;
         self.states.insert(state.id.clone(), state.clone());
         Ok(())
     }
@@ -311,26 +316,23 @@ impl StateStore {
             _ => {}
         }
         self.states.remove(vm_id);
-        self.empty_trash();
+        // Including what earlier, interrupted deletions left.
+        self.remove_dirs(TRASH_PREFIX);
         Ok(())
     }
 
-    /// Delete what this and earlier, interrupted deletions left.
-    fn empty_trash(&self) {
+    /// Delete all directories whose name starts with `prefix`.
+    fn remove_dirs(&self, prefix: &str) {
         let Ok(entries) = std::fs::read_dir(&self.state_dir) else {
             return;
         };
         for entry in entries.flatten() {
-            if !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(TRASH_PREFIX)
-            {
+            if !entry.file_name().to_string_lossy().starts_with(prefix) {
                 continue;
             }
             match std::fs::remove_dir_all(entry.path()) {
                 Err(e) if e.kind() != ErrorKind::NotFound => {
-                    warn!(path = %entry.path().display(), error = %e, "Failed to delete files of a removed VM");
+                    warn!(path = %entry.path().display(), error = %e, "Failed to delete leftover files of a VM");
                 }
                 _ => {}
             }
@@ -381,6 +383,15 @@ impl StateStore {
         state.record_transition(status, "update_status");
         self.write(&state)
     }
+}
+
+fn write_state(vm_dir: &Path, state: &RuntimeState) -> Result<()> {
+    let data = serde_json::to_string_pretty(state)?;
+    atomic_write(&vm_dir.join("state.json"), data.as_bytes())?;
+    // Keep the VM dir owned by the invoking user (under sudo/doas) so
+    // non-root inspection commands aren't locked out.
+    crate::paths::chown_tree_to_invoker(vm_dir);
+    Ok(())
 }
 
 fn unreadable_error(path: &Path, vm_id: &str, reason: &str) -> ChvmError {
@@ -468,6 +479,22 @@ mod tests {
             store.create(&state("vm1")),
             Err(ChvmError::VmAlreadyExists(_))
         ));
+    }
+
+    #[test]
+    fn an_interrupted_creation_is_not_a_vm_and_is_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::new(dir.path()).unwrap();
+        let interrupted = dir.path().join(".new-vm1");
+        std::fs::create_dir(&interrupted).unwrap();
+        std::fs::write(interrupted.join(".tmpabc"), b"{").unwrap();
+        store.reload().unwrap();
+        assert!(store.list().is_empty());
+
+        store.create(&state("vm2")).unwrap();
+        assert!(!interrupted.exists());
+        assert!(!dir.path().join(".new-vm2").exists());
+        assert!(dir.path().join("vm2/state.json").exists());
     }
 
     #[test]
