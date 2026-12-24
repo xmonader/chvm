@@ -20,6 +20,7 @@ use crate::paths::Paths;
 use crate::storage::{self, PrepareConfig, StorageBackend, StorageResult};
 use crate::vm::builder::{generate_vsock_cid, VmBuilder};
 use crate::vm::cleanup;
+use crate::vm::command;
 use crate::vm::fsm;
 use crate::vm::state::*;
 pub use crate::vm::store::StateStore;
@@ -362,6 +363,17 @@ impl VmManager {
         self.state_store.create(&state)?;
         info!(vm_id = %state.id, "VM created");
         Ok(state)
+    }
+
+    /// The program that a VM which has never been started is to run, if it does
+    /// not exist in its image. With volumes this is unknown: it may be in one.
+    pub fn missing_program<'a>(&self, state: &'a RuntimeState) -> Option<&'a str> {
+        let config = &state.vm_config;
+        let known = state.status == VmState::Created && config.mounts.is_empty();
+        let program = config.init.cmd.first().filter(|_| known)?;
+        // Until the first start, this is the root filesystem of the image.
+        command::is_missing(Path::new(&config.rootfs.source), &config.init)
+            .then_some(program.as_str())
     }
 
     /// An ID that `ensure_distinct` accepts, unless names leave hardly any.

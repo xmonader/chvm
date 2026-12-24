@@ -31,4 +31,9 @@ fi
 assert_exit "So do options that chvm has too, right after the image" 127 \
     run_fg --rm --name "${TEST_PREFIX}-own" alpine:latest --name x
 
+# Known without a boot.
+assert_exit "run -d of a command that does not exist exits with 127" 127 \
+    "$CHVM" run -d --network none --name "${TEST_PREFIX}-none" alpine:latest nosuchcommand
+assert_failure "It leaves no VM" vm_exists "${TEST_PREFIX}-none"
+
 test_end

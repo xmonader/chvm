@@ -17,9 +17,12 @@ use chvm_lib::vm::VmManager;
 pub const EXIT_CHVM_FAILED: i32 = 125;
 /// The workload was killed before it could report a code (128 + SIGKILL).
 const EXIT_KILLED: i32 = 137;
+/// The command does not exist, as in a shell and as reported by the guest.
+const EXIT_NOT_FOUND: i32 = 127;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Returns the exit code of the workload, or 0 with `--detach`.
+/// Returns the exit code of the workload. With `--detach`, it is only known if
+/// the command does not exist, and 0 otherwise.
 pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<i32> {
     let opts = build_create_options(&args.vm, args.detach, args.rm)?;
 
@@ -28,6 +31,13 @@ pub async fn execute(manager: &mut VmManager, args: &RunArgs) -> anyhow::Result<
     let state = manager.create(opts).await?;
     if !args.detach {
         show(format!("{}\n", state.id).as_bytes());
+    }
+
+    // In the foreground, the guest reports this.
+    if let Some(program) = manager.missing_program(&state).filter(|_| args.detach) {
+        eprintln!("Error: {program:?}: command not found in the image");
+        manager.remove(&state.id, true).await?;
+        return Ok(EXIT_NOT_FOUND);
     }
 
     // From here on Ctrl-C must not end chvm before the VM. During the start it

@@ -170,6 +170,8 @@ A foreground `chvm run` exits with the code of the guest's command. Other codes:
 | 128+n | The command was killed by signal n |
 | 137  | The VM was killed before the command reported a code |
 
+With `-d`, `chvm run` exits with 0 as soon as the VM runs. How the command ends is shown by `chvm list --all`. The exception is a command that does not exist in the image: `chvm run -d` then exits with 127 and leaves no VM. This is not checked if the VM has volumes, which may contain the command.
+
 A VM that fails to start is removed, with or without `--rm`, and the end of its logs is printed.
 
 ---
