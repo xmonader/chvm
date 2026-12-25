@@ -45,8 +45,8 @@ You can now tab-complete commands, flags, and VM names/IDs.
 On x86_64 Linux, this downloads the release, verifies its checksum and installs it:
 
 ```bash
-V=chvm-0.1.1-x86_64-linux-musl
-U=https://github.com/xmonader/chvm/releases/download/v0.1.1
+V=chvm-0.2.0-x86_64-linux-musl
+U=https://github.com/xmonader/chvm/releases/download/v0.2.0
 curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &&
 sha256sum -c SHA256SUMS && tar xzf $V.tar.gz &&
 sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/

@@ -35,8 +35,8 @@
     <h1>Run a container image on its own kernel.</h1>
     <p class="lede">chvm boots OCI images as <a href="https://www.cloudhypervisor.org/">Cloud Hypervisor</a> microVMs. You keep <code>run</code>, <code>exec</code>, <code>logs</code> and <code>stop</code>. Each VM gets its own Linux kernel behind KVM, and there is no daemon.</p>
     <div class="term code">
-<pre><code>V=chvm-0.1.1-x86_64-linux-musl
-U=https://github.com/xmonader/chvm/releases/download/v0.1.1
+<pre><code>V=chvm-0.2.0-x86_64-linux-musl
+U=https://github.com/xmonader/chvm/releases/download/v0.2.0
 curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &amp;&amp;
 sha256sum -c SHA256SUMS &amp;&amp; tar xzf $V.tar.gz &amp;&amp;
 sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
@@ -80,8 +80,8 @@ sudo chvm setup &amp;&amp; sudo chvm doctor</code></pre>
       </div>
       <div>
         <div class="term code">
-<pre><code>V=chvm-0.1.1-x86_64-linux-musl
-U=https://github.com/xmonader/chvm/releases/download/v0.1.1
+<pre><code>V=chvm-0.2.0-x86_64-linux-musl
+U=https://github.com/xmonader/chvm/releases/download/v0.2.0
 curl -fLO $U/$V.tar.gz -O $U/SHA256SUMS &amp;&amp;
 sha256sum -c SHA256SUMS &amp;&amp; tar xzf $V.tar.gz &amp;&amp;
 sudo install -m 0755 $V/chvm $V/chvm-init /usr/local/bin/
@@ -189,6 +189,18 @@ touch: /mnt/data/x: Read-only file system</span>
 
     <div class="row">
       <div>
+        <h3>Data disks</h3>
+        <p>A named disk keeps its data when the VM is gone, and only <code>disk rm</code> deletes it. It is a sparse ext4 image that only the guest mounts, used by one running VM at a time. Add <code>:ro</code> for access that the hypervisor keeps read-only.</p>
+      </div>
+      <div class="term code">
+<pre><code>sudo chvm disk create pgdata --size 10G
+sudo chvm run --rm --disk pgdata:/data alpine:latest sh -c 'echo kept &gt; /data/note'
+sudo chvm run --rm --disk pgdata:/data alpine:latest cat /data/note</code></pre>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
         <h3>Environment and exit codes</h3>
         <p><code>--env-file</code> reads <code>NAME=VALUE</code> lines, which keeps values out of the host's process list. They are still readable inside the guest. A foreground <code>run</code> exits with the command's code.</p>
       </div>
@@ -214,6 +226,18 @@ API_TOKEN=example-not-a-real-token
       <div class="term code">
 <pre><code>sudo chvm run -d --name myc1 --network mycelium alpine:latest sleep 3600
 sudo chvm inspect myc1 --check-mycelium-health</code></pre>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <h3>On your own network</h3>
+        <p><code>--network lan</code> puts a VM on a bridge of the host, as a machine of its own on your LAN. The address comes from your DHCP server, with no DHCP client needed in the image, or from <code>--ip</code> and <code>--gateway</code>. Everyone on that network can reach all its ports.</p>
+        <p><code>--network mycelium-host</code> gives a VM its own address from the mycelium node that already runs on the host, with no mycelium binary or key in the guest. It is closed to the overlay until you open a port. The host needs IPv6 forwarding and <code>ip6tables</code>.</p>
+      </div>
+      <div class="term code">
+<pre><code>sudo chvm run -d --network lan --bridge br0 alpine:latest sleep 3600
+sudo chvm run -d --network mycelium-host --mycelium-expose 80 alpine:latest sleep 3600</code></pre>
       </div>
     </div>
 
@@ -288,13 +312,13 @@ Would remove unused base image /var/lib/chvm/images/[...]/rootfs-8674e4282c0f893
 <section class="band" id="security">
   <div class="wrap">
     <h2>What the boundary covers, and what it does not</h2>
-    <p class="intro">chvm is made for one trusted administrator, or a small team, running untrusted workloads on a trusted host. It is version 0.1 and has no published security audit. The <a href="docs.html#security">security model</a> has the details.</p>
+    <p class="intro">chvm is made for one trusted administrator, or a small team, running untrusted workloads on a trusted host. It is version 0.2 and has no published security audit. The <a href="docs.html#security">security model</a> has the details.</p>
     <div class="two">
       <div>
         <h3>What holds</h3>
         <ul>
           <li>Each VM has its own kernel and memory, and reaches the host through virtio devices and the network chvm set up.</li>
-          <li>VMs cannot send to each other directly. Other machines reach only published ports.</li>
+          <li>On the default network, VMs cannot send to each other directly, and other machines reach only published ports.</li>
           <li>With <code>ebtables</code> installed, a guest is pinned to its own MAC and IPv4 address.</li>
           <li><code>:ro</code> volumes are enforced on the host.</li>
           <li>Image manifests and layers are checked against their digests.</li>
@@ -308,7 +332,7 @@ Would remove unused base image /var/lib/chvm/images/[...]/rootfs-8674e4282c0f893
           <li>Outgoing connections are not restricted: a guest reaches the internet, your local network, and services on the host that listen on IPv4.</li>
           <li>A guest writes to a volume as root on the host, and can create setuid files there.</li>
           <li>Values of <code>-e</code> show in the host's process list, and every process in the guest can read the VM's environment.</li>
-          <li>The mycelium overlay is not filtered.</li>
+          <li><code>--network lan</code> is not filtered: your whole network reaches the VM. Neither is the overlay with <code>--network mycelium</code>.</li>
           <li>Disk use is unlimited unless you set <code>--disk-size</code> or <code>--storage-quota</code>, and always for volumes.</li>
           <li>Members of the <code>chvm</code> group can read the logs of VMs.</li>
         </ul>
